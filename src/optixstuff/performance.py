@@ -1490,23 +1490,22 @@ class PerformanceCurves(eqx.Module):
             lambda/D.
         rule: The static, hashable aperture rule.
         throughput: Weighted fraction of unocculted planet flux, tau, shape (S,).
-        throughput_variance: Planet flux fraction integrated with squared
-            weights, shape (S,).
+        throughput_variance: Planet flux fraction, shape (S,); equal to the mean
+            field for records built by ``performance_curves``.
         core_area_lod2: Pixel area times the sum of weights, A, in (lambda/D)^2,
             shape (S,).
-        core_area_variance_lod2: Pixel area times the sum of squared weights, in
-            (lambda/D)^2, shape (S,).
+        core_area_variance_lod2: Area in (lambda/D)^2, shape (S,); equal to the
+            mean field for records built by ``performance_curves``.
         leakage_fraction: Stellar per-pixel fractions integrated with the
             weights, shape (K, S): one profile per stellar diameter.
-        leakage_fraction_variance: Stellar fractions integrated with squared
-            weights, shape (K, S).
+        leakage_fraction_variance: Stellar fractions, shape (K, S); equal to the
+            mean field for records built by ``performance_curves``.
         leakage_density_lod2: ``leakage_fraction / core_area_lod2`` in
             1 / (lambda/D)^2 for aperture_mean and aperture_ring_mean; the radial
             azimuthal point-sample mean per unit area for azimuthal_ring_mean.
             These differ in general. Shape (K, S).
-        leakage_density_variance_lod2: Variance leakage per variance area for the
-            aperture rules, or the same azimuthal density for
-            azimuthal_ring_mean. Shape (K, S).
+        leakage_density_variance_lod2: Leakage per area, shape (K, S); equal to
+            the mean field for records built by ``performance_curves``.
         raw_contrast: ``leakage_density_lod2 * A / tau``, dimensionless, with 1e20
             when tau <= 0. Shape (K, S).
         iwa_lod: First half-maximum-throughput crossing of PCHIP, in lambda/D; if
