@@ -906,7 +906,15 @@ class Quadrature(eqx.Module):
         Every exact comparison and cache key uses this value. A hand-built rule
         and a built rule with equal numbers differ, and so do two layouts with
         equal numbers. Host-side only: the leaves must be concrete.
+
+        Raises:
+            TypeError: If a leaf is traced, that is, under ``jit``.
         """
+        if any(is_traced(leaf) for leaf in jax.tree.leaves(self)):
+            raise TypeError(
+                "Quadrature.digest is host-only: build the rule on the host, "
+                "outside jit, and read its digest there"
+            )
         state = hashlib.sha256()
         for band in self.bands:
             state.update(np.array([band.low_nm, band.high_nm]).tobytes())

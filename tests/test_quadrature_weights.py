@@ -436,6 +436,19 @@ def test_rows_of_unequal_order_survive_padding_slicing_and_jit():
     assert Quadrature(bands, rule.nodes_nm, rule.weights()).layout_digest is None
 
 
+def test_digest_under_jit_is_refused_as_host_only():
+    """Fails if a traced rule reaches the digest without the host-only refusal.
+
+    Exact (a refusal): the digest of a rule passed through ``jit`` raises a
+    ``TypeError`` that says the digest is host-only; the same rule built and
+    read on the host returns its 64-hex digest.
+    """
+    rule = Quadrature.build((Band(450.0, 550.0),), order=4, field_lod=0.0)
+    assert len(rule.digest) == 64
+    with pytest.raises(TypeError, match="host"):
+        jax.jit(lambda q: q.digest)(rule)
+
+
 def test_digest_is_the_full_identity_of_the_rule(monkeypatch):
     """Fails if the digest drops the piece layout, is truncated, or is compared by key.
 
