@@ -227,9 +227,11 @@ class SpectralSampling(eqx.Module):
         are always compared. With ``selected`` the ``hardware_facts``, the
         spectral breaks and (when the build derived it) the per-band field
         radius are recomputed from the view and compared; with ``scene`` the
-        scene layout is. Unknown on either side is unverified; two known and
-        different values raise. A label whose inputs are traced is unverified.
-        A hand-built sampling is admitted with every label unverified.
+        scene layout is. With ``selected`` a commanded band with no overlap with a
+        passband declared by an element of the view is refused. Unknown on
+        either side is unverified; two known and different values raise. A
+        label whose inputs are traced is unverified. A hand-built sampling is
+        admitted with every label unverified.
 
         Args:
             exposure: The commanded event.
@@ -243,7 +245,8 @@ class SpectralSampling(eqx.Module):
         Raises:
             TypeError: If ``selected`` is neither None nor a
                 ``SelectedInstrument``.
-            ValueError: If the event bands differ from the sampling bands.
+            ValueError: If the event bands differ from the sampling bands, or a
+                band misses a declared passband.
             StampMismatchError: If a recorded fact differs from the current one.
         """
         if exposure.bands != self.bands:
@@ -254,6 +257,8 @@ class SpectralSampling(eqx.Module):
         recorded = dict(self.built_at)
         facts = dict(quadrature_facts(self.quadrature))
         if selected is not None:
+            require_selected(selected)
+            selected.check_passbands(exposure.bands)
             facts |= dict(hardware_facts(selected)) | dict(
                 _view_facts(selected, self.bands)
             )

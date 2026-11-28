@@ -10,7 +10,7 @@ import numpy as np
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
-from optixstuff.spectral import Transmission
+from optixstuff.spectral import Band, Transmission
 
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 
@@ -178,11 +178,33 @@ class TransmissiveElement(AbstractUniformElement):
     an Instrument multiplies the responses of its individual elements.
     Use ConstantThroughput for a wavelength-independent scalar efficiency.
 
+    A filter declares its passband, the wavelength window it passes. The
+    declaration is static and opt-in: the commanded bands of an event are
+    checked against it (a band with no overlap is refused), and an event can
+    be built from it. An element with no declared passband makes no claim.
+
     Attributes:
         transmission: Spectral Transmission giving the throughput.
+        passband: The declared passband, inside the support of the table, or
+            None (the default) for no declaration.
     """
 
     transmission: Transmission
+    passband: Band | None = eqx.field(default=None, static=True, kw_only=True)
+
+    def __check_init__(self):
+        """Require a declared passband to lie inside the tabulated support."""
+        band = self.passband
+        if band is not None and not isinstance(band, Band):
+            raise TypeError("passband must be a Band or None")
+        support = self.transmission
+        if band is not None and (
+            band.low_nm < support.low_nm or band.high_nm > support.high_nm
+        ):
+            raise ValueError(
+                f"passband {band!r} lies outside the table support "
+                f"[{support.low_nm}, {support.high_nm}] nm"
+            )
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """Delegate to the held transmission table.

@@ -11,12 +11,14 @@ import pytest
 from conftest import GaussianTableCoronagraph, make_instrument, make_telescope
 from hwoutils import model_paths
 from hwoutils.constants import c, h, k_B
+from hwoutils.epoch import Epoch
 from hwoutils.provenance import StampMismatchError
 from hwoutils.testing import ulps
 
 import optixstuff as ox
 from optixstuff.spectral import Band, Quadrature, Transmission
 
+_EPOCH = Epoch(2460000.5, 0.0, "tdb")
 AREA = 27.3125  # a distinctive area so that its copies can be counted
 
 
@@ -753,3 +755,84 @@ def test_telescope_breaks_are_a_sorted_unique_float64_array():
     empty = ox.Telescope(_pupil()).spectral_breaks_nm()
     assert isinstance(empty, np.ndarray) and empty.dtype == np.float64
     assert empty.shape == (0,)
+
+
+def _filter_observatory(*passbands):
+    """Observatory whose "f" configuration holds one declared filter per entry."""
+    elements = tuple(
+        ox.TransmissiveElement(
+            Transmission.from_band(Band(band.low_nm - 10.0, band.high_nm + 10.0)),
+            passband=band,
+            name=f"filter{i}",
+        )
+        for i, band in enumerate(passbands)
+    )
+    return ox.Observatory(ox.Telescope(_pupil()), (_config("f", elements),))
+
+
+def test_a_declared_passband_refuses_a_band_that_misses_it():
+    """Fails if a band with no overlap passes, a touching edge counts as overlap,
+    a sub-band is refused, or an undeclared element is checked.
+
+    Exact comparisons of host floats. A red filter refuses a blue band and a
+    band that only touches its edge; a sub-band and a straddling band pass; an
+    element with no declared passband never refuses; a passband outside the
+    table support is refused at construction.
+    """
+    red = Band(600.0, 700.0)
+    view = _filter_observatory(red).select("f")
+    assert view.passbands == (red,)
+    sampling = ox.SpectralSampling(Quadrature.build((Band(450.0, 500.0),), order=3))
+    blue = ox.Exposure(
+        0.0,
+        ox.Pointing(0.0),
+        epoch=_EPOCH,
+        instrument="f",
+        bands=(Band(450.0, 500.0),),
+    )
+    with pytest.raises(ValueError, match="does not overlap the declared passband"):
+        sampling.check_event(blue, selected=view)
+    assert sampling.check_event(blue) == ("instrument", "layout")
+    with pytest.raises(ValueError, match="does not overlap"):
+        view.check_passbands((Band(550.0, 600.0),))
+    view.check_passbands((Band(620.0, 660.0),))
+    view.check_passbands((Band(650.0, 750.0),))
+    plain = _two_filters().select("red")
+    assert plain.passbands == ()
+    plain.check_passbands((Band(450.0, 500.0),))
+    with pytest.raises(ValueError, match="outside the table support"):
+        ox.TransmissiveElement(
+            Transmission.from_band(Band(600.0, 700.0)), passband=Band(500.0, 650.0)
+        )
+    with pytest.raises(TypeError, match="Band"):
+        ox.TransmissiveElement(
+            Transmission.from_band(Band(600.0, 700.0)), passband=(600.0, 700.0)
+        )
+
+
+def test_an_exposure_built_from_the_declared_passband_carries_it():
+    """Fails if the event band is not the shared passband, or if it is built
+    without a declaration.
+
+    Exact. One filter gives its own band; two overlapping filters give the
+    intersection; disjoint filters and an undeclared configuration are refused.
+    The built event passes the check against its own view.
+    """
+    pointing = ox.Pointing(0.0)
+    obs = _filter_observatory(Band(600.0, 700.0))
+    event = obs.exposure("f", 1.0, pointing, epoch=_EPOCH)
+    assert event.bands == (Band(600.0, 700.0),)
+    assert event.instrument == "f" and event.epoch == _EPOCH
+    sampling = ox.SpectralSampling(Quadrature.build(event.bands, order=3))
+    sampling.check_event(event, selected=obs.select("f"))
+    both = _filter_observatory(Band(600.0, 700.0), Band(650.0, 800.0))
+    assert both.exposure("f", 1.0, pointing, epoch=_EPOCH).bands == (
+        Band(650.0, 700.0),
+    )
+    apart = _filter_observatory(Band(600.0, 640.0), Band(650.0, 800.0))
+    with pytest.raises(ValueError, match="do not overlap"):
+        apart.exposure("f", 1.0, pointing, epoch=_EPOCH)
+    with pytest.raises(ValueError, match="declares a passband"):
+        _two_filters().exposure("red", 1.0, pointing, epoch=_EPOCH)
+    with pytest.raises(ValueError, match="no instrument named"):
+        obs.exposure("g", 1.0, pointing, epoch=_EPOCH)

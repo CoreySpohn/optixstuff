@@ -10,10 +10,12 @@ from jaxtyping import Array
 from optixstuff.coronagraph import AbstractCoronagraph
 from optixstuff.detector import AbstractDetector
 from optixstuff.disperser import AbstractDisperser
+from optixstuff.exposure import Exposure, FramePlan, Pointing
 from optixstuff.instrument import Instrument, WarmEmission, train_throughput
 from optixstuff.optical_elements import AbstractOpticalElement, check_element_names
 from optixstuff.pupil import AbstractPupil, check_pupil_matches_frame
 from optixstuff.speckle import AbstractSpeckleField
+from optixstuff.spectral import Band
 
 __all__ = [
     "Observatory",
@@ -198,6 +200,58 @@ class Observatory(eqx.Module):
                 return SelectedInstrument(self.telescope, instrument)
         raise ValueError(f"no instrument named {name!r}; names are {list(self.names)}")
 
+    def exposure(
+        self,
+        name: str,
+        time_d,
+        pointing: Pointing,
+        plan: FramePlan | None = None,
+        *,
+        epoch,
+    ) -> Exposure:
+        """Build the event of one configuration over its declared passband.
+
+        The commanded band is the intersection of the passbands the
+        configuration and the telescope declare, so a filter imager needs to
+        state its window once, on the filter. An integral-field or split
+        observation builds its own bands and calls ``Exposure`` directly.
+
+        Args:
+            name: The configuration name.
+            time_d: Start of collection in days from ``epoch``.
+            pointing: Commanded roll and optional offset.
+            plan: Whole-frame integration plan, or None.
+            epoch: Day zero of ``time_d``.
+
+        Returns:
+            An :class:`Exposure` with the one band of the shared passband.
+
+        Raises:
+            ValueError: If ``name`` is not a configuration, no element declares a
+                passband, or the declared passbands do not overlap.
+        """
+        view = self.select(name)
+        passbands = view.passbands
+        if not passbands:
+            raise ValueError(
+                f"no element of instrument {name!r} declares a passband; "
+                "build the Exposure with explicit bands"
+            )
+        low = max(band.low_nm for band in passbands)
+        high = min(band.high_nm for band in passbands)
+        if not low < high:
+            raise ValueError(
+                f"the declared passbands of instrument {name!r} do not overlap"
+            )
+        return Exposure(
+            time_d,
+            pointing,
+            plan,
+            epoch=epoch,
+            instrument=name,
+            bands=(Band(low, high),),
+        )
+
 
 class SelectedInstrument(eqx.Module):
     """A derived view of one configuration on the shared telescope.
@@ -257,6 +311,36 @@ class SelectedInstrument(eqx.Module):
     def attenuating_elements(self) -> tuple[AbstractOpticalElement, ...]:
         """The configuration's own train of attenuating elements."""
         return self.instrument.attenuating_elements
+
+    @property
+    def passbands(self) -> tuple[Band, ...]:
+        """Passbands declared by the elements of the telescope and the configuration."""
+        elements = (*self.telescope.attenuating_elements, *self.attenuating_elements)
+        declared = (getattr(element, "passband", None) for element in elements)
+        return tuple(band for band in declared if band is not None)
+
+    def check_passbands(self, bands) -> None:
+        """Refuse a commanded band that misses a declared passband.
+
+        A band overlaps a passband when they share an interval of positive
+        width. Elements that declare no passband make no claim.
+
+        Args:
+            bands: The commanded bands.
+
+        Raises:
+            ValueError: If a band has no overlap with a declared passband.
+        """
+        for passband in self.passbands:
+            for band in bands:
+                if min(band.high_nm, passband.high_nm) <= max(
+                    band.low_nm, passband.low_nm
+                ):
+                    raise ValueError(
+                        f"the commanded band {band!r} does not overlap the "
+                        f"declared passband {passband!r} of instrument "
+                        f"{self.name!r}"
+                    )
 
     @property
     def warm_emission(self) -> WarmEmission | None:
