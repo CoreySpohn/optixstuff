@@ -254,6 +254,11 @@ class SelectedInstrument(eqx.Module):
         return self.instrument.speckle
 
     @property
+    def attenuating_elements(self) -> tuple[AbstractOpticalElement, ...]:
+        """The configuration's own train of attenuating elements."""
+        return self.instrument.attenuating_elements
+
+    @property
     def warm_emission(self) -> WarmEmission | None:
         """The warm emission of the configuration, or None."""
         return self.instrument.warm_emission
@@ -288,7 +293,9 @@ class SelectedInstrument(eqx.Module):
             bands: Concrete observing bands.
             allow_wide_bands: Accept the product's blur for wider observing bands.
         """
-        self.instrument.check_bands(bands, allow_wide_bands=allow_wide_bands)
+        self.instrument.check_bands(
+            bands, selected=self, allow_wide_bands=allow_wide_bands
+        )
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """Union of the telescope's breaks and the configuration's.
@@ -296,9 +303,7 @@ class SelectedInstrument(eqx.Module):
         Returns:
             Sorted unique break wavelengths in nm.
         """
-        own = self.instrument.spectral_breaks_nm(
-            telescope=self.telescope, detector=self.detector
-        )
+        own = self.instrument.spectral_breaks_nm(selected=self)
         shared = np.asarray(self.telescope.spectral_breaks_nm(), dtype=float)
         return np.unique(np.concatenate([shared, np.asarray(own, dtype=float)]))
 
@@ -311,9 +316,7 @@ class SelectedInstrument(eqx.Module):
         Returns:
             The value of the configuration's own hook for this telescope.
         """
-        return self.instrument.spectral_field_lod(
-            band, telescope=self.telescope, detector=self.detector
-        )
+        return self.instrument.spectral_field_lod(band, selected=self)
 
     def system_throughput(self, wavelength_nm):
         """Total throughput: the telescope's train times the configuration's.
@@ -337,9 +340,7 @@ class SelectedInstrument(eqx.Module):
         Returns:
             Effective area in square meters, shaped like ``wavelength_nm``.
         """
-        return self.instrument.effective_area_m2(
-            wavelength_nm, telescope=self.telescope
-        )
+        return self.instrument.effective_area_m2(wavelength_nm, selected=self)
 
     def thermal_photon_rate_per_sr(self, wavelength_nm):
         """Photon rate of the warm telescope's emission per steradian.
@@ -350,9 +351,7 @@ class SelectedInstrument(eqx.Module):
         Returns:
             Photons/s/nm/sr, shaped like ``wavelength_nm``.
         """
-        return self.instrument.thermal_photon_rate_per_sr(
-            wavelength_nm, telescope=self.telescope
-        )
+        return self.instrument.thermal_photon_rate_per_sr(wavelength_nm, selected=self)
 
     def owner_path(self, attribute: str = "") -> str:
         """Path from the observatory to what an accessor reads, in name-key form.

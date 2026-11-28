@@ -236,7 +236,7 @@ def test_t6_field_radius_follows_the_configuration_hook():
     )
 
     class Constant(ox.Instrument):
-        def spectral_field_lod(self, band, *, telescope, detector):
+        def spectral_field_lod(self, band, *, selected):
             return 7.0
 
     custom = ox.Observatory(
@@ -246,6 +246,72 @@ def test_t6_field_radius_follows_the_configuration_hook():
     wide = Band(495.0, 605.0)
     built = Quadrature.build((wide,), custom, field_lod=None)
     assert built.pieces == Quadrature.build((wide,), field_lod=7.0).pieces
+
+
+class _Served(GaussianTableCoronagraph):
+    """The coronagraph a telescope is served: band averaged over 480 to 520 nm."""
+
+
+class _Raw(GaussianTableCoronagraph):
+    """A stored coronagraph that the telescope serves as a different object."""
+
+    def for_telescope(self, telescope):
+        super().for_telescope(telescope)
+        return _Served(bandpass=Band(480.0, 520.0), band_averaged=True)
+
+
+def test_hooks_take_the_view_and_read_every_component_from_it():
+    """Fails if a hook reads a component from ``self`` or is not handed the view.
+
+    Exact (identity and set membership). The stored coronagraph differs from
+    the one the view serves in its breaks and in its band-averaged verdict, so
+    a read from ``self`` returns the stored breaks and accepts a wide band. An
+    override receives the same view the caller holds.
+    """
+    seen = []
+
+    class Reader(ox.Instrument):
+        def spectral_field_lod(self, band, *, selected):
+            seen.append((self.coronagraph, selected))
+            return 7.0
+
+    detector = _detector()
+    stored = _Raw(bandpass=Band(450.0, 550.0), band_averaged=False)
+    observatory = ox.Observatory(
+        ox.Telescope(_pupil()),
+        (Reader("a", detector=detector, coronagraph=stored),),
+    )
+    view = observatory.select("a")
+    assert view.spectral_field_lod(Band(450.0, 550.0)) == 7.0
+    ((own, received),) = seen
+    assert own is stored and isinstance(received, ox.SelectedInstrument)
+    assert isinstance(received.coronagraph, _Served)
+    breaks = view.spectral_breaks_nm()
+    assert {480.0, 520.0} <= set(breaks.tolist())
+    assert not {450.0, 550.0} & set(breaks.tolist())
+    view.check_bands((Band(480.0, 520.0),))
+    with pytest.raises(ValueError, match="Observing band"):
+        view.check_bands((Band(400.0, 800.0),))
+    assert view.attenuating_elements == ()
+
+
+def test_hooks_refuse_a_bare_instrument_as_the_view():
+    """Fails if a hook accepts anything but the view returned by ``select``.
+
+    Exact (a refusal): each of the five hooks raises the shared ``TypeError``
+    for an ``Instrument`` passed as ``selected``.
+    """
+    instrument = _config("a")
+    calls = (
+        lambda: instrument.spectral_field_lod(Band(450.0, 550.0), selected=instrument),
+        lambda: instrument.spectral_breaks_nm(selected=instrument),
+        lambda: instrument.effective_area_m2(550.0, selected=instrument),
+        lambda: instrument.thermal_photon_rate_per_sr(550.0, selected=instrument),
+        lambda: instrument.check_bands((Band(450.0, 550.0),), selected=instrument),
+    )
+    for call in calls:
+        with pytest.raises(TypeError, match=r"Observatory\.select\(name\)"):
+            call()
 
 
 @vv.case("observatory", "code-verification")

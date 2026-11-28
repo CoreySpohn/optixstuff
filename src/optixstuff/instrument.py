@@ -82,6 +82,13 @@ class WarmEmission(eqx.Module):
         )
 
 
+def _require_view(selected) -> None:
+    """Refuse a non-view; imported late because the observatory imports this module."""
+    from optixstuff.observatory import require_selected
+
+    require_selected(selected)
+
+
 def train_throughput(elements, wavelength_nm):
     """Product of the throughputs of one train of elements.
 
@@ -108,7 +115,7 @@ class Instrument(eqx.Module):
     own train of attenuating elements (filters, relay optics), a coronagraph,
     a detector and the optional disperser, speckle field and warm emission. It
     does not know the pupil; the :class:`~optixstuff.Observatory` pairs it with
-    the telescope, and the reads that need the pupil take ``telescope=``. Read a
+    the telescope, and the hooks that read it take the view as ``selected=``. Read a
     configuration through ``observatory.select(name)``, which returns the
     :class:`~optixstuff.SelectedInstrument` view with every read in one place.
 
@@ -162,38 +169,43 @@ class Instrument(eqx.Module):
         ):
             raise ValueError("flux_scale must be finite and positive")
 
-    def check_bands(self, bands, *, allow_wide_bands=False) -> None:
+    def check_bands(self, bands, *, selected, allow_wide_bands=False) -> None:
         """Check the observing bands against the installed coronagraph product.
 
         Args:
             bands: Concrete observing bands.
+            selected: The view returned by ``Observatory.select``; every
+                component is read from it, never from ``self``.
             allow_wide_bands: Accept the product's blur for wider observing bands.
         """
-        if self.coronagraph is not None:
-            self.coronagraph.check_bands(bands, allow_wide_bands=allow_wide_bands)
+        _require_view(selected)
+        coronagraph = selected.coronagraph
+        if coronagraph is not None:
+            coronagraph.check_bands(bands, allow_wide_bands=allow_wide_bands)
 
-    def spectral_breaks_nm(self, *, telescope, detector) -> np.ndarray:
+    def spectral_breaks_nm(self, *, selected) -> np.ndarray:
         """Combine the breaks of this configuration's train and detector yield.
 
         The telescope's own breaks are added by the selected view, not here.
 
         Args:
-            telescope: The ``Telescope`` of the observatory; unused by this
-                default, accepted so every configuration hook has one signature.
-            detector: The detector to read, as resolved by the view.
+            selected: The view returned by ``Observatory.select``; the train,
+                detector, coronagraph, disperser and speckle field are read
+                from it, never from ``self``.
 
         Returns:
             Sorted union of the break wavelengths in nm of the optical train,
             detector, coronagraph, disperser and speckle field.
         """
-        optional = (self.coronagraph, self.disperser, self.speckle)
+        _require_view(selected)
+        optional = (selected.coronagraph, selected.disperser, selected.speckle)
         return spectral_breaks(
-            *self.attenuating_elements,
-            detector,
+            *selected.attenuating_elements,
+            selected.detector,
             *(model for model in optional if model is not None),
         )
 
-    def spectral_field_lod(self, band, *, telescope, detector) -> float:
+    def spectral_field_lod(self, band, *, selected) -> float:
         """Field radius the detector spans, in lambda/D at the center of ``band``.
 
         The half-diagonal of the detector: the largest separation from the
@@ -211,20 +223,23 @@ class Instrument(eqx.Module):
 
         Args:
             band: The wavelength band whose center sets the lambda/D scale.
-            telescope: The ``Telescope`` whose pupil sets the lambda/D scale
-                when there is no coronagraph.
-            detector: The detector whose half-diagonal is read.
+            selected: The view returned by ``Observatory.select``; the
+                detector, the coronagraph bound to the telescope and the pupil
+                are read from it, never from ``self``.
 
         Returns:
             The detector half-diagonal in lambda/D at the band center.
         """
+        _require_view(selected)
+        detector = selected.detector
         ny, nx = detector.shape
         half_diagonal_arcsec = 0.5 * math.hypot(ny, nx) * detector.pixel_scale_arcsec
-        if self.coronagraph is None:
-            diameter_m = float(telescope.pupil.diameter("circumscribed"))
+        coronagraph = selected.coronagraph
+        if coronagraph is None:
+            diameter_m = float(selected.pupil.diameter("circumscribed"))
             frame = Frame(band.center_nm, diameter_m, "circumscribed")
         else:
-            frame = self.coronagraph.frame
+            frame = coronagraph.frame
         return half_diagonal_arcsec / float(frame.lod_to_arcsec(band.center_nm))
 
     def throughput(self, wavelength_nm: float) -> float:
@@ -240,7 +255,7 @@ class Instrument(eqx.Module):
         """
         return train_throughput(self.attenuating_elements, wavelength_nm)
 
-    def effective_area_m2(self, wavelength_nm: float, *, telescope) -> float:
+    def effective_area_m2(self, wavelength_nm: float, *, selected) -> float:
         """Collecting area times both throughput trains times the flux scale.
 
         The photon rate collected from a source of unit flux density is this
@@ -249,19 +264,22 @@ class Instrument(eqx.Module):
 
         Args:
             wavelength_nm: Wavelength in nanometers, scalar or an array.
-            telescope: The ``Telescope`` with the pupil and its own train.
+            selected: The view returned by ``Observatory.select``; the pupil,
+                both trains and the flux scale are read from it, never from
+                ``self``.
 
         Returns:
             Effective area in square meters, shaped like ``wavelength_nm``.
         """
+        _require_view(selected)
         return (
-            telescope.pupil.collecting_area_m2
-            * telescope.throughput(wavelength_nm)
-            * self.throughput(wavelength_nm)
-            * self.flux_scale
+            selected.pupil.collecting_area_m2
+            * selected.telescope.throughput(wavelength_nm)
+            * train_throughput(selected.attenuating_elements, wavelength_nm)
+            * selected.flux_scale
         )
 
-    def thermal_photon_rate_per_sr(self, wavelength_nm: float, *, telescope) -> float:
+    def thermal_photon_rate_per_sr(self, wavelength_nm: float, *, selected) -> float:
         """Photon rate of the warm telescope's own emission per steradian.
 
         The radiance of :class:`WarmEmission` times the geometric collecting
@@ -269,30 +287,34 @@ class Instrument(eqx.Module):
         throughput train, because the effective emissivity already includes the
         cold transmission, nor the flux scale, which calibrates sky photons.
         Multiply by the aperture solid angle for the rate in an aperture. Zero
-        when ``warm_emission`` is None.
+        when the warm emission is None.
 
         Args:
             wavelength_nm: Wavelength in nanometers, scalar or an array.
-            telescope: The ``Telescope`` whose pupil sets the area.
+            selected: The view returned by ``Observatory.select``; the pupil,
+                the warm emission and the flux scale are read from it, never
+                from ``self``.
 
         Returns:
             Photons/s/nm/sr, shaped like ``wavelength_nm``.
         """
+        _require_view(selected)
         if isinstance(wavelength_nm, (tuple, list)):
             wavelength_nm = jnp.asarray(wavelength_nm)
-        area = telescope.pupil.collecting_area_m2
-        if self.warm_emission is None:
-            dtype = jnp.result_type(wavelength_nm, area, self.flux_scale, 1.0)
+        area = selected.pupil.collecting_area_m2
+        warm_emission = selected.warm_emission
+        if warm_emission is None:
+            dtype = jnp.result_type(wavelength_nm, area, selected.flux_scale, 1.0)
             return jnp.zeros(jnp.shape(wavelength_nm), dtype=dtype)
         dtype = jnp.result_type(
             wavelength_nm,
             area,
-            self.warm_emission.temperature_K,
-            self.warm_emission.effective_emissivity,
+            warm_emission.temperature_K,
+            warm_emission.effective_emissivity,
             1.0,
         )
         wavelength = jnp.asarray(wavelength_nm, dtype=dtype)
-        return self.warm_emission.photon_radiance(wavelength) * area
+        return warm_emission.photon_radiance(wavelength) * area
 
     def __repr__(self) -> str:
         """Tree-shaped summary of every component.
