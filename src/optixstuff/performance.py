@@ -1552,7 +1552,11 @@ class PerformanceCurves(eqx.Module):
 
     - ``aperture_mean``: the exact-coverage aperture of ``rule`` read at (s, 0),
       the +x axis. It is the same number at every angle for a rotationally
-      symmetric map; for a 2D map it is a single cut.
+      symmetric map; for a 2D map it is a single cut. The leakage of a
+      non-axisymmetric coronagraph can vary with azimuth at fixed separation (a
+      vortex at a few lambda/D varies fourfold around the star), so a curve read
+      at the +x cut can differ from the leakage at another position angle by
+      that factor; use ``coronagraphoto.aperture_rates`` for an off-cut position.
     - ``aperture_ring_mean``: the same aperture averaged over position angle,
       (1 / 2 pi) times the integral over phi of the aperture sum centred at
       (s cos phi, s sin phi). For a source-centered circle, each center uses
