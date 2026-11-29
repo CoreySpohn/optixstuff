@@ -1103,9 +1103,7 @@ def _compose(interpolant, size, moments, points):
         return blocks
 
     # The blocks are a host float64 table; the Reduction narrows them once.
-    return host_build(
-        build, moments, points, dtype=np.float64, what="the quadrature operator"
-    )
+    return host_build(build, moments, points, what="the quadrature operator")
 
 
 # Host rules keyed by digests, never by array. Each entry holds the padded blocks

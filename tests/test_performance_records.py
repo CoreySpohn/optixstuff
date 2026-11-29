@@ -1138,8 +1138,8 @@ def test_ring_symmetrized_returns_working_precision(precision):
     )
 
 
-def test_ring_symmetrized_refuses_traced_image():
-    """Fails if a traced image reaches the host ring build."""
+def test_ring_symmetrized_photometry_guard_refuses_traced_image():
+    """Fails if a traced image gets past the host photometry guard."""
     from optixstuff.performance import ring_symmetrized
 
     _, star, _ = _modulated_star()

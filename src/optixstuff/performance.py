@@ -21,7 +21,7 @@ from hwoutils.interpolation import interp_linear
 from hwoutils.leaves import is_traced
 from hwoutils.map_coordinates import map_coordinates
 from hwoutils.numerics import COARSEST
-from hwoutils.precision import host_build, like
+from hwoutils.precision import host_build, like, precision_of
 from scipy.interpolate import CubicSpline, PchipInterpolator
 from scipy.optimize import root_scalar
 from scipy.sparse import csr_array, vstack
@@ -985,21 +985,21 @@ def _rule_samples(rule, psf, source_position, oversample=CORE_OVERSAMPLE):
 
 
 def _rule_weights(rule, psf, source_position, oversample):
-    """Aggregate the common subpixel coverage to native fractional pixel weights."""
+    """Aggregate the common subpixel coverage to native fractional pixel weights.
+
+    Runs inside the performance-curves host build, which supplies float64.
+    """
     _require_host_photometry(psf, source_position)
-    with jax.enable_x64():  # precision-ok: host build of native exact-coverage weights
-        _, weights, sy, sx, factor = _rule_samples(
-            rule, psf, source_position, oversample
-        )
-        ny, nx = weights.shape[0] // factor, weights.shape[1] // factor
-        # A fully covered subpixel has unit area in subpixel coordinates.
-        # The collected area per native cell gives its fractional coverage.
-        subpixels = PixelGrid.regular(weights.shape, 1, "pixel")
-        pixels = PixelGrid.regular((ny, nx), factor, "pixel")
-        coverage = Image(weights, subpixels, (), Measure.integral(), "aperture_area")
-        collected = integrate_footprints(coverage, footprint_overlap(subpixels, pixels))
-        native = collected.density("grid").data
-        return jax.lax.dynamic_update_slice(jnp.zeros(psf.grid.shape), native, (sy, sx))
+    _, weights, sy, sx, factor = _rule_samples(rule, psf, source_position, oversample)
+    ny, nx = weights.shape[0] // factor, weights.shape[1] // factor
+    # A fully covered subpixel has unit area in subpixel coordinates.
+    # The collected area per native cell gives its fractional coverage.
+    subpixels = PixelGrid.regular(weights.shape, 1, "pixel")
+    pixels = PixelGrid.regular((ny, nx), factor, "pixel")
+    coverage = Image(weights, subpixels, (), Measure.integral(), "aperture_area")
+    collected = integrate_footprints(coverage, footprint_overlap(subpixels, pixels))
+    native = collected.density("grid").data
+    return jax.lax.dynamic_update_slice(jnp.zeros(psf.grid.shape), native, (sy, sx))
 
 
 def _host_source_pixel(grid, source_position):
@@ -1532,7 +1532,7 @@ def ring_symmetrized(image, grid=None, n_theta=None):
         image,
         grid,
         n_theta,
-        ref=image.data,
+        dtype=precision_of(image.data),
         what="ring_symmetrized",
     )
 
@@ -2264,7 +2264,6 @@ def _performance_curves(
         images,
         stellars,
         locations,
-        dtype=np.float64,
         what="performance_curves",
     )
     contrast = np.divide(
