@@ -359,43 +359,6 @@ def _require_host_photometry(*inputs):
         )
 
 
-def _measure_circular_aperture(
-    psf,
-    radius_pix,
-    pixel_scale_lod,
-    oversample,
-    half_width_pix,
-    star_psf=None,
-    nominal_center=None,
-    star_frame=None,
-):
-    """Host measurement boundary using float64 to resolve faint stellar leakage."""
-    _require_host_photometry(
-        psf, radius_pix, pixel_scale_lod, star_psf, nominal_center, star_frame
-    )
-    with jax.enable_x64():  # precision-ok: host aperture sums resolve faint leakage
-        psf = jnp.asarray(
-            psf,
-            dtype=jnp.float64,  # precision-ok: host PSF for aperture quadrature
-        )
-        if star_psf is not None:
-            star_psf = jnp.asarray(
-                star_psf,
-                dtype=jnp.float64,  # precision-ok: host faint stellar PSF
-            )
-        values = circular_aperture(
-            psf,
-            radius_pix,
-            pixel_scale_lod,
-            oversample=oversample,
-            half_width_pix=half_width_pix,
-            nominal_center=nominal_center,
-            star_frame=star_frame,
-            star_psf=star_psf,
-        )
-        return tuple(float(value) for value in values)
-
-
 @functools.partial(
     jax.jit, static_argnames=("oversample", "half_width_pix", "return_samples")
 )
