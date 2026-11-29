@@ -18,13 +18,14 @@ from optixstuff.grids import (
     Image,
     Measure,
     PixelGrid,
+    _check_shift,
     _footprint_integral,
     _overlap_integral,
     _reads_footprint,
     _resample,
-    _shift_pixels,
     footprint_overlap,
     integrate_footprints,
+    require_grid_for_shift,
 )
 from optixstuff.pupil import check_pupil_matches_frame
 from optixstuff.spectral import Band, same_wavelength, spectral_breaks
@@ -49,15 +50,7 @@ def _wavelength_le(a, b):
     return a <= b or same_wavelength(a, b)
 
 
-def _require_grid_for_shift(shift_arcsec):
-    """Raise when a shift is requested without a target grid."""
-    if shift_arcsec is not None:
-        raise ValueError("shift_arcsec needs a grid; native samples are not shifted")
-
-
-def on_grid(
-    image: Image, grid: PixelGrid, *, shift_arcsec=None, wavelength_nm=None
-) -> Image:
+def on_grid(image: Image, grid: PixelGrid, *, shift_pix=None) -> Image:
     """Put a native product on a requested grid.
 
     Resample using the product's frame; reconcile different lod frames via sky.
@@ -84,23 +77,18 @@ def on_grid(
     Args:
         image: Native product Image.
         grid: Requested PixelGrid.
-        shift_arcsec: Optional (x, y) displacement of the image in arcsec along
-            the grid's unit axes; may be traced. None is the unshifted read.
-            A measured piecewise-constant cell integral collects the covered
-            fraction of each cell on the displaced pixels (axis-aligned maps).
-        wavelength_nm: Wavelength defining lambda/D, needed only to convert
-            ``shift_arcsec`` for a lod ``grid``.
+        shift_pix: Optional displacement of the finished image, shape (2,),
+            (columns, rows) in pixels of ``grid``; may be traced, as in
+            ``resample``. None is the unshifted read. A measured
+            piecewise-constant cell integral collects the covered fraction of
+            each cell on the displaced pixels (axis-aligned maps).
 
     Returns:
         The product on ``grid``.
     """
     source = image.grid
     target = grid
-    shift = (
-        None
-        if shift_arcsec is None
-        else _shift_pixels(grid, shift_arcsec, wavelength_nm)
-    )
+    shift = _check_shift(shift_pix)
     measured_cells = (
         image.measure == Measure.integral() and image.reconstruction == "nearest"
     )
@@ -389,7 +377,7 @@ class AbstractImagingCoronagraph(AbstractCoronagraph):
         stellar_diameter_lod,
         *,
         grid: PixelGrid | None = None,
-        shift_arcsec=None,
+        shift_pix=None,
     ) -> Image:
         """Finite-star flux fractions; table grid=None retains native samples.
 
@@ -398,9 +386,12 @@ class AbstractImagingCoronagraph(AbstractCoronagraph):
             stellar_diameter_lod: Angular diameter of the star in lambda/D.
             grid: Grid the Image is returned on; None keeps the native samples
                 (table implementations).
-            shift_arcsec: Optional (x, y) displacement of the rendered image on
-                ``grid`` in arcsec, along the grid's axes (the detector frame); may
-                be traced. None is the unshifted render. It needs ``grid``.
+            shift_pix: Optional displacement of the rendered image on ``grid``, shape
+                (2,), (columns, rows) in pixels of ``grid``; may be traced. None is
+                the unshifted render, number for number. It needs ``grid``, is
+                independent of the source offsets and of the grid orientation, and
+                is passed by a caller only when set, so an implementation without
+                the keyword raises TypeError once an offset exists.
 
         Returns:
             Stellar flux fraction per cell.
@@ -414,7 +405,7 @@ class AbstractImagingCoronagraph(AbstractCoronagraph):
         y_lod,
         *,
         grid: PixelGrid | None = None,
-        shift_arcsec=None,
+        shift_pix=None,
     ) -> SourcePSFs:
         """Source fractions; table grid=None retains native samples and metadata.
 
@@ -428,21 +419,25 @@ class AbstractImagingCoronagraph(AbstractCoronagraph):
             y_lod: Source y positions in lambda/D.
             grid: Grid the Image is returned on; None keeps the native samples
                 (table implementations).
-            shift_arcsec: Optional (x, y) displacement of the rendered image on
-                ``grid`` in arcsec, along the grid's axes (the detector frame); may
-                be traced. None is the unshifted render. It needs ``grid``.
+            shift_pix: Optional displacement of the rendered image on ``grid``
+                in pixels, as for ``stellar_map``.
 
         Returns:
             Flux fraction per cell for each source and the per-source admission mask.
         """
 
     @abc.abstractmethod
-    def uniform_sky_map(self, wavelength_nm, *, grid: PixelGrid) -> Image:
+    def uniform_sky_map(
+        self, wavelength_nm, *, grid: PixelGrid, shift_pix=None
+    ) -> Image:
         """Dimensionless, intensive transmission sampled on the requested grid.
 
         Args:
             wavelength_nm: Wavelength in nm.
             grid: Grid the Image is sampled on.
+            shift_pix: Optional (columns, rows) displacement on ``grid`` in
+                pixels, as for ``stellar_map``; the transmission pattern moves
+                with the star and the sources.
 
         Returns:
             Dimensionless, intensive transmission for uniform illumination.
@@ -465,7 +460,7 @@ class AbstractSceneCoronagraph(AbstractImagingCoronagraph):
 
     @abc.abstractmethod
     def render_scene(
-        self, scene: Image, wavelength_nm, *, grid: PixelGrid
+        self, scene: Image, wavelength_nm, *, grid: PixelGrid, shift_pix=None
     ) -> SceneRender:
         """Redistribute per-pixel flux; only illuminated sources require support.
 
@@ -473,6 +468,9 @@ class AbstractSceneCoronagraph(AbstractImagingCoronagraph):
             scene: Per-pixel flux Image of the scene.
             wavelength_nm: Wavelength in nm.
             grid: Output grid.
+            shift_pix: Optional (columns, rows) displacement on ``grid`` in
+                pixels, as for ``stellar_map``. An implementation that cannot
+                honor it (the disk operators) raises NotImplementedError.
 
         Returns:
             The redistributed flux on ``grid`` and its support flag.
@@ -529,29 +527,24 @@ class AbstractTableCoronagraph(AbstractImagingCoronagraph):
         """Supply native PSFs with their source admission mask."""
 
     def stellar_map(
-        self, wavelength_nm, stellar_diameter_lod, *, grid=None, shift_arcsec=None
+        self, wavelength_nm, stellar_diameter_lod, *, grid=None, shift_pix=None
     ):
         """Per-pixel stellar fraction on grid, using the stellar product's frame.
 
         Args:
-            wavelength_nm: Wavelength in nm; ignored by monochromatic tables
-                except to express ``shift_arcsec`` in lambda/D.
+            wavelength_nm: Wavelength in nm; ignored by monochromatic tables.
             stellar_diameter_lod: Angular diameter of the star in lambda/D.
             grid: Grid the Image is returned on; None keeps the native samples.
-            shift_arcsec: Optional (x, y) displacement on ``grid``, in arcsec.
+            shift_pix: Optional (columns, rows) displacement on ``grid`` in pixels.
 
         Returns:
             Stellar flux fraction per pixel.
         """
         image = self._native_stellar_map(stellar_diameter_lod)
-        if grid is None:
-            _require_grid_for_shift(shift_arcsec)
-            return image
-        return on_grid(
-            image, grid, shift_arcsec=shift_arcsec, wavelength_nm=wavelength_nm
-        )
+        require_grid_for_shift(grid, shift_pix)
+        return image if grid is None else on_grid(image, grid, shift_pix=shift_pix)
 
-    def source_psfs(self, wavelength_nm, x_lod, y_lod, *, grid=None, shift_arcsec=None):
+    def source_psfs(self, wavelength_nm, x_lod, y_lod, *, grid=None, shift_pix=None):
         """Per-pixel source fractions on grid; x indexes columns, y indexes rows.
 
         Args:
@@ -559,26 +552,20 @@ class AbstractTableCoronagraph(AbstractImagingCoronagraph):
             x_lod: Source x positions in lambda/D.
             y_lod: Source y positions in lambda/D.
             grid: Grid the Image is returned on; None keeps the native samples.
-            shift_arcsec: Optional (x, y) displacement on ``grid``, in arcsec.
+            shift_pix: Optional (columns, rows) displacement on ``grid`` in pixels.
 
         Returns:
             Flux fraction per pixel for each source and the per-source admission mask.
         """
         result = self._native_source_psfs(x_lod, y_lod)
+        require_grid_for_shift(grid, shift_pix)
         if grid is None:
-            _require_grid_for_shift(shift_arcsec)
             return result
         return SourcePSFs(
-            on_grid(
-                result.image,
-                grid,
-                shift_arcsec=shift_arcsec,
-                wavelength_nm=wavelength_nm,
-            ),
-            result.valid,
+            on_grid(result.image, grid, shift_pix=shift_pix), result.valid
         )
 
-    def uniform_sky_map(self, wavelength_nm, *, grid):
+    def uniform_sky_map(self, wavelength_nm, *, grid, shift_pix=None):
         """Sample dimensionless transmission without multiplying by pixel area.
 
         The transmission is read at the pixel centers, not averaged over each
@@ -590,11 +577,12 @@ class AbstractTableCoronagraph(AbstractImagingCoronagraph):
         Args:
             wavelength_nm: Wavelength in nm; ignored by monochromatic tables.
             grid: Grid the Image is sampled on.
+            shift_pix: Optional (columns, rows) displacement on ``grid`` in pixels.
 
         Returns:
             Dimensionless transmission on ``grid``.
         """
-        return on_grid(self.sky_trans, grid)
+        return on_grid(self.sky_trans, grid, shift_pix=shift_pix)
 
 
 class MultiBandCoronagraph(AbstractCoronagraph):

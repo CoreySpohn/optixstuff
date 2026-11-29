@@ -68,9 +68,10 @@ class AbstractOpticalElement(eqx.Module):
         name: Optional key that addresses the element in a train (a model
             path such as ``attenuating_elements[mirror]``); None, the default,
             leaves the element addressed by position.
-        image_offset_mas: Optional (x, y) displacement the element imposes on
-            the image, in mas along the detector axes (a filter wedge, say);
-            None, the default, is no displacement and holds no leaf.
+        image_offset_mas: Optional (x, y) displacement of the final image,
+            downstream of the coronagraph, in mas along the detector axes (a
+            filter wedge, say); None, the default, is no displacement and holds
+            no leaf. A telescope-train element may not set it.
     """
 
     name: str | None = eqx.field(default=None, static=True, kw_only=True)

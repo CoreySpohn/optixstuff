@@ -279,6 +279,18 @@ class SelectedInstrument(eqx.Module):
             raise TypeError("telescope must be a Telescope")
         if not isinstance(self.instrument, Instrument):
             raise TypeError("instrument must be an Instrument")
+        offset_owners = [
+            element.name or type(element).__name__
+            for element in self.telescope.attenuating_elements
+            if element.image_offset_mas is not None
+        ]
+        if offset_owners:
+            raise ValueError(
+                f"telescope elements {offset_owners} set image_offset_mas; an offset "
+                "upstream of the coronagraph is a pointing error on the mask, not an "
+                "image offset, so only configuration elements and the detector may "
+                "declare one"
+            )
 
     @property
     def name(self) -> str:
@@ -320,7 +332,8 @@ class SelectedInstrument(eqx.Module):
 
         The sum of the ``image_offset_mas`` of the configuration's train of
         attenuating elements and the ``registration_mas`` of its detector. The
-        offset is in the detector frame: it does not turn with the roll.
+        offset is in the detector frame: it does not turn with the roll. Convert
+        it once with ``grid.shift_to_pixels`` for the ``shift_pix`` reads.
 
         Returns:
             An (x, y) array in arcsec, or None when no part declares an offset

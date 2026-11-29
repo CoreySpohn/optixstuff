@@ -408,6 +408,12 @@ class PixelGrid:
         (a, b), (c, d) = self.basis
         return _XY(a * dx + b * dy, c * dx + d * dy)
 
+    def _basis_inverse(self, x, y):
+        """Apply the inverse of the basis to (x, y): pixel offsets, no center."""
+        (a, b), (c, d) = self.basis
+        det = a * d - b * c
+        return (d * x - b * y) / det, (a * y - c * x) / det
+
     def unit_to_pixel(self, x, y):
         """Invert the basis and center, returning named pixel coordinates (x,y).
 
@@ -418,12 +424,32 @@ class PixelGrid:
         Returns:
             Named (x, y) pixel coordinates.
         """
-        (a, b), (c, d) = self.basis
-        det = a * d - b * c
-        x, y = jnp.asarray(x), jnp.asarray(y)
-        return _XY(
-            (d * x - b * y) / det + self.center_x, (a * y - c * x) / det + self.center_y
-        )
+        dx, dy = self._basis_inverse(jnp.asarray(x), jnp.asarray(y))
+        return _XY(dx + self.center_x, dy + self.center_y)
+
+    def shift_to_pixels(self, shift):
+        """Convert a displacement in the grid's unit to pixels, for ``shift_pix``.
+
+        Applies the inverse of the basis alone: a displacement has no center.
+        The (x, y) axes are the grid's own unit axes, so the result is the
+        detector-frame pixel shift that does not turn with the sky orientation.
+        Linear and differentiable in ``shift``, which may be traced.
+
+        Args:
+            shift: Displacement (x, y) in the grid's unit (arcsec, or lambda/D
+                for a lod grid); shape (2,).
+
+        Returns:
+            Floating array (columns, rows) of shape (2,), in pixels of this grid.
+
+        Raises:
+            ValueError: If ``shift`` does not have shape (2,).
+        """
+        shift = jnp.asarray(shift)
+        if shift.shape != (2,):
+            raise ValueError("shift must have shape (2,): (x, y) in the grid's unit")
+        shift = shift.astype(jnp.result_type(shift, 1.0))
+        return jnp.stack(self._basis_inverse(shift[0], shift[1]))
 
     @property
     def is_geometric(self) -> bool:
@@ -1064,32 +1090,37 @@ def _require_axis_aligned(name, source_grid, target_grid, mapping):
             )
 
 
-def _shift_pixels(target_grid, shift_arcsec, wavelength_nm):
-    """Image displacement in target pixels (x, y) from an (x, y) shift in arcsec.
+def _check_shift(shift_pix):
+    """Validate ``shift_pix``: None passes; else a float (2,) host or traced array.
 
-    The shift is along the target grid's own unit axes (the detector frame),
-    so it does not turn with the grid's orientation. A positive x shift moves
-    the content toward increasing target x. An arcsec grid reads the shift
-    directly; a lod grid needs the wavelength that defines its lambda/D.
+    A concrete value is held on the host in float64, so a host shift keeps the
+    host path (and a host ``coverage``); a tracer stays a tracer.
     """
-    shift = jnp.asarray(shift_arcsec)
-    shift = shift.astype(jnp.result_type(shift, 1.0))
+    if shift_pix is None:
+        return None
+    if isinstance(shift_pix, jax.core.Tracer):
+        shift = shift_pix
+        if shift.shape != (2,):
+            raise ValueError("shift_pix must have shape (2,): (columns, rows)")
+        return shift.astype(jnp.result_type(shift, 1.0))
+    shift = np.asarray(shift_pix, dtype=np.float64)
     if shift.shape != (2,):
-        raise ValueError("shift_arcsec must have shape (2,): (x, y) in arcsec")
-    if target_grid.unit == "lod":
-        if wavelength_nm is None:
-            raise ValueError("a lod grid needs wavelength_nm to convert shift_arcsec")
-        shift = shift / target_grid.frame.lod_to_arcsec(wavelength_nm)
-    elif target_grid.unit != "arcsec":
-        raise ValueError("shift_arcsec needs an arcsec or lod target grid")
-    (a, b), (c, d) = target_grid.basis
-    determinant = a * d - b * c
-    return jnp.stack(
-        [
-            (d * shift[0] - b * shift[1]) / determinant,
-            (a * shift[1] - c * shift[0]) / determinant,
-        ]
-    )
+        raise ValueError("shift_pix must have shape (2,): (columns, rows)")
+    return shift
+
+
+def require_grid_for_shift(grid, shift_pix):
+    """Raise when a shift is requested without the grid it is measured on.
+
+    Args:
+        grid: The requested grid, or None for native samples.
+        shift_pix: The requested ``shift_pix``, or None.
+
+    Raises:
+        ValueError: If ``shift_pix`` is given and ``grid`` is None.
+    """
+    if shift_pix is not None and grid is None:
+        raise ValueError("shift_pix needs a grid; native samples are not shifted")
 
 
 def _axis_positions(source_grid, target_grid, mapping, shift=None):
@@ -1319,6 +1350,7 @@ def coverage(
     reconstruction: str | None = None,
     measure: Measure | None = None,
     valid=None,
+    shift_pix=None,
 ):
     """Boolean (ny, nx) of target pixels wholly inside the source footprint.
 
@@ -1373,6 +1405,11 @@ def coverage(
         valid: Optional boolean of ``source_grid.shape``, True where a source
             cell holds data; a host or JAX array. Requires ``reconstruction``
             and ``measure``. None means every cell holds data.
+        shift_pix: Optional displacement (columns, rows) of the finished image in
+            target pixels, as in ``resample``; shape (2,), may be traced. The
+            target pixel corners are displaced by it, so the footprint tested is
+            the one the shifted read samples. None is the unshifted footprint;
+            a traced shift gives a traced array.
 
     Returns:
         Boolean array of shape ``target_grid.shape``, True where a target pixel is
@@ -1401,6 +1438,7 @@ def coverage(
             )
         if tuple(np.shape(valid)) != tuple(source_grid.shape):
             raise ValueError("valid must have the source grid's shape")
+    shift = _check_shift(shift_pix)
     mapping = _pixel_map(source_grid, target_grid)
     if reconstruction is None:
         margin_x = margin_y = margin
@@ -1408,11 +1446,14 @@ def coverage(
         margin_x, margin_y = _read_margins(
             source_grid, target_grid, reconstruction, measure, mapping
         )
-    traced = _traced(mapping)
+    traced = _traced(mapping, shift)
     xp = jnp if traced else np
-    rows, columns = xp.indices(target_grid.shape, dtype=mapping.dtype)
+    dtype = jax.dtypes.canonicalize_dtype(mapping.dtype) if traced else mapping.dtype
+    rows, columns = xp.indices(target_grid.shape, dtype=dtype)
     dx = columns - target_grid.center_x
     dy = rows - target_grid.center_y
+    if shift is not None:
+        dx, dy = dx - shift[0], dy - shift[1]
     ny, nx = source_grid.shape
     tolerance = 1e-9
     covered = xp.ones(target_grid.shape, dtype=bool)
@@ -1450,8 +1491,7 @@ def resample(
     *,
     reconstruction: str | None = None,
     pad_factor: float = 2,
-    shift_arcsec=None,
-    wavelength_nm=None,
+    shift_pix=None,
 ) -> Image:
     """Resample in one affine interpolation, respecting centers and full bases.
 
@@ -1545,23 +1585,22 @@ def resample(
             None.
         pad_factor: Padding factor of the band-limited zero extension, at least
             one; ignored for other reconstructions.
-        shift_arcsec: Optional (x, y) displacement of the image in arcsec along
-            the target grid's unit axes; may be traced. A positive x moves the
-            content toward increasing target x. None (the default) is the
-            unshifted read, number for number. A shift of the sampling points
-            only, so it composes with any pointing already in the grids.
-        wavelength_nm: Wavelength defining lambda/D, needed only to convert
-            ``shift_arcsec`` when ``target_grid`` is a lod grid.
+        shift_pix: Optional displacement of the finished image, shape (2,),
+            (columns, rows) in pixels of ``target_grid``; may be traced. A
+            positive x moves the content toward increasing column. None (the
+            default) is the unshifted read, number for number. It displaces the
+            sampling points only, so it composes with any pointing already in
+            the grids, and it does not turn with the grid orientation. Convert a
+            displacement in arcsec or lambda/D with ``PixelGrid.shift_to_pixels``.
+            The linear and nearest reads are piecewise linear in the shift, so
+            their gradient has a kink at every whole-pixel shift.
 
     Returns:
         The Image on ``target_grid``.
     """
-    shift = (
-        None
-        if shift_arcsec is None
-        else _shift_pixels(target_grid, shift_arcsec, wavelength_nm)
+    return _resample(
+        image, target_grid, reconstruction, pad_factor, _check_shift(shift_pix)
     )
-    return _resample(image, target_grid, reconstruction, pad_factor, shift)
 
 
 def _resample(image, target_grid, reconstruction, pad_factor, shift):
