@@ -1109,6 +1109,22 @@ def _check_shift(shift_pix):
     return shift
 
 
+def _working_dtype(*values):
+    """Floating dtype of the traced values among ``values``, from the tree alone.
+
+    A host map or a host shift joins a traced computation at the precision of
+    the traced leaves, so a float32 shift computes in float32 in an x64
+    process; the x64 flag plays no part.
+    """
+    traced = [value for value in values if isinstance(value, jax.core.Tracer)]
+    return jnp.result_type(*traced, 1.0)
+
+
+def _at_dtype(value, dtype):
+    """``value`` as a JAX array of ``dtype``, or None."""
+    return None if value is None else jnp.asarray(value, dtype=dtype)
+
+
 def require_grid_for_shift(grid, shift_pix):
     """Raise when a shift is requested without the grid it is measured on.
 
@@ -1131,8 +1147,11 @@ def _axis_positions(source_grid, target_grid, mapping, shift=None):
     """
     traced = _traced(mapping, shift)
     xp = jnp if traced else np
-    # A host map under a traced shift is built in the working precision.
-    dtype = jax.dtypes.canonicalize_dtype(mapping.dtype) if traced else mapping.dtype
+    dtype = mapping.dtype
+    if traced:
+        # A host map under a traced shift is built in the shift's precision.
+        dtype = _working_dtype(mapping, shift)
+        mapping, shift = _at_dtype(mapping, dtype), _at_dtype(shift, dtype)
     axes = []
     for axis, source_center, target_center in (
         (0, source_grid.center_x, target_grid.center_x),
@@ -1216,7 +1235,7 @@ def _overlap_integral(image, source_grid, target_grid, shift):
     ):
         positions = jnp.asarray(positions)
         left, right = positions - width / 2, positions + width / 2
-        cells = jnp.arange(n)
+        cells = jnp.arange(n, dtype=positions.dtype)
         overlap = jnp.minimum(right[:, None], cells + 0.5) - jnp.maximum(
             left[:, None], cells - 0.5
         )
@@ -1448,7 +1467,11 @@ def coverage(
         )
     traced = _traced(mapping, shift)
     xp = jnp if traced else np
-    dtype = jax.dtypes.canonicalize_dtype(mapping.dtype) if traced else mapping.dtype
+    dtype = mapping.dtype
+    if traced:
+        # A host map under a traced shift is tested in the shift's precision.
+        dtype = _working_dtype(mapping, shift)
+        mapping, shift = _at_dtype(mapping, dtype), _at_dtype(shift, dtype)
     rows, columns = xp.indices(target_grid.shape, dtype=dtype)
     dx = columns - target_grid.center_x
     dy = rows - target_grid.center_y
@@ -1683,7 +1706,13 @@ def _resample(image, target_grid, reconstruction, pad_factor, shift):
         else:
             # Sampling moves the sampling points opposite to the image;
             # deposition moves the target pixels with it.
-            delta = shift if deposit_flux else -(mapping @ shift)
+            delta = (
+                shift
+                if deposit_flux
+                else -(_at_dtype(mapping, _working_dtype(mapping, shift)) @ shift)
+                if _traced(mapping, shift)
+                else -(mapping @ shift)
+            )
         if traced:
             x, y = from_grid.coordinates(dtype=dtype)
             if not _same_orientation(from_grid.orientation, to_grid.orientation):
@@ -1698,12 +1727,21 @@ def _resample(image, target_grid, reconstruction, pad_factor, shift):
                 from_grid.center_x,
                 from_grid.center_y,
             )
+            traced_delta = isinstance(delta, jax.core.Tracer)
             if delta is not None:
-                origin = origin + delta
+                # A traced displacement joins the host origin at the image's
+                # precision, never the x64 flag's.
+                origin = (
+                    _at_dtype(origin, dtype) + delta.astype(dtype)
+                    if traced_delta
+                    else origin + delta
+                )
             rows, columns = np.indices(from_grid.shape, sparse=True)
             pixels = _XY(
                 *(
-                    jnp.asarray(a * columns + b * rows + c, dtype=dtype)
+                    jnp.asarray(a * columns + b * rows, dtype=dtype) + c
+                    if traced_delta
+                    else jnp.asarray(a * columns + b * rows + c, dtype=dtype)
                     for (a, b), c in zip(transform, origin, strict=True)
                 )
             )

@@ -96,23 +96,16 @@ def test_offset_must_be_a_pair():
 def test_telescope_train_may_not_carry_an_image_offset():
     """Fails if an offset upstream of the coronagraph is summed or silently kept.
 
-    Truth: the ruling that such an offset is a pointing error on the mask, not
-    an image offset. The view refuses it with a ValueError that names the
+    Truth: an offset before the coronagraph moves the star on the mask, which
+    is a pointing error and not a displacement of the finished image, so the
+    telescope refuses it at construction with a ValueError that names the
     element, while an unset telescope element is accepted.
     """
-    observatory = ox.Observatory(
+    with pytest.raises(ValueError, match="mirror"):
         make_telescope(
             attenuating_elements=(
                 ox.ConstantThroughput(0.9, name="mirror", image_offset_mas=[1, 2]),
             )
-        ),
-        (
-            ox.Instrument(
-                "a",
-                detector=ox.IdealDetector(pixel_scale_arcsec=0.01, shape=(8, 8)),
-            ),
-        ),
-    )
-    with pytest.raises(ValueError, match="mirror"):
-        observatory.select("a")
+        )
+    make_telescope(attenuating_elements=(ox.ConstantThroughput(0.9, name="mirror"),))
     assert _view().image_offset_arcsec() is None

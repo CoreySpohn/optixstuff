@@ -59,8 +59,8 @@ def test_pupil_contract(cls):
         assert not hasattr(pupil, name)
 
 
-def test_sampled_amplitude_is_a_disk_for_simple_and_refused_for_segmented():
-    """Fails if the disk amplitude moves or a pupil without one stops refusing.
+def test_sampled_amplitude_of_a_simple_pupil_is_the_lattice_disk():
+    """Fails if the disk amplitude of a filled circular pupil moves.
 
     Truth: the pixel count of a radius-0.5 disk on a 64-pixel pupil grid, which
     is the exact integer lattice count of x^2 + y^2 <= 0.25 with half-pixel

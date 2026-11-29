@@ -14,6 +14,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.testing import assert_precision_closed
 
 from optixstuff.coronagraph import on_grid
 from optixstuff.grids import (
@@ -439,3 +440,59 @@ def test_coverage_follows_the_shifted_footprint_and_may_be_traced():
     assert len(traces) == 1
     assert isinstance(coverage(grid, grid), np.ndarray)
     assert isinstance(coverage(grid, grid, shift_pix=np.array([3.0, 0.0])), np.ndarray)
+
+
+@pytest.mark.float64_only(reason="a float32 shift in an x64 process")
+@pytest.mark.parametrize("read", READS, ids=lambda r: r[1])
+def test_float32_shift_stays_float32_in_an_x64_process(read):
+    """Fails if a traced float32 shift widens the coverage or the read to float64.
+
+    Truth: the jaxpr of each function traced on a float32 image and shift
+    holds no 64-bit value (``assert_precision_closed``); the x64 flag must not
+    set the working precision of the host map. Tolerance: none, a dtype check.
+    """
+    image, grid = _setup(read)
+    image = Image(
+        image.data.astype(jnp.float32),
+        image.grid,
+        (),
+        image.measure,
+        "x",
+        image.reconstruction,
+    )
+    shift = jnp.array([0.25, -0.5], dtype=jnp.float32)
+    assert_precision_closed(lambda s: coverage(image.grid, grid, shift_pix=s), shift)
+    assert_precision_closed(lambda s: resample(image, grid, shift_pix=s).data, shift)
+    assert_precision_closed(lambda s: on_grid(image, grid, shift_pix=s).data, shift)
+
+
+def test_traced_float32_shift_support_is_the_float32_corner_test():
+    """Fails if a float32 shift's support is decided at another precision.
+
+    Truth: the corner test of ``coverage`` evaluated in NumPy float32 on the
+    same map (a 1.5 ratio of target to source pitch) and shift. The shift of
+    1/3 column puts target corners within float32 rounding of the source edge,
+    where float64 working arithmetic covers ten pixels fewer, so the mask
+    separates the two precisions; exact boolean equality. The case is the same
+    in both lanes: the float32 lane is the reference behaviour.
+    """
+    pitch_source, pitch_target, n = 0.02, 0.03, 16
+    source = PixelGrid.regular((n, n), pitch_source, "arcsec")
+    target = PixelGrid.regular((n, n), pitch_target, "arcsec")
+    shift = np.array([1 / 3, 0.25], dtype=np.float32)
+    support = np.asarray(
+        jax.jit(lambda s: coverage(source, target, shift_pix=s))(jnp.asarray(shift))
+    )
+    ratio = np.float32(pitch_target / pitch_source)
+    rows, columns = np.indices((n, n), dtype=np.float32)
+    dx = columns - np.float32(target.center_x) - shift[0]
+    dy = rows - np.float32(target.center_y) - shift[1]
+    expected = np.ones((n, n), dtype=bool)
+    edge = np.float32(-0.5)
+    for corner in (-0.5, 0.5):
+        x = ratio * (dx + np.float32(corner)) + np.float32(source.center_x)
+        y = ratio * (dy + np.float32(corner)) + np.float32(source.center_y)
+        expected &= (x >= edge) & (x <= np.float32(n) + edge)
+        expected &= (y >= edge) & (y <= np.float32(n) + edge)
+    np.testing.assert_array_equal(support, expected)
+    assert 0 < expected.sum() < n * n

@@ -150,9 +150,10 @@ class AbstractDetector(eqx.Module):
         read_time_s: Seconds spent reading a frame.
         overlaps_read: Whether collection continues during the read.
         photon_counting: Whether ``log_prob`` takes the Poisson form.
-        registration_mas: Optional (x, y) displacement of the focal plane
-            relative to the nominal pointing, in mas along the detector axes;
-            None, the default, is none and holds no leaf.
+        registration_mas: Optional (x, y) displacement of the image on the
+            detector, in mas along the detector axes (columns, rows), positive
+            toward increasing pixel index; None, the default, is none and holds
+            no leaf.
     """
 
     pixel_scale_arcsec: float = eqx.field(static=True, converter=float)
@@ -548,7 +549,9 @@ class IdealDetector(AbstractDetector):
             survival_fraction: Fraction of photons surviving the detector window.
             read_time_s: Seconds spent reading a frame.
             overlaps_read: Whether collection continues during the read.
-            registration_mas: Optional (x, y) focal-plane displacement in mas.
+            registration_mas: Optional (x, y) displacement of the image on the
+                detector in mas, (columns, rows), positive toward increasing
+                pixel index.
         """
         super().__init__(
             pixel_scale_arcsec=pixel_scale_arcsec,
@@ -659,7 +662,9 @@ class Detector(AbstractDetector):
             overlaps_read: Whether collection continues during the read.
             photon_counting: Whether ``log_prob`` takes the Poisson form; requires
                 zero read noise and F2 of one.
-            registration_mas: Optional (x, y) focal-plane displacement in mas.
+            registration_mas: Optional (x, y) displacement of the image on the
+                detector in mas, (columns, rows), positive toward increasing
+                pixel index.
         """
         self._qe = as_float_leaf(qe)
         if qe_curve is None:

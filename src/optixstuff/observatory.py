@@ -76,12 +76,24 @@ class Telescope(eqx.Module):
     surface: AbstractSurface | None = eqx.field(default=None, kw_only=True)
 
     def __check_init__(self):
-        """Require a pupil and unique valid element names."""
+        """Require a pupil, unique valid element names and no image offset."""
         if not isinstance(self.pupil, AbstractPupil):
             raise TypeError("pupil must be an AbstractPupil")
         check_element_names(self.attenuating_elements)
         if self.surface is not None and not isinstance(self.surface, AbstractSurface):
             raise TypeError("surface must be an AbstractSurface or None")
+        offset_owners = [
+            element.name or type(element).__name__
+            for element in self.attenuating_elements
+            if element.image_offset_mas is not None
+        ]
+        if offset_owners:
+            raise ValueError(
+                f"telescope elements {offset_owners} set image_offset_mas; an offset "
+                "upstream of the coronagraph is a pointing error on the mask, not an "
+                "image offset, so only configuration elements and the detector may "
+                "declare one"
+            )
 
     def throughput(self, wavelength_nm):
         """Product of the shared elements' throughputs.
@@ -297,18 +309,6 @@ class SelectedInstrument(eqx.Module):
             raise TypeError("telescope must be a Telescope")
         if not isinstance(self.instrument, Instrument):
             raise TypeError("instrument must be an Instrument")
-        offset_owners = [
-            element.name or type(element).__name__
-            for element in self.telescope.attenuating_elements
-            if element.image_offset_mas is not None
-        ]
-        if offset_owners:
-            raise ValueError(
-                f"telescope elements {offset_owners} set image_offset_mas; an offset "
-                "upstream of the coronagraph is a pointing error on the mask, not an "
-                "image offset, so only configuration elements and the detector may "
-                "declare one"
-            )
 
     @property
     def name(self) -> str:
