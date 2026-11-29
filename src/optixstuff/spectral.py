@@ -20,6 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import HostGrid, as_float_leaf, is_traced
 from hwoutils.numerics import COARSEST, same, same_tolerance
+from hwoutils.precision import host_build
 from numpy.polynomial.legendre import leggauss
 
 from optixstuff._interpolation import _interp_zero
@@ -1091,14 +1092,20 @@ def _compose(interpolant, size, moments, points):
         )
 
     compose = jax.jit(rows)
-    blocks = []
-    with jax.enable_x64():  # precision-ok: host build of float64 quadrature blocks
+
+    def build(moments, points):
+        blocks = []
         for moment, wave in zip(moments, points, strict=True):
             dense = np.asarray(compose(jnp.asarray(moment), jnp.asarray(wave)))
             used = np.flatnonzero(np.any(dense != 0, axis=0))
             first, last = (used[0], used[-1] + 1) if used.size else (0, 1)
             blocks.append((first, dense[:, first:last]))
-    return blocks
+        return blocks
+
+    # The blocks are a host float64 table; the Reduction narrows them once.
+    return host_build(
+        build, moments, points, dtype=np.float64, what="the quadrature operator"
+    )
 
 
 # Host rules keyed by digests, never by array. Each entry holds the padded blocks
