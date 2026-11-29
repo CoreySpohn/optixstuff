@@ -177,8 +177,10 @@ def require_tiling(commanded: tuple[Band, ...], sampling: tuple[Band, ...]) -> N
 
     Equality is the trivial tiling. Edges are host binary64 floats and must
     match exactly where sampling bands abut or meet a commanded edge, so the
-    decision never depends on the compute precision. A sampling band of zero
-    width tiles nothing and is refused.
+    decision never depends on the compute precision. A zero-width commanded
+    band (a monochromatic exposure) is tiled only by the same zero-width band;
+    a zero-width sampling band inside a band of positive width tiles nothing
+    and is refused.
 
     Args:
         commanded: The commanded bands of an event, in order.
@@ -204,7 +206,7 @@ def require_tiling(commanded: tuple[Band, ...], sampling: tuple[Band, ...]) -> N
         while True:
             piece = sampling[i]
             i += 1
-            if piece.high_nm <= piece.low_nm:
+            if piece.high_nm <= piece.low_nm and band.high_nm > band.low_nm:
                 raise ValueError(
                     f"{head}a sampling band of zero width at {piece.low_nm!r} nm "
                     f"tiles nothing in {edges}"

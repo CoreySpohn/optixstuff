@@ -622,7 +622,8 @@ def test_check_event_accepts_sampling_bands_that_tile_the_commanded_bands():
     Exact, on host binary64 edges. SRQ: accept or raise. Truth: the
     construction (``Band.split`` shares edges by design). Equal bands, a
     three-way split of each of two commanded bands and a seven-way split of one
-    dispersed band pass with only the hand-built labels unverified.
+    dispersed band pass with only the hand-built labels unverified, and a
+    monochromatic (zero-width) commanded band is tiled by itself.
     """
     sampling, _ = _built()
     assert sampling.check_event(event()) == ()
@@ -631,6 +632,8 @@ def test_check_event_accepts_sampling_bands_that_tile_the_commanded_bands():
     wide = (ox.Band(480.0, 600.0),)
     dispersed, _ = _refined(wide, n=7)
     assert dispersed.check_event(event(bands=wide)) == ("instrument", "layout")
+    line = (ox.Band(550.0, 550.0),)
+    ox.require_tiling(line, line)
 
 
 def _tiling_cases():

@@ -169,7 +169,11 @@ def _peak_index(image, nominal_center=None, search_radius_pix=None, valid=None):
     inside = rows**2 + cols**2 <= search_radius_pix**2
     # Native offsets beyond the image retain the global, in-image core.
     valid = _nominal_in_image(nominal_center, image.shape) if valid is None else valid
-    floor = jnp.asarray(-jnp.inf, dtype=image.dtype)
+    # An integer image has no -inf; its minimum is below every real sample.
+    if jnp.issubdtype(image.dtype, jnp.integer):
+        floor = jnp.asarray(jnp.iinfo(image.dtype).min, dtype=image.dtype)
+    else:
+        floor = jnp.asarray(-jnp.inf, dtype=image.dtype)
     candidates = jnp.where(inside | ~valid, image, floor)
     return jnp.unravel_index(jnp.argmax(candidates), image.shape)
 
