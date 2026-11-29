@@ -18,6 +18,7 @@ from optixstuff.optical_elements import AbstractOpticalElement, check_element_na
 from optixstuff.pupil import AbstractPupil, check_pupil_matches_frame
 from optixstuff.speckle import AbstractSpeckleField
 from optixstuff.spectral import Band
+from optixstuff.surface import AbstractSurface
 
 __all__ = [
     "Observatory",
@@ -59,21 +60,27 @@ class Telescope(eqx.Module):
         attenuating_elements: Ordered throughput elements shared by every
             configuration.
         surface: The one wavefront the telescope imposes on every configuration
-            (an optic or model the relay coronagraph prepends to its path), or
-            None for an ideal surface. Its array leaves are differentiable.
+            (an ``AbstractSurface`` that a relay coronagraph prepends to its
+            path), or None for an ideal surface. Its array leaves are
+            differentiable. Setting a surface on a telescope that holds None
+            changes the pytree structure, so a surface cannot be freed from
+            None by ``eqx.tree_at``; build the telescope with one. Every
+            coronagraph of the observatory must consume it.
     """
 
     pupil: AbstractPupil
     attenuating_elements: tuple[AbstractOpticalElement, ...] = eqx.field(
         default=(), converter=tuple, kw_only=True
     )
-    surface: object | None = eqx.field(default=None, kw_only=True)
+    surface: AbstractSurface | None = eqx.field(default=None, kw_only=True)
 
     def __check_init__(self):
         """Require a pupil and unique valid element names."""
         if not isinstance(self.pupil, AbstractPupil):
             raise TypeError("pupil must be an AbstractPupil")
         check_element_names(self.attenuating_elements)
+        if self.surface is not None and not isinstance(self.surface, AbstractSurface):
+            raise TypeError("surface must be an AbstractSurface or None")
 
     def throughput(self, wavelength_nm):
         """Product of the shared elements' throughputs.
@@ -126,7 +133,14 @@ def _check_configuration(instrument, telescope):
             child.frame,
             source=f"instrument '{instrument.name}' coronagraph",
         )
-    return _bind(instrument, telescope)
+        if telescope.surface is not None and not child.consumes_telescope_surface:
+            raise ValueError(
+                f"instrument '{instrument.name}' coronagraph "
+                f"{type(child).__name__} does not consume the telescope surface; "
+                "use a coronagraph that takes its wavefront from the telescope "
+                "or leave the surface unset"
+            )
+    _bind(instrument, telescope)
 
 
 def _instruments(value):
@@ -202,12 +216,8 @@ class Observatory(eqx.Module):
         """
         for instrument in self.instruments:
             if instrument.name == name:
-                bound = _check_configuration(instrument, self.telescope)
-                view = SelectedInstrument(self.telescope, instrument)
-                # Not a field: the pytree and its leaves are unchanged, and a
-                # view rebuilt from its leaves binds on access again.
-                object.__setattr__(view, "_bound", bound)
-                return view
+                _check_configuration(instrument, self.telescope)
+                return SelectedInstrument(self.telescope, instrument)
         raise ValueError(f"no instrument named {name!r}; names are {list(self.names)}")
 
     def exposure(
@@ -299,13 +309,7 @@ class SelectedInstrument(eqx.Module):
 
     @property
     def coronagraph(self) -> AbstractCoronagraph | None:
-        """The coronagraph bound to the telescope, or None.
-
-        A view from ``Observatory.select`` holds the binding made there, so an
-        access costs nothing; a view rebuilt from its leaves binds on access.
-        """
-        if "_bound" in self.__dict__:
-            return self.__dict__["_bound"]
+        """The coronagraph bound to the telescope, or None; bound on each access."""
         return _bind(self.instrument, self.telescope)
 
     @property
@@ -491,40 +495,39 @@ class SelectedInstrument(eqx.Module):
         depend on the quadrature it is built for. A disperser the
         configuration lacks forms no dispersed image and reads nothing; the
         other optional parts are listed even when empty, because setting one
-        later changes the image. An unset telescope surface is not listed.
+        later changes the image. An unset telescope surface is not listed either.
 
         Returns:
             Paths from the observatory, in name-key form, in field order:
             the telescope's parts, then the configuration's.
         """
         telescope = self.owner_path("telescope")
-        reads = [
-            f"{telescope}.{name}"
-            for name in _read_fields(self.telescope)
-            if not (name == "surface" and self.telescope.surface is None)
-        ]
+        reads = [f"{telescope}.{name}" for name in _read_fields(self.telescope)]
         reads += [
             f"{self.owner_path()}.{name}"
             for name in _read_fields(self.instrument)
             if name != "coronagraph"
-            and not (
-                name in _UNLISTED_WHEN_ABSENT and getattr(self.instrument, name) is None
-            )
         ]
         return tuple(reads)
 
 
 def _read_fields(module) -> tuple[str, ...]:
-    """Names of the non-static fields of a module, in declaration order."""
+    """Names of the non-static fields of a module, in declaration order.
+
+    A part in ``_UNLISTED_WHEN_ABSENT`` is left out while the module lacks it.
+    """
     return tuple(
         field.name
         for field in dataclasses.fields(module)
         if not field.metadata.get("static", False)
+        and not (
+            field.name in _UNLISTED_WHEN_ABSENT and getattr(module, field.name) is None
+        )
     )
 
 
 # Parts that read nothing while the configuration lacks them.
-_UNLISTED_WHEN_ABSENT = ("disperser",)
+_UNLISTED_WHEN_ABSENT = ("disperser", "surface")
 
 _CONFIGURATION_ATTRIBUTES = (
     "detector",

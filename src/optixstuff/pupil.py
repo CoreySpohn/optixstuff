@@ -289,6 +289,30 @@ class SegmentedPupil(AbstractPupil):
             (sqrt(3) / 2 * (q + r), (r - q) / 2), axis=-1
         )
 
+    def amplitude(self, grid):
+        """Hexagonal segments sampled on a pupil grid, gaps dark.
+
+        Args:
+            grid: Centred pupil-plane ``PixelGrid`` in units of the
+                circumscribed diameter; the lattice is placed at its metre
+                size over that scale.
+
+        Returns:
+            Array of shape ``grid.shape``, 1 inside a segment and 0 in the
+            gaps and outside, the union of the flat-top hexagons of
+            ``segment_centers_m``.
+        """
+        scale = self.circumscribed_diameter_m
+        x = (np.arange(grid.shape[1]) - grid.center_x) * grid.step * scale
+        y = (np.arange(grid.shape[0]) - grid.center_y) * grid.step * scale
+        a = self.segment_point_to_point_m / 2
+        inside = np.zeros(grid.shape, dtype=bool)
+        for cx, cy in np.asarray(self.segment_centers_m):
+            dx = np.abs(x - cx)[None, :]
+            dy = np.abs(y - cy)[:, None]
+            inside |= (dy <= sqrt(3) / 2 * a) & (sqrt(3) * dx + dy <= sqrt(3) * a)
+        return jnp.asarray(inside, dtype=float_dtype())
+
     def __repr__(self):
         """Summarize aperture extents, segment count and collecting area.
 
