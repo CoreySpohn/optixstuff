@@ -927,6 +927,13 @@ def _connected_core(weights, seed_index):
     return jnp.where(component, weights, 0)
 
 
+def _host_float64(data):
+    """Return concrete image data as float64 for a host build."""
+    return jnp.asarray(  # precision-ok: PREC-3 called only from host_build paths in src
+        data, dtype=jnp.float64
+    )
+
+
 def _rule_samples(rule, psf, source_position, oversample=CORE_OVERSAMPLE):
     """Shared quadrature: per-native-pixel samples, weights, window origin, factor."""
     _validate_photometry_image(psf)
@@ -935,10 +942,7 @@ def _rule_samples(rule, psf, source_position, oversample=CORE_OVERSAMPLE):
     grid = psf.grid
     pixel = grid.unit_to_pixel(*source_position)
     nominal = (pixel.y, pixel.x)
-    data = jnp.asarray(
-        psf.integrated().data,
-        dtype=jnp.float64,  # precision-ok: host PSF for subpixel coverage and sums
-    )
+    data = _host_float64(psf.integrated().data)
     if isinstance(rule, Circular):
         half_width = (
             int(np.ceil((rule.radius_lod + PEAK_SEARCH_RADIUS_LOD) / grid.step)) + 1
@@ -1553,10 +1557,7 @@ def _ring_symmetrized_f64(image, grid=None, n_theta=None):
     ratio = (grid.step * pf.lod_to_arcsec(pf.reference_wavelength_nm)) / (
         sg.step * sf.lod_to_arcsec(sf.reference_wavelength_nm)
     )
-    data = jnp.asarray(
-        image.data,
-        dtype=jnp.float64,  # precision-ok: host faint stellar map
-    )
+    data = _host_float64(image.data)
     profile = azimuthal_mean_profile(data, center, jnp.asarray(radii), n_theta)
     rows, cols = jnp.indices(grid.shape)
     stellar_radius = jnp.hypot(rows - grid.center_y, cols - grid.center_x) * ratio
@@ -2243,10 +2244,7 @@ def _performance_curves(
                 [
                     np.asarray(
                         azimuthal_mean_profile(
-                            jnp.asarray(
-                                image.data,
-                                dtype=jnp.float64,  # precision-ok: host ring photometry
-                            ),
+                            _host_float64(image.data),
                             (image.grid.center_y, image.grid.center_x),
                             jnp.asarray(separations * angular_ratio / image.grid.step),
                         )
