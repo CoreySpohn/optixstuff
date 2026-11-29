@@ -134,6 +134,7 @@ explanation/architecture
 explanation/exposure_time
 explanation/detector_models
 explanation/grids_and_spectra
+migration
 ```
 
 <!-- TODO(post-1.0): write tutorials/01_building_an_optical_path and re-add a "Get started" toctree. -->

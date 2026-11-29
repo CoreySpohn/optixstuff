@@ -217,3 +217,5 @@ flowchart TB
 ```bash
 pip install optixstuff
 ```
+
+Upgrading from optixstuff 7.x: see the [migration guide](docs/migration.md).
