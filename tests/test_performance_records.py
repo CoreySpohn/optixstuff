@@ -69,7 +69,9 @@ def test_source_centre_exact_coverage_and_quadrature(displaced_gaussian_source):
 
     Basis: floating-point, 256 operations for exact native coverage and
     pi R**2, including segment integration and subpixel and pixel sums in
-    the image dtype (512 in float32, whose subpixel coordinates reach 400).
+    the image dtype, doubled to 512 for exact native coverage because the
+    subpixel coordinates reach 400 (measured 340 float32 eps on macOS, 293
+    float64 eps on the Linux runner).
     Equal physical subpixel pitch (0.02 lod) also preserves throughput to
     256 lane operations across two detector pitches for the sampled Gaussian
     intensity, Fourier reconstruction and weighted sums; alias error <1e-18.
@@ -102,10 +104,9 @@ def test_source_centre_exact_coverage_and_quadrature(displaced_gaussian_source):
         source, star = displaced_gaussian_source(pitch)
         psf = source(0.375)
         native = np.asarray(rule.weights(psf, (0.375, 0.0), oversample=1))
-        # Float32 subpixel coordinates reach 400 (oversample 20): measured 340.
-        coverage_tol = (512 if native.dtype == np.float32 else 256) * np.finfo(
-            native.dtype
-        ).eps
+        # Subpixel coordinates reach 400 (oversample 20): measured 340 eps in
+        # float32 (macOS) and 293 eps in float64 (Linux runner).
+        coverage_tol = 512 * np.finfo(native.dtype).eps
         for oversample in (factor, 20):
             weights = np.asarray(rule.weights(psf, (0.375, 0.0), oversample=oversample))
             np.testing.assert_allclose(weights, native, atol=coverage_tol, rtol=0)
