@@ -15,6 +15,7 @@ from ``Instrument.warm_emission``, and the stray-light companions are zero.
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from hwoutils.leaves import as_float_leaf
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
@@ -52,9 +53,9 @@ class PostProcessing(eqx.Module):
             required.
     """
 
-    speckle_residual_fraction: Array = eqx.field(default=0.0, converter=jnp.asarray)
-    exozodi_residual_fraction: Array = eqx.field(default=0.0, converter=jnp.asarray)
-    background_variance_factor: Array = eqx.field(kw_only=True, converter=jnp.asarray)
+    speckle_residual_fraction: Array = eqx.field(default=0.0, converter=as_float_leaf)
+    exozodi_residual_fraction: Array = eqx.field(default=0.0, converter=as_float_leaf)
+    background_variance_factor: Array = eqx.field(kw_only=True, converter=as_float_leaf)
 
     def __check_init__(self):
         """Reject concrete nonfinite or out-of-range values."""

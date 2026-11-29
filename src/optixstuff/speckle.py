@@ -16,6 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 from equinox import AbstractVar
 from hwoutils.epoch import Epoch, elapsed_seconds
+from hwoutils.leaves import as_complex_leaf, as_float_leaf
 from hwoutils.precision import like
 from jax.typing import ArrayLike
 from jaxtyping import Array
@@ -78,10 +79,10 @@ class FocalResponse(eqx.Module):
             without scaling.
     """
 
-    e_nom: Array = eqx.field(converter=jnp.asarray)
-    G: Array = eqx.field(converter=jnp.asarray)
+    e_nom: Array = eqx.field(converter=as_complex_leaf)
+    G: Array = eqx.field(converter=as_complex_leaf)
     grid: PixelGrid
-    input_energy: Array = eqx.field(converter=jnp.asarray)
+    input_energy: Array = eqx.field(converter=as_float_leaf)
     reference_wavelength_nm: float = eqx.field(static=True, converter=float)
     wavelength_law: Literal["opd", "amplitude"] | None = eqx.field(
         static=True, kw_only=True

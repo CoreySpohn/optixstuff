@@ -7,6 +7,7 @@ from typing import final
 
 import equinox as eqx
 import numpy as np
+from hwoutils.leaves import as_float_leaf
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
@@ -137,7 +138,7 @@ class ConstantThroughput(AbstractUniformElement):
         throughput: Fractional throughput in [0, 1], independent of wavelength.
     """
 
-    throughput: float
+    throughput: Array = eqx.field(converter=as_float_leaf)
 
     def get_throughput(self, wavelength_nm: ArrayLike) -> ArrayLike:
         """Return constant throughput, ignoring wavelength.

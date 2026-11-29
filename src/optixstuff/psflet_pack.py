@@ -25,9 +25,8 @@ The npz format requires ``format_version`` as the scalar integer ``2``.
 """
 
 import equinox as eqx
-import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import HostGrid
+from hwoutils.leaves import HostGrid, as_bulk_leaf, as_float_leaf
 from hwoutils.numerics import COARSEST, is_uniform
 from jax import Array
 
@@ -76,11 +75,11 @@ def _pack_offsets(offsets):
     # Integer coordinates are physical offsets too. Use a floating storage
     # type so wide integers cannot wrap when the active lane narrows them.
     source = np.asarray(offsets)
-    return jnp.asarray(values if source.dtype.kind in "iu" else source)
+    return as_float_leaf(values if source.dtype.kind in "iu" else source)
 
 
 def _optional_asarray(x):
-    return None if x is None else jnp.asarray(x)
+    return None if x is None else as_float_leaf(x)
 
 
 class PsfletPack(eqx.Module):
@@ -102,10 +101,10 @@ class PsfletPack(eqx.Module):
         meta_json: Provenance string, not interpreted.
     """
 
-    templates: Array = eqx.field(converter=jnp.asarray)
+    templates: Array = eqx.field(converter=as_bulk_leaf)
     offsets: Array = eqx.field(converter=_pack_offsets)
     wavelengths_nm: HostGrid = eqx.field(static=True, converter=_pack_grid)
-    field_xy: Array = eqx.field(converter=jnp.asarray)
+    field_xy: Array = eqx.field(converter=as_float_leaf)
     template_origin: str = eqx.field(static=True)
     centroids: Array | None = eqx.field(converter=_optional_asarray, default=None)
     meta_json: str = eqx.field(static=True, default="")

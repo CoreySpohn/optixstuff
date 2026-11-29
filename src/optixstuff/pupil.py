@@ -8,6 +8,8 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from equinox import AbstractVar
+from hwoutils.leaves import as_float_leaf
+from jaxtyping import Array
 
 from optixstuff.grids import Frame
 
@@ -65,9 +67,9 @@ class SimplePupil(AbstractPupil):
         collecting_area_m2: Collecting area in square meters.
     """
 
-    circumscribed_diameter_m: float
-    inscribed_diameter_m: float
-    collecting_area_m2: float
+    circumscribed_diameter_m: float = eqx.field(static=True)
+    inscribed_diameter_m: float = eqx.field(static=True)
+    collecting_area_m2: Array = eqx.field(converter=as_float_leaf)
 
     def __init__(
         self,
@@ -167,11 +169,11 @@ class SegmentedPupil(AbstractPupil):
         segment_shape: Segment shape, ``"hexagon"``.
     """
 
-    segment_point_to_point_m: float
-    segment_gap_m: float
-    collecting_area_m2: float
-    circumscribed_diameter_m: float
-    inscribed_diameter_m: float
+    segment_point_to_point_m: float = eqx.field(static=True)
+    segment_gap_m: float = eqx.field(static=True)
+    collecting_area_m2: Array = eqx.field(converter=as_float_leaf)
+    circumscribed_diameter_m: float = eqx.field(static=True)
+    inscribed_diameter_m: float = eqx.field(static=True)
     n_rings: int = eqx.field(static=True)
     n_segments: int = eqx.field(static=True)
     segment_shape: str = eqx.field(static=True)

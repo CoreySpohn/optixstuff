@@ -12,6 +12,7 @@ from conftest import GaussianTableCoronagraph, make_instrument, make_telescope
 from hwoutils import model_paths
 from hwoutils.constants import c, h, k_B
 from hwoutils.epoch import Epoch
+from hwoutils.leaves import as_float_leaf
 from hwoutils.provenance import StampMismatchError
 from hwoutils.testing import ulps
 
@@ -928,7 +929,7 @@ def test_a_leaf_added_to_a_detector_subclass_lies_under_a_read():
             self.extra = extra
 
     detector = ExtraDetector(
-        extra=jnp.array(0.5), pixel_scale_arcsec=0.01, shape=(64, 96)
+        extra=as_float_leaf(0.5), pixel_scale_arcsec=0.01, shape=(64, 96)
     )
     observatory = ox.Observatory(
         ox.Telescope(_pupil()), (_config("a", detector=detector),)

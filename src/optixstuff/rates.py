@@ -7,6 +7,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.leaves import as_leaf
 from hwoutils.numerics import COARSEST
 from jax.typing import ArrayLike
 from jaxtyping import Array
@@ -22,6 +23,14 @@ _COMPONENTS = (
     "stellar_companions",
 )
 _CARRIERS = ("photon", "electron")
+
+
+def _strong_rate(value, dtype):
+    """Return a strong leaf: floats in the record precision, other kinds kept."""
+    kind = jnp.result_type(value)
+    if jnp.issubdtype(kind, jnp.inexact):
+        return jnp.asarray(value, dtype=dtype)
+    return as_leaf(value)
 
 
 class Rates(eqx.Module):
@@ -162,7 +171,7 @@ class Rates(eqx.Module):
                 stellar_companions,
             )
         )
-        refs = components
+        refs = components if n_pix is None else (*components, n_pix)
         if self.quadrature is not None:
             refs = (*refs, self.quadrature.weights_nm)
         dtype = jnp.result_type(
@@ -178,12 +187,9 @@ class Rates(eqx.Module):
             setattr(
                 self,
                 name,
-                jnp.asarray(
-                    0 if value is None else value,
-                    dtype=dtype if value is None or type(value) is float else None,
-                ),
+                jnp.zeros((), dtype) if value is None else _strong_rate(value, dtype),
             )
-        self.n_pix = None if n_pix is None else jnp.asarray(n_pix)
+        self.n_pix = None if n_pix is None else _strong_rate(n_pix, dtype)
         self.variance = variance
         self.supported = None if supported is None else jnp.asarray(supported, bool)
         self.static_supported = (

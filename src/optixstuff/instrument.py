@@ -8,6 +8,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.leaves import as_float_leaf
 from hwoutils.planck import planck_photon_radiance
 from jaxtyping import Array
 
@@ -43,8 +44,8 @@ class WarmEmission(eqx.Module):
             dimensionless in [0, 1].
     """
 
-    temperature_K: Array = eqx.field(converter=jnp.asarray)
-    effective_emissivity: Array = eqx.field(converter=jnp.asarray)
+    temperature_K: Array = eqx.field(converter=as_float_leaf)
+    effective_emissivity: Array = eqx.field(converter=as_float_leaf)
 
     def __check_init__(self):
         """Reject a non-positive temperature or an emissivity outside [0, 1].
@@ -151,7 +152,7 @@ class Instrument(eqx.Module):
     detector: AbstractDetector = eqx.field(kw_only=True)
     disperser: AbstractDisperser | None = eqx.field(default=None, kw_only=True)
     speckle: AbstractSpeckleField | None = eqx.field(default=None, kw_only=True)
-    flux_scale: Array = eqx.field(default=1.0, converter=jnp.asarray, kw_only=True)
+    flux_scale: Array = eqx.field(default=1.0, converter=as_float_leaf, kw_only=True)
     warm_emission: WarmEmission | None = eqx.field(default=None, kw_only=True)
 
     def __check_init__(self):
