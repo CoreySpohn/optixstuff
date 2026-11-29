@@ -473,13 +473,18 @@ def _coronagraph_case(entry):
             },
         )
         return (
-            lambda q, d: curves.evaluate("leakage_fraction", q, d),
-            (separation, diameter),
+            lambda c, q, d: c.evaluate("leakage_fraction", q, d),
+            (curves, separation, diameter),
             48,
         )
-    # Use host-built records directly, as well as model arguments in the table tests.
+    # A record is an argument, so the float32 run reads the narrowed record: a
+    # read takes the precision of its record.
     return {
-        "sampled_profile": (model.uniform_sky_profile.evaluate, (separation,), 16),
+        "sampled_profile": (
+            lambda p, q: p.evaluate(q),
+            (model.uniform_sky_profile, separation),
+            16,
+        ),
         "sampled_profile_dynamic": (
             lambda y, q: SampledProfile(
                 [0.0, 1.0, 2.0],
@@ -492,10 +497,14 @@ def _coronagraph_case(entry):
             48,
         ),
         "sampled_support": (model.uniform_sky_profile.supported, (separation,), 0),
-        "performance": (lambda q: curves.evaluate("throughput", q), (separation,), 16),
+        "performance": (
+            lambda c, q: c.evaluate("throughput", q),
+            (curves, separation),
+            16,
+        ),
         "performance_leakage": (
-            lambda q: curves.evaluate("leakage_fraction", q),
-            (separation,),
+            lambda c, q: c.evaluate("leakage_fraction", q),
+            (curves, separation),
             32,
         ),
         "performance_support": (curves.supported, (separation,), 0),
@@ -957,12 +966,16 @@ def test_close_host_knots(compile_forward, entry):
             shape=(1, 1), pixel_scale_arcsec=0.1, qe_curve=(knots, [0.5, 1])
         )
     elif entry == "profile":
-        model = SampledProfile(
-            [1, 1 + 2**-26, 1 + 2**-25],
-            [0.25, 1, 0.5],
-            quantity="flux",
-            frame=Frame(500, 6, "circumscribed"),
-            interpolation="linear",
+        # A read takes the precision of its record: narrow it to float32.
+        model = canonical(
+            SampledProfile(
+                [1, 1 + 2**-26, 1 + 2**-25],
+                [0.25, 1, 0.5],
+                quantity="flux",
+                frame=Frame(500, 6, "circumscribed"),
+                interpolation="linear",
+            ),
+            precision="float32",
         )
         # The next float32 query above the last knot is six tail intervals away.
         args = (jnp.asarray([1, 1 + 2**-23], np.float32),)

@@ -7,8 +7,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.leaves import canonical
 from hwoutils.numerics import eps, roundoff
-from hwoutils.testing import ulps
+from hwoutils.testing import assert_precision_closed, precision_pair, ulps
 from scipy.interpolate import CubicSpline
 
 from optixstuff import SampledProfile, performance
@@ -136,7 +137,7 @@ def test_record_interpolation_spaces():
 
     The two-point midpoint is exactly an arithmetic or geometric mean.
     Allow 48 operations for the log-space polynomial, powers of ten and
-    their analytic tangents at the host or device read dtype. Compare the
+    their analytic tangents at the record's dtype, which every read takes. Compare the
     tiny radial tangent of the log floor to its correctly rounded lane value.
     """
     rtol = float(ulps(48, 1.0))
@@ -169,7 +170,7 @@ def test_record_interpolation_spaces():
     for name, midpoint in midpoints.items():
         for radius in (np.float64(1.0), jnp.asarray(1.0)):
             value = record.evaluate(name, radius)
-            assert value.dtype == radius.dtype
+            assert value.dtype == record.throughput.dtype
             np.testing.assert_allclose(
                 value, midpoint, rtol=48 * eps(value.dtype), atol=0
             )
@@ -313,6 +314,8 @@ def test_exact_binary_moments():
 
     The three-point row interpolates to a sinusoid plus a constant. A source-centred
     circle enclosing this integer-centred grid covers every pixel completely.
+    The record is built in float64 and cast once, so the tolerance is 32
+    roundings of the record's dtype.
     """
     grid = PixelGrid.focal(3, 0.5, Frame(500, 6, "circumscribed"))
     planet = np.zeros(grid.shape, dtype=np.float32)
@@ -339,7 +342,7 @@ def test_exact_binary_moments():
         np.testing.assert_allclose(
             np.ravel(getattr(binary, mean)),
             [expected],
-            rtol=32 * np.finfo(float).eps,
+            rtol=32 * eps(getattr(binary, mean).dtype),
             atol=0,
         )
         np.testing.assert_array_equal(getattr(binary, variance), getattr(binary, mean))
@@ -621,8 +624,11 @@ def test_ring_rule_on_a_modulated_map(separation):
             ring.leakage_fraction[0, 0], direct.mean(), rtol=1e-6
         )
     assert ring.leakage_rule == "aperture_ring_mean"
+    # Three tables each rounded once to the record's dtype, then divided.
     np.testing.assert_allclose(
-        ring.leakage_density_lod2, ring.leakage_fraction / ring.core_area_lod2
+        ring.leakage_density_lod2,
+        ring.leakage_fraction / ring.core_area_lod2,
+        rtol=max(1e-7, 4 * eps(ring.leakage_density_lod2.dtype)),
     )
     np.testing.assert_allclose(ring.throughput, along_x.throughput)
 
@@ -849,7 +855,7 @@ def test_record_reads_between_diameters_on_the_measured_axis():
 
     The reference applies SciPy's float64 log spline directly to the
     tabulated rows. Allow 128 operations for the diameter weights, log and
-    exp at the NumPy or JAX read dtype.
+    exp at the record's dtype, which every read takes.
     A linear rule in place of the spline differs by more than 1e-3 at 0.2,
     which the check requires, so a switch to it fails.
     """
@@ -863,7 +869,7 @@ def test_record_reads_between_diameters_on_the_measured_axis():
     for evaluate, axis in ((leakage, np.asarray), (jax.jit(leakage), jnp.asarray)):
         queries = axis(diameters)
         read = evaluate(axis(record.separation_lod), queries[:, None])
-        assert read.dtype == queries.dtype
+        assert read.dtype == record.leakage_density_lod2.dtype
         expected = np.exp(spline(np.asarray(queries, dtype=np.float64)))
         np.testing.assert_allclose(read, expected, rtol=128 * eps(read.dtype), atol=0)
     linear = np.array(
@@ -1145,3 +1151,182 @@ def test_ring_symmetrized_photometry_guard_refuses_traced_image():
     _, star, _ = _modulated_star()
     with pytest.raises(TypeError, match="concrete"):
         jax.jit(lambda data: ring_symmetrized(replace(star, data=data)).data)(star.data)
+
+
+_FRAME = Frame(500, 6, "circumscribed")
+_AXIS = np.array([0.5, 1.0, 2.0, 4.0])
+
+
+def _host_record(scale=1.0):
+    """A one-profile record built from float64 host tables."""
+    tau = scale * np.array([0.05, 0.3, 0.6, 0.7])
+    area = np.array([0.8, 0.9, 1.0, 1.0])
+    leak = np.array([1e-6, 1e-8, 3e-10, 1e-10])
+    return PerformanceCurves(
+        _AXIS,
+        _FRAME,
+        Circular(0.7),
+        tau,
+        area,
+        leak,
+        leak / area,
+        leak / tau,
+        1.1,
+        8.0,
+        throughput_variance=tau,
+        core_area_variance_lod2=area,
+        leakage_fraction_variance=leak,
+        leakage_density_variance_lod2=leak / area,
+    )
+
+
+def test_record_refuses_a_traced_axis():
+    """Fails if a traced separation or diameter axis is kept.
+
+    Truth source: the axes are static float64 host grids, so a traced axis
+    has no valid representation. Exact: the constructors raise.
+    """
+
+    def profile(axis):
+        return SampledProfile(
+            axis,
+            jnp.ones(4),
+            quantity="uniform_sky_response",
+            frame=_FRAME,
+            interpolation="linear",
+        ).values
+
+    with pytest.raises(TypeError, match="separation_lod must be concrete"):
+        jax.jit(profile)(jnp.asarray(_AXIS))
+
+    def curves(diameters):
+        leak = np.ones((2, 4)) * 1e-8
+        return PerformanceCurves(
+            _AXIS,
+            _FRAME,
+            Circular(0.7),
+            np.ones(4),
+            np.ones(4),
+            leak,
+            leak,
+            leak,
+            1.0,
+            8.0,
+            stellar_diameters_lod=diameters,
+            throughput_variance=np.ones(4),
+            core_area_variance_lod2=np.ones(4),
+            leakage_fraction_variance=leak,
+            leakage_density_variance_lod2=leak,
+        ).throughput
+
+    with pytest.raises(TypeError, match="stellar_diameters_lod must be concrete"):
+        jax.jit(curves)(jnp.array([0.0, 0.1]))
+
+
+def test_record_read_takes_the_record_dtype_and_compiles_once(precision):
+    """Fails if a jitted read retraces for an equal axis or leaves the record dtype.
+
+    Truth source: the axis is a static host grid compared by digest, so two
+    records on equal axes share one compiled read; every read is cast like the
+    record's tables. Exact: a trace count and a dtype identity.
+    """
+    traces = []
+
+    @eqx.filter_jit
+    def read(record, separation):
+        traces.append(None)
+        return record.evaluate("throughput", separation)
+
+    first, second = _host_record(), _host_record(scale=0.5)
+    query = jnp.asarray([0.7, 1.5], dtype=precision)
+    assert read(first, query).dtype == first.throughput.dtype == precision
+    np.testing.assert_allclose(read(second, query), 0.5 * read(first, query), rtol=0)
+    assert len(traces) == 1
+
+
+@pytest.mark.float64_only(reason="closure and float32 floor against float64")
+def test_record_read_is_dtype_closed_at_the_owner_precision():
+    """Fails if a read follows the query's precision instead of the record's.
+
+    Truth source: ``assert_precision_closed`` rejects any float64 value in the
+    jaxpr of a float32 record's read. Exact: dtype identities for float32 and
+    float64 queries on float32 and float64 records.
+    """
+    wide = _host_record()
+    narrow = canonical(wide, precision="float32")
+
+    def read(record, separation):
+        return record.evaluate("throughput", separation)
+
+    read_jit = eqx.filter_jit(read)
+    for query in (np.float32(1.5), np.float64(1.5)):
+        assert read_jit(narrow, query).dtype == np.float32
+        assert read_jit(wide, query).dtype == np.float64
+    assert_precision_closed(read, narrow, jnp.float32(1.5))
+    assert_precision_closed(
+        lambda r, s: r.evaluate("raw_contrast", s), narrow, jnp.float32(1.5)
+    )
+
+
+@pytest.mark.float64_only(reason="float32 floor against float64")
+@pytest.mark.parametrize(
+    "name,bound,scale",
+    [("throughput", 4, None), ("raw_contrast", 32, 0.0)],
+    ids=["throughput", "raw_contrast"],
+)
+def test_record_read_float32_floor(name, bound, scale):
+    """Fails if a float32 read departs from the float64 reference beyond its floor.
+
+    Truth source: the float64 read of the same record. Tolerance basis: float32
+    ULPs. Throughput is compared at the curve's largest value (measured 0.93
+    ULP); the log quantity element by element across five decades (measured
+    19 ULPs), from the rounded tables, fit, power of ten and anchor.
+    """
+    query = jnp.linspace(0.3, 4.5, 401)
+    precision_pair(
+        lambda r, s: r.evaluate(name, s),
+        (_host_record(), query),
+        bound=bound * float(eps(np.float32)),
+        scale=scale,
+    )
+
+
+def test_record_read_keeps_the_interval_of_a_rounded_knot():
+    """Fails if a float32 read one ULP from a knot picks the wrong interval.
+
+    The knot 0.7 rounds down in float32, so the nearest float32 query lies
+    below it. Truth source: SciPy's float64 PCHIP second derivative, which is
+    discontinuous at the knot, on each side (they differ by a factor above
+    two). Tolerance basis: the second derivative of a cubic read in float32
+    over a 0.7 interval, 1e-3 relative; selecting the other interval is off by
+    more than 50 percent.
+    """
+    from scipy.interpolate import PchipInterpolator
+
+    axis = np.array([0.0, 0.7, 1.4, 2.1])
+    values = np.array([0.0, 0.2, 1.0, 1.1])
+    profile = SampledProfile(
+        axis, values, quantity="flux_fraction", frame=_FRAME, interpolation="linear"
+    )
+    dtype = profile.values.dtype
+    below = np.float32(0.7)
+    above = np.nextafter(below, np.float32(np.inf))
+    assert float(below) < 0.7 < float(above)
+    curvature = jax.grad(jax.grad(profile.evaluate))
+    reference = PchipInterpolator(axis, values)
+    left, right = (reference(float(q), nu=2) for q in (below, above))
+    assert abs(right / left) > 2 or abs(left / right) > 2
+    for q, expected in ((below, left), (above, right)):
+        read = curvature(jnp.asarray(q, dtype=dtype))
+        np.testing.assert_allclose(read, expected, rtol=1e-3)
+
+
+def test_knots_digest_is_pinned():
+    """Exact digest basis, pinned from the release before ``HostTable``.
+
+    Fails if the knot digest (the SHA-256 of the float64 bytes) changes, which
+    would invalidate every operator cached on knots.
+    """
+    from optixstuff.spectral import Knots
+
+    assert Knots([500.0, 600.0, 700.0]).digest == "346e9ba413284836"

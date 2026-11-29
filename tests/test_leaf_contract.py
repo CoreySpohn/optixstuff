@@ -1,10 +1,13 @@
 """Models built from Python numbers hold strong JAX leaves of one precision."""
 
 import jax.numpy as jnp
+import numpy as np
 import pytest
-from hwoutils.leaves import check_tree
+from hwoutils.leaves import HostGrid, check_tree
+from hwoutils.precision import float_dtype, precision_of
 
 import optixstuff as ox
+from optixstuff.apertures import Circular
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.psflet_pack import TEMPLATE_ORIGIN, PsfletPack
 from optixstuff.spectral import Band
@@ -82,3 +85,59 @@ def test_python_numbers_become_strong_leaves(name):
     exact (an empty violation tuple), with no numerical tolerance.
     """
     assert check_tree(BUILDERS[name]()) == ()
+
+
+def _records():
+    axis = np.array([0.5, 1.0, 2.0, 4.0])
+    tau = np.array([0.05, 0.3, 0.6, 0.7])
+    area = np.array([0.8, 0.9, 1.0, 1.0])
+    frame = Frame(500.0, 6.0, "circumscribed")
+    sky = ox.SampledProfile(
+        axis, tau, quantity="uniform_sky_response", frame=frame, interpolation="linear"
+    )
+
+    def record(diameters, rows, uniform_sky=None):
+        leak = np.array([1e-6, 1e-8, 3e-10, 1e-10]) * (1 + np.arange(rows))[:, None]
+        return ox.PerformanceCurves(
+            axis,
+            frame,
+            Circular(0.7),
+            tau,
+            area,
+            leak,
+            leak / area,
+            leak / tau,
+            1.1,
+            8.0,
+            stellar_diameters_lod=diameters,
+            throughput_variance=tau,
+            core_area_variance_lod2=area,
+            leakage_fraction_variance=leak,
+            leakage_density_variance_lod2=leak / area,
+            uniform_sky=uniform_sky,
+        )
+
+    return {
+        "sampled_profile": sky,
+        "curves_one_diameter": record(0.01, 1),
+        "curves_k_diameters": record([0.0, 0.05, 0.2], 3, uniform_sky=sky),
+    }
+
+
+@pytest.mark.parametrize(
+    "name", ["sampled_profile", "curves_one_diameter", "curves_k_diameters"]
+)
+def test_performance_records_hold_working_precision_leaves(name):
+    """Fails if a record keeps NumPy tables, fits or axes as leaves.
+
+    Truth source: the leaf rule of ``hwoutils.leaves.check_tree`` and the
+    construction precision of ``hwoutils.precision.float_dtype``. Exact: an
+    empty violation tuple, one precision, and static float64 host axes.
+    """
+    record = _records()[name]
+    assert check_tree(record) == ()
+    assert precision_of(record) == float_dtype()
+    assert isinstance(record.separation_lod, HostGrid)
+    assert record.separation_lod.values.dtype == np.float64
+    diameters = getattr(record, "stellar_diameters_lod", None)
+    assert diameters is None or isinstance(diameters, HostGrid)
