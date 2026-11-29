@@ -19,13 +19,13 @@ _COMPONENTS = (
     "local_zodi",
     "exozodi",
     "thermal",
-    "stellar_companions",
+    "field_sources",
 )
 _CARRIERS = ("photon", "electron")
 
 
 class Rates(eqx.Module):
-    """Rates of six additive sources, with their carrier and sampling tagged.
+    """Rates of the additive sources, with their carrier and sampling tagged.
 
     Three things tell records apart, and all three are read off the record:
 
@@ -74,7 +74,7 @@ class Rates(eqx.Module):
         local_zodi: Local zodiacal light rate, in the same unit.
         exozodi: Exozodiacal light rate, in the same unit.
         thermal: Warm-optics thermal emission rate, in the same unit.
-        stellar_companions: Rate of other stars in the field, in the same unit.
+        field_sources: Rate of unbound sources in the field, in the same unit.
         bands: Wavelength bands naming the leading axis.
         carrier: ``"photon"`` before detector yield, ``"electron"`` after it.
         quadrature: Wavelength nodes and weights of spectral records, or None once
@@ -94,7 +94,7 @@ class Rates(eqx.Module):
     local_zodi: Array
     exozodi: Array
     thermal: Array
-    stellar_companions: Array
+    field_sources: Array
     bands: tuple[Band, ...] = eqx.field(static=True)
     carrier: Literal["photon", "electron"] = eqx.field(static=True)
     quadrature: Quadrature | None
@@ -113,7 +113,7 @@ class Rates(eqx.Module):
         local_zodi: ArrayLike | None = None,
         exozodi: ArrayLike | None = None,
         thermal: ArrayLike | None = None,
-        stellar_companions: ArrayLike | None = None,
+        field_sources: ArrayLike | None = None,
         n_pix: ArrayLike | None = None,
         variance: "Rates | None" = None,
         supported: ArrayLike | None = None,
@@ -133,7 +133,7 @@ class Rates(eqx.Module):
             local_zodi: Local zodiacal light rate; scalar zero when absent.
             exozodi: Exozodiacal light rate; scalar zero when absent.
             thermal: Warm-optics thermal emission rate; scalar zero when absent.
-            stellar_companions: Rate of other stars in the field; scalar zero when
+            field_sources: Rate of unbound sources in the field; scalar zero when
                 absent.
             n_pix: Sum of aperture weights in detector pixels, scalar or one value per
                 band; None for per-pixel values.
@@ -159,7 +159,7 @@ class Rates(eqx.Module):
                 local_zodi,
                 exozodi,
                 thermal,
-                stellar_companions,
+                field_sources,
             )
         )
         refs = components
@@ -234,7 +234,7 @@ class Rates(eqx.Module):
         """Names of additive source terms, in their declared order.
 
         Returns:
-            The six source names.
+            The source names.
         """
         return _COMPONENTS
 
@@ -255,10 +255,10 @@ class Rates(eqx.Module):
         return self.quadrature.nodes_nm.shape
 
     def total(self) -> Array:
-        """Sum the six sources, keeping the leading axes if all are scalar.
+        """Sum the sources, keeping the leading axes if all are scalar.
 
         Returns:
-            Sum over the six sources, in the record's unit.
+            Sum over the sources, in the record's unit.
 
         Raises:
             ValueError: If any component has incompatible axes.
@@ -307,7 +307,7 @@ class Rates(eqx.Module):
         *,
         dtype=None,
     ) -> "Rates":
-        """Create six zero fields with full shape, leading axes then spatial.
+        """Create zero fields with full shape, leading axes then spatial.
 
         Args:
             sampling: Quadrature or bands, as for the constructor.
@@ -317,7 +317,7 @@ class Rates(eqx.Module):
                 for spectral rates and construction precision for integrated rates.
 
         Returns:
-            Rates with six zero fields of shape ``(*leading, *spatial_shape)``.
+            Rates with zero fields of shape ``(*leading, *spatial_shape)``.
         """
         empty = cls(sampling, carrier)
         if dtype is None and empty.quadrature is not None:
