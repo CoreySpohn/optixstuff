@@ -126,7 +126,7 @@ def _check_configuration(instrument, telescope):
             child.frame,
             source=f"instrument '{instrument.name}' coronagraph",
         )
-    _bind(instrument, telescope)
+    return _bind(instrument, telescope)
 
 
 def _instruments(value):
@@ -202,8 +202,12 @@ class Observatory(eqx.Module):
         """
         for instrument in self.instruments:
             if instrument.name == name:
-                _check_configuration(instrument, self.telescope)
-                return SelectedInstrument(self.telescope, instrument)
+                bound = _check_configuration(instrument, self.telescope)
+                view = SelectedInstrument(self.telescope, instrument)
+                # Not a field: the pytree and its leaves are unchanged, and a
+                # view rebuilt from its leaves binds on access again.
+                object.__setattr__(view, "_bound", bound)
+                return view
         raise ValueError(f"no instrument named {name!r}; names are {list(self.names)}")
 
     def exposure(
@@ -295,7 +299,13 @@ class SelectedInstrument(eqx.Module):
 
     @property
     def coronagraph(self) -> AbstractCoronagraph | None:
-        """The coronagraph bound to the telescope, or None; bound on each access."""
+        """The coronagraph bound to the telescope, or None.
+
+        A view from ``Observatory.select`` holds the binding made there, so an
+        access costs nothing; a view rebuilt from its leaves binds on access.
+        """
+        if "_bound" in self.__dict__:
+            return self.__dict__["_bound"]
         return _bind(self.instrument, self.telescope)
 
     @property

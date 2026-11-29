@@ -967,3 +967,35 @@ def test_telescope_surface_defaults_to_none_is_keyword_only_and_is_read():
     assert telescope.surface is surface
     view = ox.Observatory(telescope, (_config("red"),)).select("red")
     assert "telescope.surface" in view.image_reads()
+
+
+def test_a_selected_view_binds_its_coronagraph_once_and_a_rebuilt_view_binds_again():
+    """Fails if select re-binds on each access, or a rebuilt view serves a stale bind.
+
+    Exact (identity and equality of leaves): a coronagraph whose binding returns a
+    new copy is the same object on every access of one view; the view's leaves
+    are those of the telescope and instrument alone; a view rebuilt from its
+    leaves binds on access and holds equal values.
+    """
+    coronagraph = _with_pupil_id(None, bound=True)
+    observatory = ox.Observatory(
+        ox.Telescope(_pupil()),
+        (
+            ox.Instrument(
+                "only", coronagraph=coronagraph, detector=_detector(), flux_scale=1.0
+            ),
+        ),
+    )
+    view = observatory.select("only")
+    assert view.coronagraph is view.coronagraph
+    assert view.coronagraph is not coronagraph
+    leaves = jax.tree.leaves(view)
+    assert len(leaves) == len(jax.tree.leaves((view.telescope, view.instrument)))
+    rebuilt = jax.tree.map(lambda leaf: leaf, view)
+    assert rebuilt.coronagraph is not view.coronagraph
+    for a, b in zip(
+        jax.tree.leaves(rebuilt.coronagraph),
+        jax.tree.leaves(view.coronagraph),
+        strict=True,
+    ):
+        np.testing.assert_array_equal(a, b)
