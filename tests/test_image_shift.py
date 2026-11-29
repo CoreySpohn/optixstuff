@@ -15,7 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.precision import float_dtype
+from hwoutils.precision import PrecisionError, float_dtype
 from hwoutils.testing import assert_precision_closed
 
 from optixstuff.coronagraph import on_grid
@@ -538,3 +538,29 @@ def test_float32_shift_on_a_float64_image_reads_at_the_image_precision(read):
     for read_fn in (resample, on_grid):
         traced = jax.jit(lambda s, f=read_fn: f(image, grid, shift_pix=s).data)
         np.testing.assert_array_equal(traced(shift), traced(shift.astype(jnp.float64)))
+
+
+@pytest.mark.float64_only(reason="two traced precisions in one process")
+def test_coverage_refuses_a_shift_and_a_map_of_different_traced_precisions():
+    """Fails if coverage promotes a mixed-precision traced pair instead of refusing.
+
+    The traced operands of ``coverage`` are the shift and the grid basis that
+    sets the map. Truth: the precision contract (``hwoutils.precision_of``): a
+    float64 traced basis with a float32 traced shift has no one working
+    precision and is refused with ``PrecisionError``, while matched pairs read
+    the full support of two coincident grids. Tolerance: none, an exception
+    and a count.
+    """
+    target = PixelGrid.regular((8, 8), STEP, "arcsec")
+
+    @jax.jit
+    def support(step, shift):
+        source = PixelGrid((8, 8), 3.5, 3.5, ((step, 0.0), (0.0, step)), "arcsec")
+        return coverage(source, target, shift_pix=shift)
+
+    step = jnp.asarray(STEP, dtype=jnp.float64)
+    with pytest.raises(PrecisionError, match="Mixed floating precisions"):
+        support(step, jnp.zeros(2, dtype=jnp.float32))
+    for dtype in (jnp.float32, jnp.float64):
+        full = support(step.astype(dtype), jnp.zeros(2, dtype=dtype))
+        assert int(np.asarray(full).sum()) == 64
