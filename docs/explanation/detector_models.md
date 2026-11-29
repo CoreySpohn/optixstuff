@@ -2,10 +2,10 @@
 
 All detector calculations follow one chain:
 `Rates` (photon) `-> detector.electrons -> Rates` (electron) `-> moments or draw`.
-Readers supply the six source terms in photons/s/nm at quadrature nodes,
+Readers supply the source terms in photons/s/nm at quadrature nodes,
 with shape `(W, Q)` for apertures or `(W, Q, ny, nx)` for images.
 Absent terms may be scalar zero. The terms are `planet`, `star_leakage`,
-`local_zodi`, `exozodi`, `thermal`, and `stellar_companions`.
+`local_zodi`, `exozodi`, `thermal`, and `field_sources`.
 
 One `Rates` type serves the whole chain. Its static `carrier` is `"photon"`
 or `"electron"`. Its `quadrature` is set while the fields are per-nm
