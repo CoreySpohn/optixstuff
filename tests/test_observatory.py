@@ -861,7 +861,6 @@ def _listed_by_hand(view):
         view.owner_path("detector"),
         view.owner_path("pupil"),
         "telescope.attenuating_elements",
-        "telescope.surface",
         f"{view.owner_path()}.attenuating_elements",
         view.owner_path("speckle"),
         view.owner_path("warm_emission"),
@@ -873,7 +872,7 @@ def test_image_reads_equal_the_hand_listed_paths_of_an_imaging_view():
     """Fails if a part of the telescope or the configuration drops out of the reads.
 
     Exact set equality with the paths the consumers listed by hand: the detector,
-    pupil, the telescope surface, both element trains, speckle, warm emission and
+    pupil, both element trains, speckle, warm emission and
     flux scale. The coronagraph and an absent disperser are not listed, and every
     path resolves.
     """
@@ -957,7 +956,7 @@ def test_telescope_surface_defaults_to_none_is_keyword_only_and_is_read():
     """Fails if the surface leaks into the positional signature or drops from the reads.
 
     Exact: a default of None, a TypeError for a positional second argument, and
-    the path ``telescope.surface`` in every view's image reads.
+    the path ``telescope.surface`` in the image reads when set and absent when None.
     """
     assert ox.Telescope(_pupil()).surface is None
     with pytest.raises(TypeError):
@@ -967,6 +966,8 @@ def test_telescope_surface_defaults_to_none_is_keyword_only_and_is_read():
     assert telescope.surface is surface
     view = ox.Observatory(telescope, (_config("red"),)).select("red")
     assert "telescope.surface" in view.image_reads()
+    plain = ox.Observatory(ox.Telescope(_pupil()), (_config("red"),)).select("red")
+    assert not any("surface" in path for path in plain.image_reads())
 
 
 def test_a_selected_view_binds_its_coronagraph_once_and_a_rebuilt_view_binds_again():

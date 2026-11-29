@@ -491,14 +491,18 @@ class SelectedInstrument(eqx.Module):
         depend on the quadrature it is built for. A disperser the
         configuration lacks forms no dispersed image and reads nothing; the
         other optional parts are listed even when empty, because setting one
-        later changes the image.
+        later changes the image. An unset telescope surface is not listed.
 
         Returns:
             Paths from the observatory, in name-key form, in field order:
             the telescope's parts, then the configuration's.
         """
         telescope = self.owner_path("telescope")
-        reads = [f"{telescope}.{name}" for name in _read_fields(self.telescope)]
+        reads = [
+            f"{telescope}.{name}"
+            for name in _read_fields(self.telescope)
+            if not (name == "surface" and self.telescope.surface is None)
+        ]
         reads += [
             f"{self.owner_path()}.{name}"
             for name in _read_fields(self.instrument)
