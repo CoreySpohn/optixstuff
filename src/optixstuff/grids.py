@@ -1169,6 +1169,42 @@ def _footprint_integral(image, source_grid, target_grid, shift=None):
     return Image.tree_unflatten(metadata, ((wy @ data @ wx.T) * area,))
 
 
+def _overlap_integral(image, source_grid, target_grid, shift):
+    """Cell integrals of a piecewise-constant image collected on shifted pixels.
+
+    The traced counterpart of ``integrate_footprints`` for an axis-aligned
+    map: each target pixel, displaced by ``shift`` target pixels, receives the
+    covered fraction of every source cell. Piecewise linear in the shift.
+    """
+    mapping = _pixel_map(source_grid, target_grid)
+    _require_axis_aligned("nearest", source_grid, target_grid, mapping)
+    data = jnp.asarray(image.data, dtype=jnp.result_type(image.data, 1.0))
+    weights = []
+    for n, positions, width in _axis_positions(
+        source_grid, target_grid, mapping, shift
+    ):
+        positions = jnp.asarray(positions)
+        left, right = positions - width / 2, positions + width / 2
+        cells = jnp.arange(n)
+        overlap = jnp.minimum(right[:, None], cells + 0.5) - jnp.maximum(
+            left[:, None], cells - 0.5
+        )
+        weights.append(jnp.maximum(overlap, 0).astype(data.dtype))
+    wx, wy = weights
+    data = wy @ data @ wx.T
+    area = image._integration_area()
+    if area is not None:
+        data = data * area
+    metadata = (
+        target_grid,
+        image.leading_axes,
+        Measure.integral(),
+        image.quantity,
+        "nearest",
+    )
+    return Image.tree_unflatten(metadata, (data,))
+
+
 _RECONSTRUCTION_MARGIN = {
     "nearest": 0.0,
     "linear": 0.5,

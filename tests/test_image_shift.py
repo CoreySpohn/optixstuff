@@ -228,3 +228,37 @@ def test_shift_composes_with_an_offset_source(frame):
     np.testing.assert_allclose(a, b, rtol=0, atol=tol)
     np.testing.assert_allclose(c, b, rtol=0, atol=tol)
     assert replace(centred, data=c).grid == grid
+
+
+def test_measured_cells_shift_collects_covered_fractions():
+    """Fails if a shifted piecewise-constant cell integral loses or misplaces flux.
+
+    Truth: closed form. A shift of half a pixel along +x gives each output
+    column the mean of its own and its left neighbour, a whole-pixel shift
+    rolls the columns, and the central difference of the sum of squares is
+    exact between knots (the read is piecewise linear in the shift); roundoff
+    bound 8 ulp of the peak, difference step 1e-3 pixel, tolerance 1e-9 in
+    float64 only.
+    """
+    grid = PixelGrid.regular((12, 12), STEP, "arcsec")
+    data = jnp.asarray(np.random.default_rng(6).random((12, 12)))
+    image = Image(data, grid, (), Measure.integral(), "x", "nearest")
+    atol = 8 * np.finfo(data.dtype).eps
+    half = on_grid(image, grid, shift_arcsec=jnp.array([0.5 * STEP, 0.0])).data
+    expected = (0.5 * (data + jnp.roll(data, 1, axis=1))).at[:, 0].set(0.5 * data[:, 0])
+    np.testing.assert_allclose(half, expected, rtol=0, atol=atol)
+    whole = on_grid(image, grid, shift_arcsec=jnp.array([0.0, 2 * STEP])).data
+    np.testing.assert_allclose(whole[2:], data[:-2], rtol=0, atol=atol)
+    np.testing.assert_allclose(whole[:2], 0.0, atol=atol)
+    if data.dtype == np.float64:
+
+        def total(shift):
+            read = on_grid(image, grid, shift_arcsec=shift).data
+            return jnp.sum(read**2)
+
+        shift = jnp.array([0.3 * STEP, 0.2 * STEP])
+        h = 1e-3 * STEP
+        for axis in range(2):
+            step = jnp.zeros(2).at[axis].set(h)
+            fd = (total(shift + step) - total(shift - step)) / (2 * h)
+            np.testing.assert_allclose(jax.grad(total)(shift)[axis], fd, rtol=1e-9)

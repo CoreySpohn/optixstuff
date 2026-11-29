@@ -19,6 +19,7 @@ from optixstuff.grids import (
     Measure,
     PixelGrid,
     _footprint_integral,
+    _overlap_integral,
     _reads_footprint,
     _resample,
     _shift_pixels,
@@ -85,9 +86,8 @@ def on_grid(
         grid: Requested PixelGrid.
         shift_arcsec: Optional (x, y) displacement of the image in arcsec along
             the grid's unit axes; may be traced. None is the unshifted read.
-            A shifted read of a measured piecewise-constant cell integral
-            deposits through ``resample``, so it is not differentiable in the
-            shift.
+            A measured piecewise-constant cell integral collects the covered
+            fraction of each cell on the displaced pixels (axis-aligned maps).
         wavelength_nm: Wavelength defining lambda/D, needed only to convert
             ``shift_arcsec`` for a lod ``grid``.
 
@@ -119,16 +119,17 @@ def on_grid(
     if footprint:
         return replace(_footprint_integral(image, source, target, shift), grid=grid)
     native = replace(image, grid=source)
-    sampled = (
-        integrate_footprints(
+    if measured_cells and shift is not None:
+        sampled = _overlap_integral(native, source, target, shift)
+    elif measured_cells:
+        sampled = integrate_footprints(
             native,
             footprint_overlap(
                 source, target, dtype=jnp.result_type(native.data.real, 1.0)
             ),
         )
-        if measured_cells and shift is None
-        else _resample(native, target, None, 2, shift)
-    )
+    else:
+        sampled = _resample(native, target, None, 2, shift)
     return replace(sampled, grid=grid)
 
 
