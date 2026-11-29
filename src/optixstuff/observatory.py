@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import equinox as eqx
 import numpy as np
 from hwoutils.provenance import build_stamps, compare_stamps
@@ -443,8 +445,8 @@ class SelectedInstrument(eqx.Module):
         Args:
             attribute: ``""`` for the configuration, or one of ``"detector"``,
                 ``"coronagraph"``, ``"disperser"``, ``"speckle"``,
-                ``"warm_emission"``, ``"flux_scale"``, ``"pupil"`` or
-                ``"telescope"``.
+                ``"warm_emission"``, ``"flux_scale"``, ``"attenuating_elements"``
+                (the configuration's own train), ``"pupil"`` or ``"telescope"``.
 
         Returns:
             The path, for example ``instruments[imager].detector``.
@@ -463,6 +465,48 @@ class SelectedInstrument(eqx.Module):
             return f"{base}.{attribute}"
         raise ValueError(f"unknown attribute {attribute!r} for owner_path")
 
+    def image_reads(self) -> tuple[str, ...]:
+        """Every hardware path an image of this configuration depends on.
+
+        The set follows the structure of the telescope and the configuration:
+        each of their non-static fields is one read, so a field added to either
+        (or to a subclass) is listed without any consumer being edited. A part
+        is read as a whole, so a leaf added to a detector, an element or any
+        other part lies under a listed path. Two parts are not listed. The
+        coronagraph is left to the product, because the children it reads
+        depend on the quadrature it is built for. A disperser the
+        configuration lacks forms no dispersed image and reads nothing; the
+        other optional parts are listed even when empty, because setting one
+        later changes the image.
+
+        Returns:
+            Paths from the observatory, in name-key form, in field order:
+            the telescope's parts, then the configuration's.
+        """
+        telescope = self.owner_path("telescope")
+        reads = [f"{telescope}.{name}" for name in _read_fields(self.telescope)]
+        reads += [
+            f"{self.owner_path()}.{name}"
+            for name in _read_fields(self.instrument)
+            if name != "coronagraph"
+            and not (
+                name in _UNLISTED_WHEN_ABSENT and getattr(self.instrument, name) is None
+            )
+        ]
+        return tuple(reads)
+
+
+def _read_fields(module) -> tuple[str, ...]:
+    """Names of the non-static fields of a module, in declaration order."""
+    return tuple(
+        field.name
+        for field in dataclasses.fields(module)
+        if not field.metadata.get("static", False)
+    )
+
+
+# Parts that read nothing while the configuration lacks them.
+_UNLISTED_WHEN_ABSENT = ("disperser",)
 
 _CONFIGURATION_ATTRIBUTES = (
     "detector",
@@ -471,4 +515,5 @@ _CONFIGURATION_ATTRIBUTES = (
     "speckle",
     "warm_emission",
     "flux_scale",
+    "attenuating_elements",
 )

@@ -836,3 +836,116 @@ def test_an_exposure_built_from_the_declared_passband_carries_it():
         _two_filters().exposure("red", 1.0, pointing, epoch=_EPOCH)
     with pytest.raises(ValueError, match="no instrument named"):
         obs.exposure("g", 1.0, pointing, epoch=_EPOCH)
+
+
+def _lenslet_disperser():
+    return ox.LensletDisperser(
+        pitch_m=174e-6,
+        pixsize_m=13e-6,
+        angle_rad=0.4636,
+        lam_ref_nm=660.0,
+        pix_per_reselt=2.0,
+        dispersion_coeffs=jnp.array([100.0, 0.0]),
+        psflet_params=jnp.array([0.7]),
+        psflet_ref_nm=660.0,
+        grid_kind="square",
+        n_lenslets=8,
+        psflet_kind="gaussian",
+        detector_shape=(256, 256),
+    )
+
+
+# What the consumers listed by hand before the view named the set.
+def _listed_by_hand(view):
+    return {
+        view.owner_path("detector"),
+        view.owner_path("pupil"),
+        "telescope.attenuating_elements",
+        f"{view.owner_path()}.attenuating_elements",
+        view.owner_path("speckle"),
+        view.owner_path("warm_emission"),
+        view.owner_path("flux_scale"),
+    }
+
+
+def test_image_reads_equal_the_hand_listed_paths_of_an_imaging_view():
+    """Fails if a part of the telescope or the configuration drops out of the reads.
+
+    Exact set equality with the paths the consumers listed by hand: the detector,
+    pupil, both element trains, speckle, warm emission and flux scale. The
+    coronagraph and an absent disperser are not listed, and every path resolves.
+    """
+    observatory = _two_filters()
+    for name in observatory.names:
+        view = observatory.select(name)
+        reads = view.image_reads()
+        assert len(reads) == len(set(reads))
+        assert set(reads) == _listed_by_hand(view)
+        for path in reads:
+            model_paths.resolve(
+                observatory, model_paths.canonical_path(observatory, path)
+            )
+
+
+def test_image_reads_are_owner_qualified_from_the_observatory():
+    """Fails if a read is a bare name and not a path from the observatory."""
+    view = _two_filters().select("blue")
+    for path in view.image_reads():
+        assert path.startswith(("telescope.", "instruments[blue]."))
+
+
+def test_image_reads_list_a_disperser_only_when_the_configuration_has_one():
+    """Fails if a present disperser is not read, or an absent one is."""
+    plain = _two_filters().select("red")
+    assert not any("disperser" in path for path in plain.image_reads())
+    observatory = ox.Observatory(
+        ox.Telescope(_pupil()), (_config("ifs", disperser=_lenslet_disperser()),)
+    )
+    view = observatory.select("ifs")
+    assert view.owner_path("disperser") in view.image_reads()
+
+
+def test_owner_path_names_the_configuration_element_train():
+    """Fails if the train of the configuration has no owner path or a wrong one."""
+    observatory = _two_filters()
+    view = observatory.select("red")
+    path = view.owner_path("attenuating_elements")
+    assert path == "instruments[red].attenuating_elements"
+    train = model_paths.resolve(
+        observatory, model_paths.canonical_path(observatory, path)
+    )
+    assert train is observatory.instruments[0].attenuating_elements
+
+
+def test_a_leaf_added_to_a_detector_subclass_lies_under_a_read():
+    """Fails if a new detector leaf is not covered by the reads."""
+
+    class ExtraDetector(ox.IdealDetector):
+        extra: jax.Array | None = eqx.field(default=None, kw_only=True)
+
+        def __init__(self, *, extra=None, **kwargs):
+            super().__init__(**kwargs)
+            self.extra = extra
+
+    detector = ExtraDetector(
+        extra=jnp.array(0.5), pixel_scale_arcsec=0.01, shape=(64, 96)
+    )
+    observatory = ox.Observatory(
+        ox.Telescope(_pupil()), (_config("a", detector=detector),)
+    )
+    view = observatory.select("a")
+    leaf = model_paths.join(view.owner_path("detector"), "extra")
+    assert model_paths.resolve(observatory, leaf) is detector.extra
+    assert any(model_paths.paths_overlap(read, leaf) for read in view.image_reads())
+
+
+def test_a_field_added_to_an_instrument_subclass_is_read():
+    """Fails if a new configuration field needs an edit in a list to be read."""
+
+    class Flatted(ox.Instrument):
+        flat: jax.Array | None = eqx.field(default=None, kw_only=True)
+
+    config = Flatted("a", detector=_detector(), flat=jnp.ones((2, 2)))
+    view = ox.Observatory(ox.Telescope(_pupil()), (config,)).select("a")
+    assert "instruments[a].flat" in view.image_reads()
+    assert "instruments[a].name" not in view.image_reads()
