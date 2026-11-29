@@ -603,6 +603,46 @@ def test_check_event_compares_ordered_bands_and_the_configuration():
     )
 
 
+def _refined(commanded, n=3):
+    """A sampling whose bands split each commanded band into ``n`` pieces."""
+    fine = tuple(piece for band in commanded for piece in band.split(n))
+    return ox.SpectralSampling(ox.Quadrature.build(fine, order=2)), fine
+
+
+def test_check_event_accepts_sampling_bands_that_tile_the_commanded_bands():
+    """Fails if equality stops passing, a refinement is refused, or a gap, an
+    overlap or a band outside the commanded bands passes.
+
+    Exact, on host binary64 edges. SRQ: accept or raise. Truth: the
+    construction (``Band.split`` shares edges by design; the broken cases move
+    one edge or drop one piece). Equal bands and a three-way split of each of
+    two commanded bands and of one dispersed band pass with nothing extra
+    unverified; a dropped piece, a shifted edge, an overlap, an extra band and
+    a sampling that starts above the commanded band raise a ``tile`` error.
+    """
+    sampling, _ = _built()
+    assert sampling.check_event(event()) == ()
+    refined, fine = _refined(BANDS)
+    assert refined.check_event(event()) == ("instrument", "layout")
+    wide = (ox.Band(480.0, 600.0),)
+    dispersed, _ = _refined(wide, n=7)
+    assert dispersed.check_event(event(bands=wide)) == ("instrument", "layout")
+    for broken in (
+        fine[:2] + fine[3:],
+        (fine[0], ox.Band(fine[1].low_nm + 0.5, fine[1].high_nm), *fine[2:]),
+        (fine[0], ox.Band(fine[1].low_nm - 0.5, fine[1].high_nm), *fine[2:]),
+        (*fine, ox.Band(600.0, 650.0)),
+        fine[1:],
+        fine[:-1],
+    ):
+        with pytest.raises(ValueError, match=r"tile|outside"):
+            ox.SpectralSampling(ox.Quadrature.build(broken, order=2)).check_event(
+                event()
+            )
+    with pytest.raises(ValueError, match="tile"):
+        refined.check_event(event(bands=BANDS[::-1]))
+
+
 def test_check_event_refuses_a_recorded_layout_of_another_rule():
     """Fails if a hand-assembled sampling can name another layout, or a
     hand-built rule is treated as a match.

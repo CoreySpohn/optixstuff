@@ -172,6 +172,56 @@ def build_facts(
     return merge_stamps(*parts)
 
 
+def require_tiling(commanded: tuple[Band, ...], sampling: tuple[Band, ...]) -> None:
+    """Raise unless ``sampling`` tiles each commanded band in order.
+
+    Equality is the trivial tiling. Edges are host binary64 floats and must
+    match exactly where sampling bands abut or meet a commanded edge, so the
+    decision never depends on the compute precision.
+
+    Args:
+        commanded: The commanded bands of an event, in order.
+        sampling: The bands of a spectral sampling, in order.
+
+    Raises:
+        ValueError: If a commanded band is not covered by contiguous sampling
+            bands with shared edges, or a sampling band lies outside them.
+    """
+    n = len(sampling)
+    i = 0
+    for k, band in enumerate(commanded):
+        if i >= n or sampling[i].low_nm != band.low_nm:
+            where = (
+                "the sampling bands end before it"
+                if i >= n
+                else f"the next sampling band starts at {sampling[i].low_nm!r} nm"
+            )
+            raise ValueError(
+                "the event bands differ from the sampling bands: they do not "
+                f"tile commanded band {k} "
+                f"[{band.low_nm!r}, {band.high_nm!r}] nm: {where} "
+                "(a gap, an overlap or a band outside the commanded bands)"
+            )
+        while True:
+            edge = sampling[i].high_nm
+            i += 1
+            if edge == band.high_nm:
+                break
+            if i >= n or sampling[i].low_nm != edge or edge > band.high_nm:
+                raise ValueError(
+                    "the event bands differ from the sampling bands: they do not "
+                    f"tile commanded band {k} "
+                    f"[{band.low_nm!r}, {band.high_nm!r}] nm: "
+                    f"a gap, an overlap or a band outside it near {edge!r} nm"
+                )
+    if i != n:
+        raise ValueError(
+            "the event bands differ from the sampling bands: "
+            f"{n - i} sampling band(s) lie outside the commanded bands, "
+            f"starting at {sampling[i].low_nm!r} nm"
+        )
+
+
 class SpectralSampling(eqx.Module):
     """What a build produced for one commanded event, passed beside it.
 
@@ -224,7 +274,12 @@ class SpectralSampling(eqx.Module):
 
         A host check on static facts, legal under trace. The ordered bands, the
         configuration name and the ``layout`` recomputed from the quadrature
-        are always compared. With ``selected`` the ``hardware_facts``, the
+        are always compared. The sampling bands are the commanded bands or a
+        refinement of them: each commanded band must be tiled, in order, by
+        contiguous sampling bands that share edges exactly (compared as host
+        binary64 edges, so the decision does not depend on the compute
+        precision). A dispersed exposure commands one band and the sampling
+        carries its fine spectral grid. With ``selected`` the ``hardware_facts``, the
         spectral breaks and (when the build derived it) the per-band field
         radius are recomputed from the view and compared; with ``scene`` the
         scene layout is. With ``selected`` a commanded band with no overlap with a
@@ -245,15 +300,12 @@ class SpectralSampling(eqx.Module):
         Raises:
             TypeError: If ``selected`` is neither None nor a
                 ``SelectedInstrument``.
-            ValueError: If the event bands differ from the sampling bands, or a
-                band misses a declared passband.
+            ValueError: If the sampling bands do not tile the commanded bands (a gap,
+                an overlap or a band outside them), or a band misses a declared
+                passband.
             StampMismatchError: If a recorded fact differs from the current one.
         """
-        if exposure.bands != self.bands:
-            raise ValueError(
-                "the event bands differ from the sampling bands: "
-                f"{exposure.bands!r} vs {self.bands!r}"
-            )
+        require_tiling(exposure.bands, self.bands)
         recorded = dict(self.built_at)
         facts = dict(quadrature_facts(self.quadrature))
         if selected is not None:

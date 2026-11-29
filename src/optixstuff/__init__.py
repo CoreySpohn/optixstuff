@@ -67,6 +67,7 @@ from optixstuff.sampling import (
     build_facts,
     hardware_facts,
     quadrature_facts,
+    require_tiling,
 )
 from optixstuff.speckle import AbstractSpeckleField, FocalResponse, LinearSpeckleField
 from optixstuff.spectral import Band, Quadrature, Reduction, Resolution
@@ -135,6 +136,7 @@ __all__ = [  # noqa: RUF022
     "performance_curves",
     "quadrature_facts",
     "require_selected",
+    "require_tiling",
     "save_psflet_pack",
     "snr",
     "stack_exposure_data",
