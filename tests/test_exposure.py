@@ -609,37 +609,84 @@ def _refined(commanded, n=3):
     return ox.SpectralSampling(ox.Quadrature.build(fine, order=2)), fine
 
 
+def _hand_sampling(bands):
+    """A hand-built sampling over ``bands`` (any layout, zero width included)."""
+    centers = jnp.asarray([[band.center_nm] for band in bands])
+    widths = jnp.asarray([[band.width_nm] for band in bands])
+    return ox.SpectralSampling(ox.Quadrature(bands, centers, widths))
+
+
 def test_check_event_accepts_sampling_bands_that_tile_the_commanded_bands():
-    """Fails if equality stops passing, a refinement is refused, or a gap, an
-    overlap or a band outside the commanded bands passes.
+    """Fails if equality stops passing or a refinement is refused.
 
     Exact, on host binary64 edges. SRQ: accept or raise. Truth: the
-    construction (``Band.split`` shares edges by design; the broken cases move
-    one edge or drop one piece). Equal bands and a three-way split of each of
-    two commanded bands and of one dispersed band pass with nothing extra
-    unverified; a dropped piece, a shifted edge, an overlap, an extra band and
-    a sampling that starts above the commanded band raise a ``tile`` error.
+    construction (``Band.split`` shares edges by design). Equal bands, a
+    three-way split of each of two commanded bands and a seven-way split of one
+    dispersed band pass with only the hand-built labels unverified.
     """
     sampling, _ = _built()
     assert sampling.check_event(event()) == ()
-    refined, fine = _refined(BANDS)
+    refined, _ = _refined(BANDS)
     assert refined.check_event(event()) == ("instrument", "layout")
     wide = (ox.Band(480.0, 600.0),)
     dispersed, _ = _refined(wide, n=7)
     assert dispersed.check_event(event(bands=wide)) == ("instrument", "layout")
-    for broken in (
-        fine[:2] + fine[3:],
-        (fine[0], ox.Band(fine[1].low_nm + 0.5, fine[1].high_nm), *fine[2:]),
-        (fine[0], ox.Band(fine[1].low_nm - 0.5, fine[1].high_nm), *fine[2:]),
-        (*fine, ox.Band(600.0, 650.0)),
-        fine[1:],
-        fine[:-1],
-    ):
-        with pytest.raises(ValueError, match=r"tile|outside"):
-            ox.SpectralSampling(ox.Quadrature.build(broken, order=2)).check_event(
-                event()
-            )
-    with pytest.raises(ValueError, match="tile"):
+
+
+def _tiling_cases():
+    fine = tuple(piece for band in BANDS for piece in band.split(3))
+    lo, hi = fine[1].low_nm, fine[1].high_nm
+    before = np.nextafter(lo, 0.0)
+    after = np.nextafter(fine[5].high_nm, np.inf)
+    return {
+        "dropped-piece": (fine[:2] + fine[3:], "a gap in commanded band 0"),
+        "gap": (
+            (fine[0], ox.Band(lo + 0.5, hi), *fine[2:]),
+            "a gap in commanded band 0",
+        ),
+        "overlap": (
+            (fine[0], ox.Band(lo - 0.5, hi), *fine[2:]),
+            "an overlap in commanded band 0",
+        ),
+        "one-ulp-gap": (
+            (fine[0], ox.Band(float(np.nextafter(lo, np.inf)), hi), *fine[2:]),
+            "a gap in commanded band 0",
+        ),
+        "one-ulp-overlap": (
+            (fine[0], ox.Band(float(before), hi), *fine[2:]),
+            "an overlap in commanded band 0",
+        ),
+        "overshoot": (
+            (*fine[:5], ox.Band(fine[5].low_nm, float(after))),
+            "beyond the high edge of commanded band 1",
+        ),
+        "extra-band": ((*fine, ox.Band(600.0, 650.0)), "lie outside"),
+        "starts-late": (fine[1:], "starts at"),
+        "stops-short": (fine[:-1], "short of the high edge of commanded band 1"),
+        "zero-width": (
+            (*fine[:1], ox.Band(fine[0].high_nm, fine[0].high_nm), *fine[1:]),
+            "zero width",
+        ),
+    }
+
+
+@pytest.mark.parametrize("name", list(_tiling_cases()))
+def test_check_event_refuses_sampling_bands_that_do_not_tile(name):
+    """Fails if a gap, overlap, one-ulp edge error, overshoot, missing or extra
+    band or a zero-width band passes, or is refused with another case's message.
+
+    Exact, on host binary64 edges (``np.nextafter`` moves one edge by one ulp).
+    SRQ: raise with a message naming the case. Truth: the construction.
+    """
+    broken, message = _tiling_cases()[name]
+    with pytest.raises(ValueError, match=message):
+        _hand_sampling(broken).check_event(event())
+
+
+def test_check_event_refuses_commanded_bands_in_the_wrong_order():
+    """Fails if a reordered event is served by a refined sampling (exact)."""
+    refined, _ = _refined(BANDS)
+    with pytest.raises(ValueError, match="starts at"):
         refined.check_event(event(bands=BANDS[::-1]))
 
 

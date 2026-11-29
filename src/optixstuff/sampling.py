@@ -128,7 +128,7 @@ def build_facts(
 
     Args:
         quadrature: The rule the build produced; its bands are the commanded
-            bands, in order.
+            bands or a refinement of them (see ``check_event``), in order.
         instrument: Name of the configuration.
         selected: The view returned by ``Observatory.select(name)``, or None
             when unavailable. Its ``hardware_facts`` are stamped, with its
@@ -177,7 +177,8 @@ def require_tiling(commanded: tuple[Band, ...], sampling: tuple[Band, ...]) -> N
 
     Equality is the trivial tiling. Edges are host binary64 floats and must
     match exactly where sampling bands abut or meet a commanded edge, so the
-    decision never depends on the compute precision.
+    decision never depends on the compute precision. A sampling band of zero
+    width tiles nothing and is refused.
 
     Args:
         commanded: The commanded bands of an event, in order.
@@ -185,39 +186,54 @@ def require_tiling(commanded: tuple[Band, ...], sampling: tuple[Band, ...]) -> N
 
     Raises:
         ValueError: If a commanded band is not covered by contiguous sampling
-            bands with shared edges, or a sampling band lies outside them.
+            bands with shared edges, or a sampling band lies outside them or
+            has zero width.
     """
+    head = "the event bands differ from the sampling bands: "
     n = len(sampling)
     i = 0
     for k, band in enumerate(commanded):
-        if i >= n or sampling[i].low_nm != band.low_nm:
-            where = (
-                "the sampling bands end before it"
-                if i >= n
-                else f"the next sampling band starts at {sampling[i].low_nm!r} nm"
-            )
+        edges = f"commanded band {k} [{band.low_nm!r}, {band.high_nm!r}] nm"
+        if i >= n:
+            raise ValueError(f"{head}no sampling bands are left for {edges}")
+        if sampling[i].low_nm != band.low_nm:
             raise ValueError(
-                "the event bands differ from the sampling bands: they do not "
-                f"tile commanded band {k} "
-                f"[{band.low_nm!r}, {band.high_nm!r}] nm: {where} "
-                "(a gap, an overlap or a band outside the commanded bands)"
+                f"{head}the sampling band for {edges} starts at "
+                f"{sampling[i].low_nm!r} nm, not at its low edge"
             )
         while True:
-            edge = sampling[i].high_nm
+            piece = sampling[i]
             i += 1
-            if edge == band.high_nm:
-                break
-            if i >= n or sampling[i].low_nm != edge or edge > band.high_nm:
+            if piece.high_nm <= piece.low_nm:
                 raise ValueError(
-                    "the event bands differ from the sampling bands: they do not "
-                    f"tile commanded band {k} "
-                    f"[{band.low_nm!r}, {band.high_nm!r}] nm: "
-                    f"a gap, an overlap or a band outside it near {edge!r} nm"
+                    f"{head}a sampling band of zero width at {piece.low_nm!r} nm "
+                    f"tiles nothing in {edges}"
+                )
+            if piece.high_nm > band.high_nm:
+                raise ValueError(
+                    f"{head}a sampling band ends at {piece.high_nm!r} nm, beyond "
+                    f"the high edge of {edges}"
+                )
+            if piece.high_nm == band.high_nm:
+                break
+            if i >= n:
+                raise ValueError(
+                    f"{head}the sampling bands stop at {piece.high_nm!r} nm, "
+                    f"short of the high edge of {edges}"
+                )
+            nxt = sampling[i].low_nm
+            if nxt > piece.high_nm:
+                raise ValueError(
+                    f"{head}a gap in {edges} between {piece.high_nm!r} and {nxt!r} nm"
+                )
+            if nxt < piece.high_nm:
+                raise ValueError(
+                    f"{head}an overlap in {edges}: a band ends at "
+                    f"{piece.high_nm!r} nm and the next starts at {nxt!r} nm"
                 )
     if i != n:
         raise ValueError(
-            "the event bands differ from the sampling bands: "
-            f"{n - i} sampling band(s) lie outside the commanded bands, "
+            f"{head}{n - i} sampling band(s) lie outside the commanded bands, "
             f"starting at {sampling[i].low_nm!r} nm"
         )
 
