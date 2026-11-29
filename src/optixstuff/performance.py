@@ -937,7 +937,7 @@ def _rule_samples(rule, psf, source_position, oversample=CORE_OVERSAMPLE):
     nominal = (pixel.y, pixel.x)
     data = jnp.asarray(
         psf.integrated().data,
-        dtype=jnp.float64,  # precision-ok: host PSF for subpixel coverage and sums
+        dtype=jnp.float64,  # precision-ok: PREC-3 inside host_build, concrete PSF
     )
     if isinstance(rule, Circular):
         half_width = (
@@ -1555,7 +1555,7 @@ def _ring_symmetrized_f64(image, grid=None, n_theta=None):
     )
     data = jnp.asarray(
         image.data,
-        dtype=jnp.float64,  # precision-ok: host faint stellar map
+        dtype=jnp.float64,  # precision-ok: PREC-3 inside host_build, concrete map
     )
     profile = azimuthal_mean_profile(data, center, jnp.asarray(radii), n_theta)
     rows, cols = jnp.indices(grid.shape)
@@ -2245,7 +2245,7 @@ def _performance_curves(
                         azimuthal_mean_profile(
                             jnp.asarray(
                                 image.data,
-                                dtype=jnp.float64,  # precision-ok: host ring photometry
+                                dtype=jnp.float64,  # precision-ok: PREC-3 in host_build
                             ),
                             (image.grid.center_y, image.grid.center_x),
                             jnp.asarray(separations * angular_ratio / image.grid.step),
