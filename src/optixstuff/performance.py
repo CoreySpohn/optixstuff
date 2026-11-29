@@ -21,7 +21,7 @@ from hwoutils.interpolation import interp_linear
 from hwoutils.leaves import is_traced
 from hwoutils.map_coordinates import map_coordinates
 from hwoutils.numerics import COARSEST
-from hwoutils.precision import like
+from hwoutils.precision import host_build, like
 from scipy.interpolate import CubicSpline, PchipInterpolator
 from scipy.optimize import root_scalar
 from scipy.sparse import csr_array, vstack
@@ -1507,7 +1507,8 @@ def ring_symmetrized(image, grid=None, n_theta=None):
     :func:`profile_radii` and linear in r between them. ``n_theta`` defaults to
     :func:`ring_azimuth_samples`.
 
-    This host preparation step uses float64 to retain faint stellar leakage.
+    This host preparation step builds the map in float64 to retain faint
+    stellar leakage and returns it at the precision of ``image``.
 
     ``grid`` is the pixel grid of the result, for example the PSF grid when it
     differs from the image's: each pixel takes the ring mean at its own angular
@@ -1522,10 +1523,25 @@ def ring_symmetrized(image, grid=None, n_theta=None):
 
     Returns:
         Image on ``grid`` with each pixel set to the mean of its ring, in flux
-        fraction per pixel of ``grid``.
+        fraction per pixel of ``grid``, at the precision of ``image``.
     """
     _require_host_photometry(image, grid, n_theta)
     image = image.integrated()
+    return host_build(
+        _ring_symmetrized_f64,
+        image,
+        grid,
+        n_theta,
+        ref=image.data,
+        what="ring_symmetrized",
+    )
+
+
+def _ring_symmetrized_f64(image, grid=None, n_theta=None):
+    """Float64 body of :func:`ring_symmetrized` on an integrated image.
+
+    Run it inside a host build: it leaves float64 data on the default device.
+    """
     sg = image.grid
     grid = sg if grid is None else grid
     center = (sg.center_y, sg.center_x)
@@ -1537,16 +1553,15 @@ def ring_symmetrized(image, grid=None, n_theta=None):
     ratio = (grid.step * pf.lod_to_arcsec(pf.reference_wavelength_nm)) / (
         sg.step * sf.lod_to_arcsec(sf.reference_wavelength_nm)
     )
-    with jax.enable_x64():  # precision-ok: host build of the stellar ring map
-        data = jnp.asarray(
-            image.data,
-            dtype=jnp.float64,  # precision-ok: host faint stellar map
-        )
-        profile = azimuthal_mean_profile(data, center, jnp.asarray(radii), n_theta)
-        rows, cols = jnp.indices(grid.shape)
-        stellar_radius = jnp.hypot(rows - grid.center_y, cols - grid.center_x) * ratio
-        symmetric = interp_linear(stellar_radius, jnp.asarray(radii), profile)
-        symmetric = jnp.where(stellar_radius <= radii[-1], symmetric, 0.0) * ratio**2
+    data = jnp.asarray(
+        image.data,
+        dtype=jnp.float64,  # precision-ok: host faint stellar map
+    )
+    profile = azimuthal_mean_profile(data, center, jnp.asarray(radii), n_theta)
+    rows, cols = jnp.indices(grid.shape)
+    stellar_radius = jnp.hypot(rows - grid.center_y, cols - grid.center_x) * ratio
+    symmetric = interp_linear(stellar_radius, jnp.asarray(radii), profile)
+    symmetric = jnp.where(stellar_radius <= radii[-1], symmetric, 0.0) * ratio**2
     return replace(image, data=symmetric, grid=grid)
 
 
@@ -2164,10 +2179,11 @@ def _performance_curves(
     angular_ratio = pf.lod_to_arcsec(pf.reference_wavelength_nm) / sf.lod_to_arcsec(
         sf.reference_wavelength_nm
     )
-    tau, area = [], []
-    leakage = np.empty((len(stellars), len(separations)))
     _require_host_photometry(images, stellars, locations)
-    with jax.enable_x64():  # precision-ok: host build of faint-leakage records
+
+    def tabulate(images, stellars, locations):
+        tau, area = [], []
+        leakage = np.empty((len(stellars), len(separations)))
         circular_ring = (
             leakage_rule == RING_RULE
             and isinstance(rule, Circular)
@@ -2176,7 +2192,7 @@ def _performance_curves(
         ring_columns = []
         ring_weights = []
         symmetric = (
-            [ring_symmetrized(image, grid).data for image in stellars]
+            [_ring_symmetrized_f64(image, grid).data for image in stellars]
             if leakage_rule == RING_RULE and not circular_ring
             else None
         )
@@ -2240,6 +2256,17 @@ def _performance_curves(
                     for image in stellars
                 ]
             )
+        return tau, area, leakage, density
+
+    # The record is a host float64 table; readers cast it to their precision.
+    tau, area, leakage, density = host_build(
+        tabulate,
+        images,
+        stellars,
+        locations,
+        dtype=np.float64,
+        what="performance_curves",
+    )
     contrast = np.divide(
         density * area,
         tau,

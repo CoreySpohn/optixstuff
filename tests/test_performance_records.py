@@ -1115,3 +1115,33 @@ def test_aperture_window_origin_uses_host_binary64(
     Circular(0.7).weights(psf, position)
     assert psf.data.dtype == precision
     assert starts[0][0] == int(np.rint(np.float64(nominal_row))) - 10 == 21
+
+
+def test_ring_symmetrized_returns_working_precision(precision):
+    """Fails if the ring map leaves wider than the image it was built from.
+
+    The build runs in float64, so the float32 map is the float64 map rounded.
+    """
+    from optixstuff.performance import ring_symmetrized
+
+    _, star, _ = _modulated_star()
+    out = ring_symmetrized(star)
+    assert out.data.dtype == precision
+    narrow = ring_symmetrized(replace(star, data=jnp.asarray(star.data, np.float32)))
+    assert narrow.data.dtype == np.float32
+    scale = float(np.max(out.data))
+    np.testing.assert_allclose(
+        np.asarray(narrow.data),
+        np.asarray(out.data),
+        rtol=0,
+        atol=float(roundoff(scale, n_ops=4, dtype=np.float32)),
+    )
+
+
+def test_ring_symmetrized_refuses_traced_image():
+    """Fails if a traced image reaches the host ring build."""
+    from optixstuff.performance import ring_symmetrized
+
+    _, star, _ = _modulated_star()
+    with pytest.raises(TypeError, match="concrete"):
+        jax.jit(lambda data: ring_symmetrized(replace(star, data=data)).data)(star.data)
