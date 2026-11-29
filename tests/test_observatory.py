@@ -949,3 +949,63 @@ def test_a_field_added_to_an_instrument_subclass_is_read():
     view = ox.Observatory(ox.Telescope(_pupil()), (config,)).select("a")
     assert "instruments[a].flat" in view.image_reads()
     assert "instruments[a].name" not in view.image_reads()
+
+
+class _Surface(ox.AbstractSurface):
+    """A minimal surface: one array leaf."""
+
+    values: jax.Array
+
+
+class _SurfaceUser(GaussianTableCoronagraph):
+    """A table coronagraph that declares it takes the telescope surface."""
+
+    consumes_telescope_surface = True
+
+
+def _surface_user():
+    return _SurfaceUser()
+
+
+def test_telescope_surface_defaults_to_none_is_keyword_only_and_is_read():
+    """Fails if the surface leaks into the positional signature or drops from the reads.
+
+    Exact: a default of None, a TypeError for a positional second argument or a
+    surface that is not an ``AbstractSurface``, and the path ``telescope.surface``
+    in the image reads when set and absent when None.
+    """
+    assert ox.Telescope(_pupil()).surface is None
+    with pytest.raises(TypeError):
+        ox.Telescope(_pupil(), (), _Surface(jnp.ones(2)))
+    with pytest.raises(TypeError, match="AbstractSurface"):
+        ox.Telescope(_pupil(), surface=jnp.ones(3))
+    surface = _Surface(jnp.ones(3))
+    telescope = ox.Telescope(_pupil(), surface=surface)
+    assert telescope.surface is surface
+    config = ox.Instrument(
+        "red", coronagraph=_surface_user(), detector=_detector(), flux_scale=1.0
+    )
+    view = ox.Observatory(telescope, (config,)).select("red")
+    assert "telescope.surface" in view.image_reads()
+    plain = ox.Observatory(ox.Telescope(_pupil()), (_config("red"),)).select("red")
+    assert not any("surface" in path for path in plain.image_reads())
+
+
+def test_a_surface_nothing_consumes_is_refused_at_select():
+    """Fails if a surface is silently ignored by a coronagraph that cannot use it.
+
+    Exact: select raises ValueError naming the instrument and the coronagraph
+    class for a table coronagraph (flag False), and passes for one that sets
+    ``consumes_telescope_surface``; an unset surface refuses nothing.
+    """
+    telescope = ox.Telescope(_pupil(), surface=_Surface(jnp.ones(3)))
+    plain = ox.Instrument(
+        "red", coronagraph=_with_pupil_id(None), detector=_detector(), flux_scale=1.0
+    )
+    with pytest.raises(ValueError, match=r"'red'.*does not consume"):
+        ox.Observatory(telescope, (plain,)).select("red")
+    user = ox.Instrument(
+        "red", coronagraph=_surface_user(), detector=_detector(), flux_scale=1.0
+    )
+    assert ox.Observatory(telescope, (user,)).select("red").coronagraph is not None
+    ox.Observatory(ox.Telescope(_pupil()), (plain,)).select("red")

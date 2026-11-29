@@ -3,7 +3,7 @@
 import abc
 import math
 from dataclasses import replace
-from typing import NamedTuple
+from typing import ClassVar, NamedTuple
 
 import equinox as eqx
 import jax
@@ -177,11 +177,16 @@ class AbstractCoronagraph(eqx.Module):
         band_averaged: True for a band-averaged product scaled once per observing
             band at its center, False for a single-wavelength response scaled
             at each node.
+        consumes_telescope_surface: Class-level flag, True for a product that
+            takes its wavefront from ``Telescope.surface``. An observatory
+            whose telescope holds a surface refuses any other product.
     """
 
     frame: AbstractVar[Frame]
     bandpass: AbstractVar[Band | None]
     band_averaged: AbstractVar[bool]
+
+    consumes_telescope_surface: ClassVar[bool] = False
 
     @property
     def pupil_id(self) -> str | None:

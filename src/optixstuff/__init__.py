@@ -71,6 +71,7 @@ from optixstuff.sampling import (
 )
 from optixstuff.speckle import AbstractSpeckleField, FocalResponse, LinearSpeckleField
 from optixstuff.spectral import Band, Quadrature, Reduction, Resolution
+from optixstuff.surface import AbstractSurface
 
 # Keep the PSFlet origin constant next to the pack class.
 __all__ = [  # noqa: RUF022
@@ -83,6 +84,7 @@ __all__ = [  # noqa: RUF022
     "AbstractPupil",
     "AbstractSceneCoronagraph",
     "AbstractSpeckleField",
+    "AbstractSurface",
     "AbstractTableCoronagraph",
     "AbstractUniformElement",
     "Band",
