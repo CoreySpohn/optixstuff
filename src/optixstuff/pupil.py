@@ -67,8 +67,8 @@ class SimplePupil(AbstractPupil):
         collecting_area_m2: Collecting area in square meters.
     """
 
-    circumscribed_diameter_m: float = eqx.field(static=True)
-    inscribed_diameter_m: float = eqx.field(static=True)
+    circumscribed_diameter_m: Array = eqx.field(converter=as_float_leaf)
+    inscribed_diameter_m: Array = eqx.field(converter=as_float_leaf)
     collecting_area_m2: Array = eqx.field(converter=as_float_leaf)
 
     def __init__(
@@ -169,11 +169,11 @@ class SegmentedPupil(AbstractPupil):
         segment_shape: Segment shape, ``"hexagon"``.
     """
 
-    segment_point_to_point_m: float = eqx.field(static=True)
-    segment_gap_m: float = eqx.field(static=True)
+    segment_point_to_point_m: Array = eqx.field(converter=as_float_leaf)
+    segment_gap_m: Array = eqx.field(converter=as_float_leaf)
     collecting_area_m2: Array = eqx.field(converter=as_float_leaf)
-    circumscribed_diameter_m: float = eqx.field(static=True)
-    inscribed_diameter_m: float = eqx.field(static=True)
+    circumscribed_diameter_m: Array = eqx.field(converter=as_float_leaf)
+    inscribed_diameter_m: Array = eqx.field(converter=as_float_leaf)
     n_rings: int = eqx.field(static=True)
     n_segments: int = eqx.field(static=True)
     segment_shape: str = eqx.field(static=True)
