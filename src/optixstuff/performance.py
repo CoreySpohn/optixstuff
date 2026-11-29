@@ -7,6 +7,7 @@ required. Host construction prepares geometry and interpolation coefficients.
 from __future__ import annotations
 
 import functools
+import math
 import warnings
 from dataclasses import replace
 from types import MappingProxyType
@@ -1364,6 +1365,36 @@ def _evaluate_profile(x, values, fit, interpolation, q, *, exact_knots):
     return jnp.where(at_sample, at_knot, value)
 
 
+def _frame_scale(native, frame, lod_scale):
+    """Lambda/D of ``frame`` per native lambda/D, or None for no conversion.
+
+    Args:
+        native: Frame the measurement was made in.
+        frame: Frame of the record, or None to keep ``native``.
+        lod_scale: Explicit host scale, or None for the ratio of angular scales.
+
+    Returns:
+        The host float scale, or None.
+
+    Raises:
+        ValueError: If ``lod_scale`` is given without ``frame`` or is not
+            positive and finite.
+    """
+    if frame is None:
+        if lod_scale is not None:
+            raise ValueError("lod_scale needs the frame it converts to")
+        return None
+    if lod_scale is None:
+        lod_scale = float(native.lod_to_arcsec(native.reference_wavelength_nm)) / float(
+            frame.lod_to_arcsec(frame.reference_wavelength_nm)
+        )
+    _refuse_traced_axis(lod_scale, "lod_scale")
+    lod_scale = float(lod_scale)
+    if not (math.isfinite(lod_scale) and lod_scale > 0):
+        raise ValueError("lod_scale must be positive and finite")
+    return lod_scale
+
+
 class SampledProfile(eqx.Module):
     """One radial quantity with shape-preserving interpolation in linear or log space.
 
@@ -1426,22 +1457,32 @@ class SampledProfile(eqx.Module):
         )
 
     @classmethod
-    def from_uniform_sky(cls, sky):
+    def from_uniform_sky(cls, sky, *, frame=None, lod_scale=None):
         """Prepare the annular mean of a dimensionless native uniform-sky map.
+
+        With ``frame`` the profile is expressed in that frame's lambda/D: the
+        host float64 radii are multiplied by ``lod_scale`` before the fit, so the
+        values are fitted once from the measured float64 means.
 
         Args:
             sky: Dimensionless uniform-sky Image on a native lod grid.
+            frame: Frame of the returned profile; the map's own frame when None.
+            lod_scale: Lambda/D of ``frame`` per lambda/D of the map, a host
+                float; by default the ratio of the two frames' angular scales.
+                Only with ``frame``.
 
         Returns:
             Profile of the annular mean against separation in lambda/D.
         """
         radii, values, counts = radial_profile(sky)
         populated = np.asarray(counts) > 0
+        radii = np.asarray(radii, dtype=np.float64)[populated]
+        scale = _frame_scale(sky.grid.frame, frame, lod_scale)
         return cls(
-            np.asarray(radii)[populated],
-            np.asarray(values)[populated],
+            radii if scale is None else radii * scale,
+            np.asarray(values, dtype=np.float64)[populated],
             quantity="uniform_sky_response",
-            frame=sky.grid.frame,
+            frame=sky.grid.frame if frame is None else frame,
             interpolation="linear",
         )
 
@@ -2038,6 +2079,8 @@ def performance_curves(
     stellar_diameter_lod=None,
     stellar_diameters_lod=None,
     uniform_sky: SampledProfile | Image | None = None,
+    frame: Frame | None = None,
+    lod_scale: float | None = None,
 ) -> PerformanceCurves:
     """Tabulate one aperture rule on one axis.
 
@@ -2067,6 +2110,15 @@ def performance_curves(
     (that aperture averaged over position angle) or the
     deprecated ``azimuthal_ring_mean``; see :class:`PerformanceCurves`.
 
+    ``frame`` expresses the record in another lambda/D, such as a band centre
+    for images sampled at a reference wavelength. The measurement stays in the
+    off-axis images' lambda/D (``separations_lod`` and ``source_positions_lod``
+    are given there), the rule is stated in ``frame`` (a Circular radius is
+    measured at ``radius_lod / lod_scale``), and the host float64 tables are
+    converted before the record is fitted: lengths times ``lod_scale``, areas
+    times its square, densities divided by it. The tables are therefore cast
+    once, in the target frame.
+
     Args:
         offaxis: Function of a separation in lambda/D returning the off-axis source
             Image on the +x axis.
@@ -2084,8 +2136,14 @@ def performance_curves(
         stellar_diameters_lod: Increasing diameters in lambda/D of the stellar
             Image's frame, one per map of a diameter-axis ``stellar``; excludes
             ``stellar_diameter_lod``.
-        uniform_sky: Optional dimensionless uniform-sky Image or annular mean
-            profile in the off-axis Image's lambda/D frame.
+        uniform_sky: Optional dimensionless uniform-sky Image in the off-axis
+            Image's lambda/D frame, or annular mean profile in the record's
+            frame.
+        frame: Frame the record is expressed in; the off-axis Images' frame
+            when None.
+        lod_scale: Lambda/D of ``frame`` per lambda/D of the off-axis Images, a
+            host float; by default the ratio of the two frames' angular scales.
+            Only with ``frame``.
 
     Returns:
         The photometric record on the separation axis.
@@ -2108,6 +2166,8 @@ def performance_curves(
         stellar_diameter_lod=stellar_diameter_lod,
         stellar_diameters_lod=stellar_diameters_lod,
         uniform_sky=uniform_sky,
+        frame=frame,
+        lod_scale=lod_scale,
     )
 
 
@@ -2122,6 +2182,8 @@ def _performance_curves(
     stellar_diameter_lod=None,
     stellar_diameters_lod=None,
     uniform_sky: SampledProfile | Image | None = None,
+    frame=None,
+    lod_scale=None,
     oversample=CORE_OVERSAMPLE,
 ):
 
@@ -2181,6 +2243,11 @@ def _performance_curves(
         sf.reference_wavelength_nm
     )
     _require_host_photometry(images, stellars, locations)
+    scale = _frame_scale(pf, frame, lod_scale)
+    record_rule = rule
+    if scale is not None and isinstance(rule, Circular):
+        # The rule is stated in the record's lambda/D; measure it natively.
+        rule = replace(rule, radius_lod=rule.radius_lod / scale)
 
     def tabulate(images, stellars, locations):
         tau, area = [], []
@@ -2280,18 +2347,27 @@ def _performance_curves(
         # The record's axis is in lambda/D of its own (planet) frame.
         diameters = np.asarray(stellar_diameters_lod, dtype=float) / angular_ratio
     if isinstance(uniform_sky, Image):
-        uniform_sky = SampledProfile.from_uniform_sky(uniform_sky)
+        uniform_sky = SampledProfile.from_uniform_sky(
+            uniform_sky, frame=frame, lod_scale=scale
+        )
+    iwa, extent = _iwa(separations, tau), min(grid.shape) * grid.step / 2
+    if scale is not None:
+        # Convert the host float64 tables, so the record is cast once.
+        area_scale = scale**2
+        separations, iwa, extent = separations * scale, iwa * scale, extent * scale
+        diameters = None if diameters is None else diameters * scale
+        area, density = area * area_scale, density / area_scale
     return PerformanceCurves(
         separations,
-        grid.frame,
-        rule,
+        grid.frame if frame is None else frame,
+        record_rule,
         tau,
         area,
         leakage,
         density,
         contrast,
-        _iwa(separations, tau),
-        min(grid.shape) * grid.step / 2,
+        iwa,
+        extent,
         leakage_rule,
         diameters,
         throughput_variance=tau,

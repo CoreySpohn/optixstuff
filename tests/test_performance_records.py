@@ -20,6 +20,7 @@ from optixstuff.performance import (
     PerformanceCurves,
     performance_curves,
 )
+from optixstuff.radial import radial_profile
 
 
 def test_circular_centre_offset_gaussian(displaced_gaussian_source):
@@ -1330,3 +1331,103 @@ def test_knots_digest_is_pinned():
     from optixstuff.spectral import Knots
 
     assert Knots([500.0, 600.0, 700.0]).digest == "346e9ba413284836"
+
+
+def test_record_in_another_frame_is_the_scaled_host_build_cast_once(
+    precision, monkeypatch
+):
+    """Exact basis. A record expressed in another lambda/D equals the record
+    built directly from the scaled float64 tables, cast once: every table, fit
+    and static axis bit for bit. Fails if the conversion multiplies narrowed
+    leaves (a second rounding, and fits of rounded tables in float32)."""
+    source, _, _, grid = _gaussian_source()
+    levels = 1e-8 * (1 + 40 * np.asarray(DIAMETERS) ** 2)
+    stars = Image(
+        levels[:, None, None] * np.ones(grid.shape),
+        grid,
+        ("diameter",),
+        Measure.integral(),
+        "stellar_flux_fraction",
+    )
+    sky = Image(
+        np.linspace(0.0, 1.0, np.prod(grid.shape)).reshape(grid.shape),
+        grid,
+        (),
+        Measure.intensive(),
+        "uniform_sky_response",
+    )
+    target = Frame(600.0, 6, "circumscribed")
+    scale = 500.0 / 600.0
+    profile = SampledProfile.from_uniform_sky(sky, frame=target, lod_scale=scale)
+    built = []
+    real = performance.PerformanceCurves
+
+    def spy(*args, **kwargs):
+        built.append((args, kwargs))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(performance, "PerformanceCurves", spy)
+    measure = dict(
+        separations_lod=[0.5, 1.0, 1.5, 2.0], stellar_diameters_lod=DIAMETERS
+    )
+    native = performance_curves(source, stars, Circular(0.7 / scale), **measure)
+    converted = performance_curves(
+        source,
+        stars,
+        Circular(0.7),
+        **measure,
+        uniform_sky=profile,
+        frame=target,
+        lod_scale=scale,
+    )
+    (axis, _, _, tau, area, leakage, density, contrast, iwa, extent, rule, d), _ = (
+        built[0]
+    )
+    area_scale = scale**2
+    direct = real(
+        axis * scale,
+        target,
+        Circular(0.7),
+        tau,
+        area * area_scale,
+        leakage,
+        density / area_scale,
+        contrast,
+        iwa * scale,
+        extent * scale,
+        rule,
+        d * scale,
+        throughput_variance=tau,
+        core_area_variance_lod2=area * area_scale,
+        leakage_fraction_variance=leakage,
+        leakage_density_variance_lod2=density / area_scale,
+        uniform_sky=profile,
+    )
+    radii, means, counts = radial_profile(sky)
+    populated = np.asarray(counts) > 0
+    direct_profile = SampledProfile(
+        np.asarray(radii, dtype=np.float64)[populated] * scale,
+        np.asarray(means, dtype=np.float64)[populated],
+        quantity="uniform_sky_response",
+        frame=target,
+        interpolation="linear",
+    )
+    assert profile.separation_lod == direct_profile.separation_lod
+    for got, want in zip(
+        jax.tree.leaves(profile), jax.tree.leaves(direct_profile), strict=True
+    ):
+        np.testing.assert_array_equal(got, want)
+    assert converted.throughput.dtype == precision
+    assert converted.separation_lod == direct.separation_lod
+    assert converted.stellar_diameters_lod == direct.stellar_diameters_lod
+    assert (converted.iwa_lod, converted.data_extent_lod) == (
+        direct.iwa_lod,
+        direct.data_extent_lod,
+    )
+    assert converted.rule == direct.rule and converted.frame == target
+    leaves, expected = jax.tree.leaves(converted), jax.tree.leaves(direct)
+    assert len(leaves) == len(expected)
+    for got, want in zip(leaves, expected, strict=True):
+        assert got.dtype == want.dtype
+        np.testing.assert_array_equal(got, want)
+    assert native.frame == grid.frame
