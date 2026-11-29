@@ -54,7 +54,8 @@ def phoenix():
 def concrete_subclasses(base):
     classes = []
     for cls in base.__subclasses__():
-        if not inspect.isabstract(cls):
+        # Classes a test defines for itself are not part of the library contract.
+        if not inspect.isabstract(cls) and not cls.__module__.startswith("test_"):
             classes.append(cls)
         classes.extend(concrete_subclasses(cls))
     return classes
