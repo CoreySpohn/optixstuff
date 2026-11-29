@@ -20,9 +20,10 @@ from optixstuff.grids import (
     PixelGrid,
     _footprint_integral,
     _reads_footprint,
+    _resample,
+    _shift_pixels,
     footprint_overlap,
     integrate_footprints,
-    resample,
 )
 from optixstuff.pupil import check_pupil_matches_frame
 from optixstuff.spectral import Band, same_wavelength, spectral_breaks
@@ -47,7 +48,15 @@ def _wavelength_le(a, b):
     return a <= b or same_wavelength(a, b)
 
 
-def on_grid(image: Image, grid: PixelGrid) -> Image:
+def _require_grid_for_shift(shift_arcsec):
+    """Raise when a shift is requested without a target grid."""
+    if shift_arcsec is not None:
+        raise ValueError("shift_arcsec needs a grid; native samples are not shifted")
+
+
+def on_grid(
+    image: Image, grid: PixelGrid, *, shift_arcsec=None, wavelength_nm=None
+) -> Image:
     """Put a native product on a requested grid.
 
     Resample using the product's frame; reconcile different lod frames via sky.
@@ -74,16 +83,28 @@ def on_grid(image: Image, grid: PixelGrid) -> Image:
     Args:
         image: Native product Image.
         grid: Requested PixelGrid.
+        shift_arcsec: Optional (x, y) displacement of the image in arcsec along
+            the grid's unit axes; may be traced. None is the unshifted read.
+            A shifted read of a measured piecewise-constant cell integral
+            deposits through ``resample``, so it is not differentiable in the
+            shift.
+        wavelength_nm: Wavelength defining lambda/D, needed only to convert
+            ``shift_arcsec`` for a lod ``grid``.
 
     Returns:
         The product on ``grid``.
     """
     source = image.grid
     target = grid
+    shift = (
+        None
+        if shift_arcsec is None
+        else _shift_pixels(grid, shift_arcsec, wavelength_nm)
+    )
     measured_cells = (
         image.measure == Measure.integral() and image.reconstruction == "nearest"
     )
-    if measured_cells and source == target:
+    if measured_cells and source == target and shift is None:
         return image
     footprint = _reads_footprint(image.measure, image.reconstruction)
     if image.measure != Measure.intensive() and not footprint:
@@ -96,7 +117,7 @@ def on_grid(image: Image, grid: PixelGrid) -> Image:
         if target.unit == "lod":
             target = target.to_arcsec(target.frame.reference_wavelength_nm)
     if footprint:
-        return replace(_footprint_integral(image, source, target), grid=grid)
+        return replace(_footprint_integral(image, source, target, shift), grid=grid)
     native = replace(image, grid=source)
     sampled = (
         integrate_footprints(
@@ -105,8 +126,8 @@ def on_grid(image: Image, grid: PixelGrid) -> Image:
                 source, target, dtype=jnp.result_type(native.data.real, 1.0)
             ),
         )
-        if measured_cells
-        else resample(native, target)
+        if measured_cells and shift is None
+        else _resample(native, target, None, 2, shift)
     )
     return replace(sampled, grid=grid)
 
@@ -362,7 +383,12 @@ class AbstractImagingCoronagraph(AbstractCoronagraph):
 
     @abc.abstractmethod
     def stellar_map(
-        self, wavelength_nm, stellar_diameter_lod, *, grid: PixelGrid | None = None
+        self,
+        wavelength_nm,
+        stellar_diameter_lod,
+        *,
+        grid: PixelGrid | None = None,
+        shift_arcsec=None,
     ) -> Image:
         """Finite-star flux fractions; table grid=None retains native samples.
 
@@ -371,6 +397,9 @@ class AbstractImagingCoronagraph(AbstractCoronagraph):
             stellar_diameter_lod: Angular diameter of the star in lambda/D.
             grid: Grid the Image is returned on; None keeps the native samples
                 (table implementations).
+            shift_arcsec: Optional (x, y) displacement of the rendered image on
+                ``grid`` in arcsec, along the grid's axes (the detector frame); may
+                be traced. None is the unshifted render. It needs ``grid``.
 
         Returns:
             Stellar flux fraction per cell.
@@ -378,7 +407,13 @@ class AbstractImagingCoronagraph(AbstractCoronagraph):
 
     @abc.abstractmethod
     def source_psfs(
-        self, wavelength_nm, x_lod, y_lod, *, grid: PixelGrid | None = None
+        self,
+        wavelength_nm,
+        x_lod,
+        y_lod,
+        *,
+        grid: PixelGrid | None = None,
+        shift_arcsec=None,
     ) -> SourcePSFs:
         """Source fractions; table grid=None retains native samples and metadata.
 
@@ -392,6 +427,9 @@ class AbstractImagingCoronagraph(AbstractCoronagraph):
             y_lod: Source y positions in lambda/D.
             grid: Grid the Image is returned on; None keeps the native samples
                 (table implementations).
+            shift_arcsec: Optional (x, y) displacement of the rendered image on
+                ``grid`` in arcsec, along the grid's axes (the detector frame); may
+                be traced. None is the unshifted render. It needs ``grid``.
 
         Returns:
             Flux fraction per cell for each source and the per-source admission mask.
@@ -489,21 +527,30 @@ class AbstractTableCoronagraph(AbstractImagingCoronagraph):
     def _native_source_psfs(self, x_lod, y_lod) -> SourcePSFs:
         """Supply native PSFs with their source admission mask."""
 
-    def stellar_map(self, wavelength_nm, stellar_diameter_lod, *, grid=None):
+    def stellar_map(
+        self, wavelength_nm, stellar_diameter_lod, *, grid=None, shift_arcsec=None
+    ):
         """Per-pixel stellar fraction on grid, using the stellar product's frame.
 
         Args:
-            wavelength_nm: Wavelength in nm; ignored by monochromatic tables.
+            wavelength_nm: Wavelength in nm; ignored by monochromatic tables
+                except to express ``shift_arcsec`` in lambda/D.
             stellar_diameter_lod: Angular diameter of the star in lambda/D.
             grid: Grid the Image is returned on; None keeps the native samples.
+            shift_arcsec: Optional (x, y) displacement on ``grid``, in arcsec.
 
         Returns:
             Stellar flux fraction per pixel.
         """
         image = self._native_stellar_map(stellar_diameter_lod)
-        return image if grid is None else on_grid(image, grid)
+        if grid is None:
+            _require_grid_for_shift(shift_arcsec)
+            return image
+        return on_grid(
+            image, grid, shift_arcsec=shift_arcsec, wavelength_nm=wavelength_nm
+        )
 
-    def source_psfs(self, wavelength_nm, x_lod, y_lod, *, grid=None):
+    def source_psfs(self, wavelength_nm, x_lod, y_lod, *, grid=None, shift_arcsec=None):
         """Per-pixel source fractions on grid; x indexes columns, y indexes rows.
 
         Args:
@@ -511,15 +558,23 @@ class AbstractTableCoronagraph(AbstractImagingCoronagraph):
             x_lod: Source x positions in lambda/D.
             y_lod: Source y positions in lambda/D.
             grid: Grid the Image is returned on; None keeps the native samples.
+            shift_arcsec: Optional (x, y) displacement on ``grid``, in arcsec.
 
         Returns:
             Flux fraction per pixel for each source and the per-source admission mask.
         """
         result = self._native_source_psfs(x_lod, y_lod)
-        return (
-            result
-            if grid is None
-            else SourcePSFs(on_grid(result.image, grid), result.valid)
+        if grid is None:
+            _require_grid_for_shift(shift_arcsec)
+            return result
+        return SourcePSFs(
+            on_grid(
+                result.image,
+                grid,
+                shift_arcsec=shift_arcsec,
+                wavelength_nm=wavelength_nm,
+            ),
+            result.valid,
         )
 
     def uniform_sky_map(self, wavelength_nm, *, grid):

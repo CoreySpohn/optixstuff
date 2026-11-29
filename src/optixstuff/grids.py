@@ -1064,18 +1064,53 @@ def _require_axis_aligned(name, source_grid, target_grid, mapping):
             )
 
 
-def _axis_positions(source_grid, target_grid, mapping):
-    """Target pixel centers in source pixels and pixel widths, for x then y."""
-    traced = _traced(mapping)
+def _shift_pixels(target_grid, shift_arcsec, wavelength_nm):
+    """Image displacement in target pixels (x, y) from an (x, y) shift in arcsec.
+
+    The shift is along the target grid's own unit axes (the detector frame),
+    so it does not turn with the grid's orientation. A positive x shift moves
+    the content toward increasing target x. An arcsec grid reads the shift
+    directly; a lod grid needs the wavelength that defines its lambda/D.
+    """
+    shift = jnp.asarray(shift_arcsec)
+    shift = shift.astype(jnp.result_type(shift, 1.0))
+    if shift.shape != (2,):
+        raise ValueError("shift_arcsec must have shape (2,): (x, y) in arcsec")
+    if target_grid.unit == "lod":
+        if wavelength_nm is None:
+            raise ValueError("a lod grid needs wavelength_nm to convert shift_arcsec")
+        shift = shift / target_grid.frame.lod_to_arcsec(wavelength_nm)
+    elif target_grid.unit != "arcsec":
+        raise ValueError("shift_arcsec needs an arcsec or lod target grid")
+    (a, b), (c, d) = target_grid.basis
+    determinant = a * d - b * c
+    return jnp.stack(
+        [
+            (d * shift[0] - b * shift[1]) / determinant,
+            (a * shift[1] - c * shift[0]) / determinant,
+        ]
+    )
+
+
+def _axis_positions(source_grid, target_grid, mapping, shift=None):
+    """Target pixel centers in source pixels and pixel widths, for x then y.
+
+    shift, when given, displaces the image by (x, y) target pixels: the target
+    pixel samples the source where the unshifted image lay a shift earlier.
+    """
+    traced = _traced(mapping, shift)
     xp = jnp if traced else np
+    # A host map under a traced shift is built in the working precision.
+    dtype = jax.dtypes.canonicalize_dtype(mapping.dtype) if traced else mapping.dtype
     axes = []
     for axis, source_center, target_center in (
         (0, source_grid.center_x, target_grid.center_x),
         (1, source_grid.center_y, target_grid.center_y),
     ):
         ratio = mapping[axis, axis]
+        offset = target_center if shift is None else target_center + shift[axis]
         positions = (
-            xp.arange(target_grid.shape[1 - axis], dtype=mapping.dtype) - target_center
+            xp.arange(target_grid.shape[1 - axis], dtype=dtype) - offset
         ) * ratio + source_center
         axes.append((source_grid.shape[1 - axis], positions, abs(ratio)))
     return axes
@@ -1098,7 +1133,7 @@ def _reads_footprint(measure, reconstruction):
     return measure.kind == "density" and reconstruction in _FOOTPRINT_READS
 
 
-def _footprint_integral(image, source_grid, target_grid):
+def _footprint_integral(image, source_grid, target_grid, shift=None):
     """Integral of a density's declared reconstruction over each target pixel.
 
     The density is reconstructed from its point samples and integrated over the
@@ -1120,7 +1155,9 @@ def _footprint_integral(image, source_grid, target_grid):
             ),
             dtype=data.dtype,
         )
-        for n, positions, width in _axis_positions(source_grid, target_grid, mapping)
+        for n, positions, width in _axis_positions(
+            source_grid, target_grid, mapping, shift
+        )
     )
     metadata = (
         target_grid,
@@ -1377,6 +1414,8 @@ def resample(
     *,
     reconstruction: str | None = None,
     pad_factor: float = 2,
+    shift_arcsec=None,
+    wavelength_nm=None,
 ) -> Image:
     """Resample in one affine interpolation, respecting centers and full bases.
 
@@ -1470,10 +1509,27 @@ def resample(
             None.
         pad_factor: Padding factor of the band-limited zero extension, at least
             one; ignored for other reconstructions.
+        shift_arcsec: Optional (x, y) displacement of the image in arcsec along
+            the target grid's unit axes; may be traced. A positive x moves the
+            content toward increasing target x. None (the default) is the
+            unshifted read, number for number. A shift of the sampling points
+            only, so it composes with any pointing already in the grids.
+        wavelength_nm: Wavelength defining lambda/D, needed only to convert
+            ``shift_arcsec`` when ``target_grid`` is a lod grid.
 
     Returns:
         The Image on ``target_grid``.
     """
+    shift = (
+        None
+        if shift_arcsec is None
+        else _shift_pixels(target_grid, shift_arcsec, wavelength_nm)
+    )
+    return _resample(image, target_grid, reconstruction, pad_factor, shift)
+
+
+def _resample(image, target_grid, reconstruction, pad_factor, shift):
+    """Body of ``resample``; shift is a displacement in target pixels or None."""
     source_grid = image.grid
     selected = image.reconstruction if reconstruction is None else reconstruction
     _validate_reconstruction(selected)
@@ -1507,7 +1563,7 @@ def resample(
                 dtype=data.dtype,
             )
             for n, positions, width in _axis_positions(
-                source_grid, target_grid, mapping
+                source_grid, target_grid, mapping, shift
             )
         )
         return Image.tree_unflatten(metadata, (wy @ data @ wx.T,))
@@ -1518,7 +1574,7 @@ def resample(
             raise ValueError("pad_factor must be finite and at least 1")
         matrices = []
         for n_source, positions, width in _axis_positions(
-            source_grid, target_grid, mapping
+            source_grid, target_grid, mapping, shift
         ):
             matrix = _band_limited_matrix(
                 n_source,
@@ -1547,18 +1603,28 @@ def resample(
             (source_grid, target_grid) if deposit_flux else (target_grid, source_grid)
         )
         dtype = data.real.dtype
+        if shift is None:
+            delta = None
+        else:
+            # Sampling moves the sampling points opposite to the image;
+            # deposition moves the target pixels with it.
+            delta = shift if deposit_flux else -(mapping @ shift)
         if traced:
             x, y = from_grid.coordinates(dtype=dtype)
             if not _same_orientation(from_grid.orientation, to_grid.orientation):
                 east, north = from_grid.orientation.detector_to_sky(x, y)
                 x, y = to_grid.orientation.sky_to_detector(east, north)
             pixels = to_grid.unit_to_pixel(x, y)
+            if delta is not None:
+                pixels = _XY(pixels.x + delta[0], pixels.y + delta[1])
         else:
             transform = _pixel_map(to_grid, from_grid) if deposit_flux else mapping
             origin = np.array([to_grid.center_x, to_grid.center_y]) - transform @ (
                 from_grid.center_x,
                 from_grid.center_y,
             )
+            if delta is not None:
+                origin = origin + delta
             rows, columns = np.indices(from_grid.shape, sparse=True)
             pixels = _XY(
                 *(

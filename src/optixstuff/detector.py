@@ -15,6 +15,7 @@ from jax.typing import ArrayLike
 from jaxtyping import Array
 
 from optixstuff._interpolation import _interp_zero
+from optixstuff._offset import as_offset_mas_leaf
 from optixstuff.exposure import FramePlan
 from optixstuff.grids import PixelGrid
 from optixstuff.rates import RATE_FLOOR_RTOL, Rates, _component_shape, floor_rate
@@ -149,6 +150,9 @@ class AbstractDetector(eqx.Module):
         read_time_s: Seconds spent reading a frame.
         overlaps_read: Whether collection continues during the read.
         photon_counting: Whether ``log_prob`` takes the Poisson form.
+        registration_mas: Optional (x, y) displacement of the focal plane
+            relative to the nominal pointing, in mas along the detector axes;
+            None, the default, is none and holds no leaf.
     """
 
     pixel_scale_arcsec: float = eqx.field(static=True, converter=float)
@@ -163,6 +167,9 @@ class AbstractDetector(eqx.Module):
     read_time_s: Array = eqx.field(default=0.0, converter=as_float_leaf)
     overlaps_read: bool = eqx.field(default=False, static=True)
     photon_counting: bool = eqx.field(default=False, static=True)
+    registration_mas: Array | None = eqx.field(
+        default=None, kw_only=True, converter=as_offset_mas_leaf
+    )
 
     def __check_init__(self):
         """Validate host geometry, survival and per-pixel hardware parameters."""
@@ -531,6 +538,7 @@ class IdealDetector(AbstractDetector):
         survival_fraction: ArrayLike = 1.0,
         read_time_s: ArrayLike = 0.0,
         overlaps_read: bool = False,
+        registration_mas: ArrayLike | None = None,
     ):
         """Create ideal hardware; survival and read overhead remain configurable.
 
@@ -540,6 +548,7 @@ class IdealDetector(AbstractDetector):
             survival_fraction: Fraction of photons surviving the detector window.
             read_time_s: Seconds spent reading a frame.
             overlaps_read: Whether collection continues during the read.
+            registration_mas: Optional (x, y) focal-plane displacement in mas.
         """
         super().__init__(
             pixel_scale_arcsec=pixel_scale_arcsec,
@@ -548,6 +557,7 @@ class IdealDetector(AbstractDetector):
             read_time_s=read_time_s,
             overlaps_read=overlaps_read,
             photon_counting=True,
+            registration_mas=registration_mas,
         )
 
     def spectral_breaks_nm(self) -> np.ndarray:
@@ -624,6 +634,7 @@ class Detector(AbstractDetector):
         read_time_s: ArrayLike = 0.0,
         overlaps_read: bool = False,
         photon_counting: bool = False,
+        registration_mas: ArrayLike | None = None,
     ):
         """Create hardware with constant ``qe`` or a measured ``qe_curve``.
 
@@ -648,6 +659,7 @@ class Detector(AbstractDetector):
             overlaps_read: Whether collection continues during the read.
             photon_counting: Whether ``log_prob`` takes the Poisson form; requires
                 zero read noise and F2 of one.
+            registration_mas: Optional (x, y) focal-plane displacement in mas.
         """
         self._qe = as_float_leaf(qe)
         if qe_curve is None:
@@ -667,6 +679,7 @@ class Detector(AbstractDetector):
             read_time_s=read_time_s,
             overlaps_read=overlaps_read,
             photon_counting=photon_counting,
+            registration_mas=registration_mas,
         )
 
     def __check_init__(self):

@@ -6,6 +6,7 @@ import dataclasses
 
 import equinox as eqx
 import numpy as np
+from hwoutils.constants import arcsec2mas
 from hwoutils.provenance import build_stamps, compare_stamps
 from jaxtyping import Array
 
@@ -313,6 +314,26 @@ class SelectedInstrument(eqx.Module):
     def attenuating_elements(self) -> tuple[AbstractOpticalElement, ...]:
         """The configuration's own train of attenuating elements."""
         return self.instrument.attenuating_elements
+
+    def image_offset_arcsec(self):
+        """Displacement of the image on the detector from the hardware, in arcsec.
+
+        The sum of the ``image_offset_mas`` of the configuration's train of
+        attenuating elements and the ``registration_mas`` of its detector. The
+        offset is in the detector frame: it does not turn with the roll.
+
+        Returns:
+            An (x, y) array in arcsec, or None when no part declares an offset
+            (so a render without any offset is the render without the argument).
+        """
+        owners = (
+            *(element.image_offset_mas for element in self.attenuating_elements),
+            self.detector.registration_mas,
+        )
+        declared = [offset for offset in owners if offset is not None]
+        if not declared:
+            return None
+        return sum(declared[1:], declared[0]) / arcsec2mas
 
     @property
     def passbands(self) -> tuple[Band, ...]:
