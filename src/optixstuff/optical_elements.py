@@ -10,6 +10,7 @@ import numpy as np
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
+from optixstuff._offset import as_offset_mas_leaf
 from optixstuff.spectral import Band, Transmission
 
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
@@ -67,9 +68,16 @@ class AbstractOpticalElement(eqx.Module):
         name: Optional key that addresses the element in a train (a model
             path such as ``attenuating_elements[mirror]``); None, the default,
             leaves the element addressed by position.
+        image_offset_mas: Optional (x, y) displacement of the final image,
+            downstream of the coronagraph, in mas along the detector axes (a
+            filter wedge, say); None, the default, is no displacement and holds
+            no leaf. A telescope-train element may not set it.
     """
 
     name: str | None = eqx.field(default=None, static=True, kw_only=True)
+    image_offset_mas: Array | None = eqx.field(
+        default=None, kw_only=True, converter=as_offset_mas_leaf
+    )
 
     @abc.abstractmethod
     def spectral_breaks_nm(self) -> np.ndarray:

@@ -6,6 +6,7 @@ import dataclasses
 
 import equinox as eqx
 import numpy as np
+from hwoutils.constants import arcsec2mas
 from hwoutils.provenance import build_stamps, compare_stamps
 from jaxtyping import Array
 
@@ -296,6 +297,18 @@ class SelectedInstrument(eqx.Module):
             raise TypeError("telescope must be a Telescope")
         if not isinstance(self.instrument, Instrument):
             raise TypeError("instrument must be an Instrument")
+        offset_owners = [
+            element.name or type(element).__name__
+            for element in self.telescope.attenuating_elements
+            if element.image_offset_mas is not None
+        ]
+        if offset_owners:
+            raise ValueError(
+                f"telescope elements {offset_owners} set image_offset_mas; an offset "
+                "upstream of the coronagraph is a pointing error on the mask, not an "
+                "image offset, so only configuration elements and the detector may "
+                "declare one"
+            )
 
     @property
     def name(self) -> str:
@@ -331,6 +344,27 @@ class SelectedInstrument(eqx.Module):
     def attenuating_elements(self) -> tuple[AbstractOpticalElement, ...]:
         """The configuration's own train of attenuating elements."""
         return self.instrument.attenuating_elements
+
+    def image_offset_arcsec(self):
+        """Displacement of the image on the detector from the hardware, in arcsec.
+
+        The sum of the ``image_offset_mas`` of the configuration's train of
+        attenuating elements and the ``registration_mas`` of its detector. The
+        offset is in the detector frame: it does not turn with the roll. Convert
+        it once with ``grid.shift_to_pixels`` for the ``shift_pix`` reads.
+
+        Returns:
+            An (x, y) array in arcsec, or None when no part declares an offset
+            (so a render without any offset is the render without the argument).
+        """
+        owners = (
+            *(element.image_offset_mas for element in self.attenuating_elements),
+            self.detector.registration_mas,
+        )
+        declared = [offset for offset in owners if offset is not None]
+        if not declared:
+            return None
+        return sum(declared[1:], declared[0]) / arcsec2mas
 
     @property
     def passbands(self) -> tuple[Band, ...]:
