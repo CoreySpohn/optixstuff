@@ -20,7 +20,8 @@ from hwoutils.constants import arcsec2rad, two_pi
 from hwoutils.conversions import lambda_d_to_arcsec
 from hwoutils.leaves import as_leaf, canonical
 from hwoutils.map_coordinates import map_coordinates
-from hwoutils.precision import float_dtype
+from hwoutils.numerics import COARSEST, eps
+from hwoutils.precision import float_dtype, like, precision_of
 from hwoutils.radial import get_center
 
 
@@ -1109,20 +1110,10 @@ def _check_shift(shift_pix):
     return shift
 
 
-def _working_dtype(*values):
-    """Floating dtype of the traced values among ``values``, from the tree alone.
-
-    A host map or a host shift joins a traced computation at the precision of
-    the traced leaves, so a float32 shift computes in float32 in an x64
-    process; the x64 flag plays no part.
-    """
-    traced = [value for value in values if isinstance(value, jax.core.Tracer)]
-    return jnp.result_type(*traced, 1.0)
-
-
-def _at_dtype(value, dtype):
-    """``value`` as a JAX array of ``dtype``, or None."""
-    return None if value is None else jnp.asarray(value, dtype=dtype)
+# Coverage counts a corner within this many float32 spacings (at the magnitude
+# of the terms that place it) of a source edge as on the edge, in every
+# precision, so host, traced, float32 and float64 reads make one decision.
+_COVERAGE_ULPS = 16  # tol: algorithm, 16 float32 spacings of the corner terms
 
 
 def require_grid_for_shift(grid, shift_pix):
@@ -1139,19 +1130,21 @@ def require_grid_for_shift(grid, shift_pix):
         raise ValueError("shift_pix needs a grid; native samples are not shifted")
 
 
-def _axis_positions(source_grid, target_grid, mapping, shift=None):
+def _axis_positions(source_grid, target_grid, mapping, shift, data):
     """Target pixel centers in source pixels and pixel widths, for x then y.
 
     shift, when given, displaces the image by (x, y) target pixels: the target
     pixel samples the source where the unshifted image lay a shift earlier.
+    ``data`` is the image read; a traced map or shift is cast like it, so the
+    positions take the image's precision.
     """
     traced = _traced(mapping, shift)
     xp = jnp if traced else np
     dtype = mapping.dtype
     if traced:
-        # A host map under a traced shift is built in the shift's precision.
-        dtype = _working_dtype(mapping, shift)
-        mapping, shift = _at_dtype(mapping, dtype), _at_dtype(shift, dtype)
+        dtype = precision_of(data)
+        mapping = like(mapping, data)
+        shift = None if shift is None else like(shift, data)
     axes = []
     for axis, source_center, target_center in (
         (0, source_grid.center_x, target_grid.center_x),
@@ -1206,7 +1199,7 @@ def _footprint_integral(image, source_grid, target_grid, shift=None):
             dtype=data.dtype,
         )
         for n, positions, width in _axis_positions(
-            source_grid, target_grid, mapping, shift
+            source_grid, target_grid, mapping, shift, data
         )
     )
     metadata = (
@@ -1231,7 +1224,7 @@ def _overlap_integral(image, source_grid, target_grid, shift):
     data = jnp.asarray(image.data, dtype=jnp.result_type(image.data, 1.0))
     weights = []
     for n, positions, width in _axis_positions(
-        source_grid, target_grid, mapping, shift
+        source_grid, target_grid, mapping, shift, data
     ):
         positions = jnp.asarray(positions)
         left, right = positions - width / 2, positions + width / 2
@@ -1469,16 +1462,33 @@ def coverage(
     xp = jnp if traced else np
     dtype = mapping.dtype
     if traced:
-        # A host map under a traced shift is tested in the shift's precision.
-        dtype = _working_dtype(mapping, shift)
-        mapping, shift = _at_dtype(mapping, dtype), _at_dtype(shift, dtype)
+        # The traced values set the precision; mixed precisions are refused.
+        owners = tuple(v for v in (mapping, shift) if isinstance(v, jax.core.Tracer))
+        dtype = precision_of(owners)
+        mapping = like(mapping, owners)
+        shift = None if shift is None else like(shift, owners)
     rows, columns = xp.indices(target_grid.shape, dtype=dtype)
     dx = columns - target_grid.center_x
     dy = rows - target_grid.center_y
+    # Magnitudes of the terms that place a corner, for the edge slack.
+    reach_x, reach_y = xp.abs(dx) + 0.5, xp.abs(dy) + 0.5
     if shift is not None:
+        reach_x, reach_y = reach_x + xp.abs(shift[0]), reach_y + xp.abs(shift[1])
         dx, dy = dx - shift[0], dy - shift[1]
     ny, nx = source_grid.shape
-    tolerance = 1e-9
+    unit = _COVERAGE_ULPS * eps(COARSEST)
+    slack_x = unit * (
+        xp.abs(mapping[0][0]) * reach_x
+        + xp.abs(mapping[0][1]) * reach_y
+        + abs(source_grid.center_x)
+        + nx
+    )
+    slack_y = unit * (
+        xp.abs(mapping[1][0]) * reach_x
+        + xp.abs(mapping[1][1]) * reach_y
+        + abs(source_grid.center_y)
+        + ny
+    )
     covered = xp.ones(target_grid.shape, dtype=bool)
     xs, ys = [], []
     for corner_x in (-0.5, 0.5):
@@ -1488,10 +1498,10 @@ def coverage(
             y = mapping[1][0] * u + mapping[1][1] * v + source_grid.center_y
             covered = (
                 covered
-                & (x >= -0.5 + margin_x - tolerance)
-                & (x <= nx - 0.5 - margin_x + tolerance)
-                & (y >= -0.5 + margin_y - tolerance)
-                & (y <= ny - 0.5 - margin_y + tolerance)
+                & (x >= -0.5 + margin_x - slack_x)
+                & (x <= nx - 0.5 - margin_x + slack_x)
+                & (y >= -0.5 + margin_y - slack_y)
+                & (y <= ny - 0.5 - margin_y + slack_y)
             )
             xs.append(x)
             ys.append(y)
@@ -1500,10 +1510,10 @@ def coverage(
     # Cells whose footprint [j - 1/2, j + 1/2] meets the grown bounding box,
     # with the same slack as the corner test.
     xs, ys = xp.stack(xs), xp.stack(ys)
-    first_x = xp.floor(xs.min(axis=0) - margin_x + tolerance - 0.5) + 1
-    last_x = xp.ceil(xs.max(axis=0) + margin_x - tolerance + 0.5) - 1
-    first_y = xp.floor(ys.min(axis=0) - margin_y + tolerance - 0.5) + 1
-    last_y = xp.ceil(ys.max(axis=0) + margin_y - tolerance + 0.5) - 1
+    first_x = xp.floor(xs.min(axis=0) - margin_x + slack_x - 0.5) + 1
+    last_x = xp.ceil(xs.max(axis=0) + margin_x - slack_x + 0.5) - 1
+    first_y = xp.floor(ys.min(axis=0) - margin_y + slack_y - 0.5) + 1
+    last_y = xp.ceil(ys.max(axis=0) + margin_y - slack_y + 0.5) - 1
     mask_backend = jnp if traced or _traced(valid) else np
     return covered & _all_valid(mask_backend, valid, first_x, last_x, first_y, last_y)
 
@@ -1661,7 +1671,7 @@ def _resample(image, target_grid, reconstruction, pad_factor, shift):
                 dtype=data.dtype,
             )
             for n, positions, width in _axis_positions(
-                source_grid, target_grid, mapping, shift
+                source_grid, target_grid, mapping, shift, data
             )
         )
         return Image.tree_unflatten(metadata, (wy @ data @ wx.T,))
@@ -1672,7 +1682,7 @@ def _resample(image, target_grid, reconstruction, pad_factor, shift):
             raise ValueError("pad_factor must be finite and at least 1")
         matrices = []
         for n_source, positions, width in _axis_positions(
-            source_grid, target_grid, mapping, shift
+            source_grid, target_grid, mapping, shift, data
         ):
             matrix = _band_limited_matrix(
                 n_source,
@@ -1705,14 +1715,13 @@ def _resample(image, target_grid, reconstruction, pad_factor, shift):
             delta = None
         else:
             # Sampling moves the sampling points opposite to the image;
-            # deposition moves the target pixels with it.
-            delta = (
-                shift
-                if deposit_flux
-                else -(_at_dtype(mapping, _working_dtype(mapping, shift)) @ shift)
-                if _traced(mapping, shift)
-                else -(mapping @ shift)
-            )
+            # deposition moves the target pixels with it. A traced shift or
+            # map is cast like the image, whose precision the read keeps.
+            if _traced(mapping, shift):
+                step, step_map = like(shift, data), like(mapping, data)
+            else:
+                step, step_map = shift, mapping
+            delta = step if deposit_flux else -(step_map @ step)
         if traced:
             x, y = from_grid.coordinates(dtype=dtype)
             if not _same_orientation(from_grid.orientation, to_grid.orientation):
@@ -1731,11 +1740,7 @@ def _resample(image, target_grid, reconstruction, pad_factor, shift):
             if delta is not None:
                 # A traced displacement joins the host origin at the image's
                 # precision, never the x64 flag's.
-                origin = (
-                    _at_dtype(origin, dtype) + delta.astype(dtype)
-                    if traced_delta
-                    else origin + delta
-                )
+                origin = like(origin, data) + delta if traced_delta else origin + delta
             rows, columns = np.indices(from_grid.shape, sparse=True)
             pixels = _XY(
                 *(

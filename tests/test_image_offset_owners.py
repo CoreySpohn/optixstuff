@@ -109,3 +109,31 @@ def test_telescope_train_may_not_carry_an_image_offset():
         )
     make_telescope(attenuating_elements=(ox.ConstantThroughput(0.9, name="mirror"),))
     assert _view().image_offset_arcsec() is None
+
+
+def test_an_offset_written_onto_the_telescope_is_refused_at_select():
+    """Fails if ``eqx.tree_at`` can slip a telescope-train offset past the check.
+
+    Truth: the same rule as at construction; ``tree_at`` skips
+    ``__check_init__``, so the view refuses the offset by name when it is
+    built.
+    """
+    observatory = ox.Observatory(
+        make_telescope(
+            attenuating_elements=(ox.ConstantThroughput(0.9, name="mirror"),)
+        ),
+        (
+            ox.Instrument(
+                "a",
+                detector=ox.IdealDetector(pixel_scale_arcsec=0.01, shape=(8, 8)),
+            ),
+        ),
+    )
+    edited = eqx.tree_at(
+        lambda o: o.telescope.attenuating_elements[0].image_offset_mas,
+        observatory,
+        jnp.array([1.0, 2.0]),
+        is_leaf=lambda x: x is None,
+    )
+    with pytest.raises(ValueError, match="mirror"):
+        edited.select("a")

@@ -8,12 +8,14 @@ conversion).
 """
 
 from dataclasses import replace
+from fractions import Fraction
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.precision import float_dtype
 from hwoutils.testing import assert_precision_closed
 
 from optixstuff.coronagraph import on_grid
@@ -466,33 +468,73 @@ def test_float32_shift_stays_float32_in_an_x64_process(read):
     assert_precision_closed(lambda s: on_grid(image, grid, shift_pix=s).data, shift)
 
 
-def test_traced_float32_shift_support_is_the_float32_corner_test():
-    """Fails if a float32 shift's support is decided at another precision.
+def _exact_support(n, ratio, shift):
+    """Covered target pixels of an n-pixel source in exact rational arithmetic.
 
-    Truth: the corner test of ``coverage`` evaluated in NumPy float32 on the
-    same map (a 1.5 ratio of target to source pitch) and shift. The shift of
-    1/3 column puts target corners within float32 rounding of the source edge,
-    where float64 working arithmetic covers ten pixels fewer, so the mask
-    separates the two precisions; exact boolean equality. The case is the same
-    in both lanes: the float32 lane is the reference behaviour.
+    Source and target share the centre (n - 1) / 2; a target corner maps to
+    ``ratio * (index - centre - shift +- 1/2) + centre`` source pixels and is
+    covered on the closed footprint [-1/2, n - 1/2].
     """
-    pitch_source, pitch_target, n = 0.02, 0.03, 16
-    source = PixelGrid.regular((n, n), pitch_source, "arcsec")
-    target = PixelGrid.regular((n, n), pitch_target, "arcsec")
-    shift = np.array([1 / 3, 0.25], dtype=np.float32)
-    support = np.asarray(
-        jax.jit(lambda s: coverage(source, target, shift_pix=s))(jnp.asarray(shift))
-    )
-    ratio = np.float32(pitch_target / pitch_source)
-    rows, columns = np.indices((n, n), dtype=np.float32)
-    dx = columns - np.float32(target.center_x) - shift[0]
-    dy = rows - np.float32(target.center_y) - shift[1]
-    expected = np.ones((n, n), dtype=bool)
-    edge = np.float32(-0.5)
-    for corner in (-0.5, 0.5):
-        x = ratio * (dx + np.float32(corner)) + np.float32(source.center_x)
-        y = ratio * (dy + np.float32(corner)) + np.float32(source.center_y)
-        expected &= (x >= edge) & (x <= np.float32(n) + edge)
-        expected &= (y >= edge) & (y <= np.float32(n) + edge)
-    np.testing.assert_array_equal(support, expected)
+    centre = Fraction(n - 1, 2)
+
+    def axis(s):
+        inside = []
+        for j in range(n):
+            corners = (
+                ratio * (j - centre - s + Fraction(c, 2)) + centre for c in (-1, 1)
+            )
+            inside.append(
+                all(-Fraction(1, 2) <= x <= n - Fraction(1, 2) for x in corners)
+            )
+        return np.array(inside)
+
+    return axis(shift[1])[:, None] & axis(shift[0])[None, :]
+
+
+def test_support_decision_agrees_across_precisions_and_traces():
+    """Fails if host, traced, float32 or float64 reads decide a support apart.
+
+    A target of pitch 1.5 source pixels shifted by (1/3, 1/4) columns puts
+    the corners of whole columns exactly on the source edge. Truth: the
+    support in exact rational arithmetic with the closed footprint, against
+    which every read must agree, exactly (booleans): the host read of the
+    exact shift and of its float32 value, and the traced read at the lane's
+    precision and, in an x64 process, at float32 and float64. The float32
+    value of 1/3 sits 1e-8 column past the exact edge, below float32
+    resolution of the corner, so it is on the edge too.
+    """
+    n = 16
+    source = PixelGrid.regular((n, n), 0.02, "arcsec")
+    target = PixelGrid.regular((n, n), 0.03, "arcsec")
+    expected = _exact_support(n, Fraction(3, 2), (Fraction(1, 3), Fraction(1, 4)))
     assert 0 < expected.sum() < n * n
+    shift = np.array([1 / 3, 0.25])
+    traced = jax.jit(lambda s: coverage(source, target, shift_pix=s))
+    reads = {
+        "host": coverage(source, target, shift_pix=shift),
+        "host float32 value": coverage(
+            source, target, shift_pix=shift.astype(np.float32)
+        ),
+        "traced": traced(jnp.asarray(shift, dtype=float_dtype())),
+        "traced float32": traced(jnp.asarray(shift, dtype=jnp.float32)),
+    }
+    if float_dtype() == np.float64:
+        reads["traced float64"] = traced(jnp.asarray(shift, dtype=jnp.float64))
+    for name, support in reads.items():
+        np.testing.assert_array_equal(np.asarray(support), expected, err_msg=name)
+
+
+@pytest.mark.float64_only(reason="a float32 shift on a float64 image")
+@pytest.mark.parametrize("read", READS, ids=lambda r: r[1])
+def test_float32_shift_on_a_float64_image_reads_at_the_image_precision(read):
+    """Fails if a float32 shift lowers the precision of a float64 image's read.
+
+    Truth: the same read with the shift widened to float64 first, which is
+    exact, so the image (the owner of the read) sets the working precision
+    and the two agree bitwise. Tolerance: exact-algebra, zero.
+    """
+    image, grid = _setup(read, ratio=0.7)
+    shift = jnp.array([1 / 3, 0.123456789], dtype=jnp.float32)
+    for read_fn in (resample, on_grid):
+        traced = jax.jit(lambda s, f=read_fn: f(image, grid, shift_pix=s).data)
+        np.testing.assert_array_equal(traced(shift), traced(shift.astype(jnp.float64)))

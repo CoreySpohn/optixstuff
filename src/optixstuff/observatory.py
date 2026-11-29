@@ -48,6 +48,22 @@ def require_selected(selected) -> None:
         )
 
 
+def _refuse_telescope_offsets(elements):
+    """Refuse an image offset on a telescope-train element, naming it."""
+    offset_owners = [
+        element.name or type(element).__name__
+        for element in elements
+        if element.image_offset_mas is not None
+    ]
+    if offset_owners:
+        raise ValueError(
+            f"telescope elements {offset_owners} set image_offset_mas; an offset "
+            "upstream of the coronagraph is a pointing error on the mask, not an "
+            "image offset, so only configuration elements and the detector may "
+            "declare one"
+        )
+
+
 class Telescope(eqx.Module):
     """The collecting geometry and the throughput every configuration shares.
 
@@ -82,18 +98,7 @@ class Telescope(eqx.Module):
         check_element_names(self.attenuating_elements)
         if self.surface is not None and not isinstance(self.surface, AbstractSurface):
             raise TypeError("surface must be an AbstractSurface or None")
-        offset_owners = [
-            element.name or type(element).__name__
-            for element in self.attenuating_elements
-            if element.image_offset_mas is not None
-        ]
-        if offset_owners:
-            raise ValueError(
-                f"telescope elements {offset_owners} set image_offset_mas; an offset "
-                "upstream of the coronagraph is a pointing error on the mask, not an "
-                "image offset, so only configuration elements and the detector may "
-                "declare one"
-            )
+        _refuse_telescope_offsets(self.attenuating_elements)
 
     def throughput(self, wavelength_nm):
         """Product of the shared elements' throughputs.
@@ -309,6 +314,8 @@ class SelectedInstrument(eqx.Module):
             raise TypeError("telescope must be a Telescope")
         if not isinstance(self.instrument, Instrument):
             raise TypeError("instrument must be an Instrument")
+        # Also checked here: eqx.tree_at can set an offset without __check_init__.
+        _refuse_telescope_offsets(self.telescope.attenuating_elements)
 
     @property
     def name(self) -> str:
