@@ -57,3 +57,25 @@ def test_pupil_contract(cls):
     assert frame.diameter_convention == "inscribed"
     for name in ("diameter_m", "area_m2"):
         assert not hasattr(pupil, name)
+
+
+def test_sampled_amplitude_is_a_disk_for_simple_and_refused_for_segmented():
+    """Fails if the disk amplitude moves or a pupil without one stops refusing.
+
+    Truth: the pixel count of a radius-0.5 disk on a 64-pixel pupil grid, which
+    is the exact integer lattice count of x^2 + y^2 <= 0.25 with half-pixel
+    centres (counted independently here with integers); tolerance is exact
+    because every value is 0 or 1.
+    """
+    from optixstuff.grids import PixelGrid
+
+    grid = PixelGrid.pupil(64)
+    pupil = SimplePupil(circumscribed_diameter_m=6.0, collecting_area_m2=28.0)
+    amplitude = np.asarray(pupil.amplitude(grid))
+    k = np.arange(64) - 31.5
+    lattice = (k[None, :] ** 2 + k[:, None] ** 2) <= 0.25 * 64**2
+    np.testing.assert_array_equal(amplitude, lattice.astype(float))
+    assert set(np.unique(amplitude)) == {0.0, 1.0}
+    segmented = SegmentedPupil(n_rings=1, segment_point_to_point_m=1.0)
+    with pytest.raises(NotImplementedError, match="SegmentedPupil"):
+        segmented.amplitude(grid)

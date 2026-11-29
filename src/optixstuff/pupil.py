@@ -7,7 +7,9 @@ from math import sqrt
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from equinox import AbstractVar
+from hwoutils.precision import float_dtype
 
 from optixstuff.grids import Frame
 
@@ -50,6 +52,20 @@ class AbstractPupil(eqx.Module):
             The Frame carrying the diameter under that convention.
         """
         return Frame(reference_wavelength_nm, self.diameter(convention), convention)
+
+    def amplitude(self, grid):
+        """Sampled transmission amplitude of the aperture on a pupil grid.
+
+        A pupil that has no sampled form refuses, so callers that need one
+        (a relay coronagraph building its entrance field) fail by name.
+
+        Args:
+            grid: Pupil-plane ``PixelGrid`` in units of the pupil diameter.
+
+        Raises:
+            NotImplementedError: This pupil class has no sampled amplitude.
+        """
+        raise NotImplementedError(f"{type(self).__name__} has no sampled amplitude")
 
 
 class SimplePupil(AbstractPupil):
@@ -110,6 +126,21 @@ class SimplePupil(AbstractPupil):
         if convention == "inscribed":
             return self.inscribed_diameter_m
         raise ValueError(f"Unknown diameter convention: {convention!r}")
+
+    def amplitude(self, grid):
+        """Filled circular aperture sampled on a pupil grid.
+
+        Args:
+            grid: Centred pupil-plane ``PixelGrid`` in units of the pupil diameter;
+                the disk has radius 0.5 in those units.
+
+        Returns:
+            Array of shape ``grid.shape``, 1 on and inside the disk, 0 outside.
+        """
+        x = (np.arange(grid.shape[1]) - grid.center_x) * grid.step
+        y = (np.arange(grid.shape[0]) - grid.center_y) * grid.step
+        inside = x[None, :] ** 2 + y[:, None] ** 2 <= 0.25
+        return jnp.asarray(inside, dtype=float_dtype())
 
     def __repr__(self):
         """Summarize the two diameter conventions and collecting area.

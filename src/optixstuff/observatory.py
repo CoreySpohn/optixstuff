@@ -58,12 +58,16 @@ class Telescope(eqx.Module):
         pupil: The collecting geometry.
         attenuating_elements: Ordered throughput elements shared by every
             configuration.
+        surface: The one wavefront the telescope imposes on every configuration
+            (an optic or model the relay coronagraph prepends to its path), or
+            None for an ideal surface. Its array leaves are differentiable.
     """
 
     pupil: AbstractPupil
     attenuating_elements: tuple[AbstractOpticalElement, ...] = eqx.field(
         default=(), converter=tuple, kw_only=True
     )
+    surface: object | None = eqx.field(default=None, kw_only=True)
 
     def __check_init__(self):
         """Require a pupil and unique valid element names."""
