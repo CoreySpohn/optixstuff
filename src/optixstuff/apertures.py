@@ -48,11 +48,12 @@ class Circular:
                 the aperture edge.
 
         Returns:
-            Fractional native-pixel coverage on the PSF Image's grid.
+            Fractional native-pixel coverage on the PSF Image's grid, in the dtype
+            of its data and on its device.
         """
-        from .performance import _rule_weights
+        from .performance import _aperture_weights
 
-        return _rule_weights(self, psf, source_position, oversample)
+        return _aperture_weights(self, psf, source_position, oversample)
 
 
 #: The photometric core used when a caller names no rule: a 0.7 lambda/D circle.
@@ -88,11 +89,12 @@ class HalfMaximum:
                 the level set.
 
         Returns:
-            Fractional native-pixel coverage on the PSF Image's grid.
+            Fractional native-pixel coverage on the PSF Image's grid, in the dtype
+            of its data and on its device.
         """
-        from .performance import _rule_weights
+        from .performance import _aperture_weights
 
-        return _rule_weights(self, psf, source_position, oversample)
+        return _aperture_weights(self, psf, source_position, oversample)
 
 
 ApertureRule = Circular | HalfMaximum

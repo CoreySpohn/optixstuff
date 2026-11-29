@@ -134,7 +134,9 @@ def _subpixel_window_at(psf, center, oversample, half_width_pix, return_gradient
     ny, nx = psf.shape
     n_y = min(2 * half_width_pix + 1, ny)
     n_x = min(2 * half_width_pix + 1, nx)
-    row, col = jnp.rint(jnp.asarray(center)).astype(int)
+    center = jnp.asarray(center)
+    # An integer centre (a located sample) is already a pixel index.
+    row, col = center if center.dtype.kind in "iu" else jnp.rint(center).astype(int)
 
     start_y = jnp.clip(row - half_width_pix, 0, ny - n_y)
     start_x = jnp.clip(col - half_width_pix, 0, nx - n_x)
@@ -143,11 +145,16 @@ def _subpixel_window_at(psf, center, oversample, half_width_pix, return_gradient
     basis_x = _band_limited_samples(spectrum.T, start_x, n_x, oversample)
     fine = jnp.real(basis_y @ spectrum @ basis_x.T)
     if return_gradient:
+        dtype = psf.dtype
         grad_y = jnp.real(
-            (basis_y * (2j * jnp.pi * jnp.fft.fftfreq(ny))) @ spectrum @ basis_x.T
+            (basis_y * (2j * jnp.pi * jnp.fft.fftfreq(ny, dtype=dtype)))
+            @ spectrum
+            @ basis_x.T
         )
         grad_x = jnp.real(
-            basis_y @ spectrum @ (basis_x * (2j * jnp.pi * jnp.fft.fftfreq(nx))).T
+            basis_y
+            @ spectrum
+            @ (basis_x * (2j * jnp.pi * jnp.fft.fftfreq(nx, dtype=dtype))).T
         )
         return fine, start_y, start_x, grad_y, grad_x
     return fine, start_y, start_x
@@ -162,7 +169,8 @@ def _peak_index(image, nominal_center=None, search_radius_pix=None, valid=None):
     inside = rows**2 + cols**2 <= search_radius_pix**2
     # Native offsets beyond the image retain the global, in-image core.
     valid = _nominal_in_image(nominal_center, image.shape) if valid is None else valid
-    candidates = jnp.where(inside | ~valid, image, -jnp.inf)
+    floor = jnp.asarray(-jnp.inf, dtype=image.dtype)
+    candidates = jnp.where(inside | ~valid, image, floor)
     return jnp.unravel_index(jnp.argmax(candidates), image.shape)
 
 
@@ -196,10 +204,11 @@ def _window_peak(
         if nominal_center is None
         else _nominal_in_image(nominal_center, image_shape),
     )
+    dtype = fine.dtype
     return jnp.array(
         [
-            start_y + (row + 0.5) / oversample - 0.5,
-            start_x + (col + 0.5) / oversample - 0.5,
+            start_y + (row.astype(dtype) + 0.5) / oversample - 0.5,
+            start_x + (col.astype(dtype) + 0.5) / oversample - 0.5,
         ]
     )
 
@@ -212,8 +221,8 @@ def _refine_peak(psf, center, oversample, nominal_center=None, search_radius_pix
     also optimize along its circumference; flat maxima stay put.
     """
     spectrum = jnp.fft.fft2(psf)
-    fy = 2j * jnp.pi * jnp.fft.fftfreq(psf.shape[0])
-    fx = 2j * jnp.pi * jnp.fft.fftfreq(psf.shape[1])
+    fy = 2j * jnp.pi * jnp.fft.fftfreq(psf.shape[0], dtype=psf.dtype)
+    fx = 2j * jnp.pi * jnp.fft.fftfreq(psf.shape[1], dtype=psf.dtype)
 
     def evaluate(point):
         modes = (
@@ -229,7 +238,7 @@ def _refine_peak(psf, center, oversample, nominal_center=None, search_radius_pix
         xx = jnp.real(jnp.sum(modes * fx[None, :] ** 2))
         yx = jnp.real(jnp.sum(modes * fy[:, None] * fx[None, :]))
         det = yy * xx - yx**2
-        safe_det = jnp.where(det > 0, det, 1.0)
+        safe_det = jnp.where(det > 0, det, jnp.ones_like(det))
         step = jnp.array([xx * gy - yx * gx, yy * gx - yx * gy]) / safe_det
         return (
             value,
@@ -266,15 +275,18 @@ def _refine_peak(psf, center, oversample, nominal_center=None, search_radius_pix
                 tangent = jnp.array([radial[1], -radial[0]])
                 first = gradient @ tangent
                 second = tangent @ hessian @ tangent - gradient @ radial
-                step = first / jnp.where(second < 0, second, 1.0)
-                return angle - jnp.where(second < 0, jnp.clip(step, -0.2, 0.2), 0.0)
+                step = first / jnp.where(second < 0, second, jnp.ones_like(second))
+                limit = jnp.asarray(0.2, dtype=step.dtype)
+                return angle - jnp.where(
+                    second < 0, jnp.clip(step, -limit, limit), jnp.zeros_like(step)
+                )
 
             delta = center - nominal
             angle = jnp.arctan2(delta[0], delta[1])
             angle = jax.lax.fori_loop(0, 5, refine_angle, angle)
             candidate = on_circle(angle)
             valid = jnp.all(candidate >= -0.5) & jnp.all(
-                candidate <= jnp.array(psf.shape) - 0.5
+                candidate <= jnp.asarray(psf.shape, dtype=psf.dtype) - 0.5
             )
             better = evaluate(candidate)[0] > evaluate(point)[0]
             return jnp.where(valid & better, candidate, point)
@@ -329,7 +341,11 @@ def _circle_square_weights(rows, cols, radius):
         + jnp.maximum(jnp.abs(cols) - 0.5, 0) ** 2
         >= radius**2
     )
-    return jnp.where(inner, 1.0, jnp.where(outer, 0.0, jnp.clip(fraction, 0, 1)))
+    return jnp.where(
+        inner,
+        jnp.ones_like(fraction),
+        jnp.where(outer, jnp.zeros_like(fraction), jnp.clip(fraction, 0, 1)),
+    )
 
 
 def _require_host_photometry(*inputs):
@@ -457,13 +473,13 @@ def circular_aperture(
     )
     rows = (
         start_y
-        + (jnp.arange(fine.shape[0])[:, None] + 0.5) / oversample
+        + (jnp.arange(fine.shape[0], dtype=fine.dtype)[:, None] + 0.5) / oversample
         - 0.5
         - refined[0]
     ) * oversample
     cols = (
         start_x
-        + (jnp.arange(fine.shape[1])[None, :] + 0.5) / oversample
+        + (jnp.arange(fine.shape[1], dtype=fine.dtype)[None, :] + 0.5) / oversample
         - 0.5
         - refined[1]
     ) * oversample
@@ -537,8 +553,8 @@ def _level_set_weights(fine, grad_y, grad_x, threshold, oversample):
     a = jnp.maximum(jnp.abs(grad_y), jnp.abs(grad_x)) / oversample
     b = jnp.minimum(jnp.abs(grad_y), jnp.abs(grad_x)) / oversample
     z = jnp.abs(fine - threshold)
-    safe_a = jnp.where(a > 0, a, 1.0)
-    safe_b = jnp.where(b > 0, b, 1.0)
+    safe_a = jnp.where(a > 0, a, jnp.ones_like(a))
+    safe_b = jnp.where(b > 0, b, jnp.ones_like(b))
     tail = jnp.where(
         z <= (a - b) / 2,
         0.5 - z / safe_a,
@@ -1017,6 +1033,132 @@ def _rule_weights(rule, psf, source_position, oversample):
         collected = integrate_footprints(coverage, footprint_overlap(subpixels, pixels))
         native = collected.density("grid").data
         return jax.lax.dynamic_update_slice(jnp.zeros(psf.grid.shape), native, (sy, sx))
+
+
+def _host_source_pixel(grid, source_position):
+    """Nominal source (row, column) on the host in binary64, as ``unit_to_pixel``."""
+    (a, b), (c, d) = grid.basis
+    det = a * d - b * c
+    x, y = (float(np.asarray(value, dtype=np.float64)) for value in source_position)
+    return (a * y - c * x) / det + grid.center_y, (d * x - b * y) / det + grid.center_x
+
+
+def _source_window(nominal, shape, half_width):
+    """Window of a source-centred disk, decided on host binary64 values.
+
+    Returns:
+        ``(start_y, start_x, n_y, n_x)``: the first pixel and the size of the
+        window, as Python integers.
+    """
+    sizes = tuple(min(2 * half_width + 1, n) for n in shape)
+    starts = tuple(
+        min(max(int(np.rint(centre)) - half_width, 0), n - size)
+        for centre, n, size in zip(nominal, shape, sizes, strict=True)
+    )
+    return (*starts, *sizes)
+
+
+def _nominal_like(nominal, shape, in_image, dtype):
+    """Cast the nominal centre without letting rounding change whether it is in."""
+    cast = np.asarray(nominal, dtype=dtype)
+    if in_image:
+        cast = np.minimum(cast, np.nextafter(np.asarray(shape, dtype=dtype), 0))
+    return jnp.asarray(cast)
+
+
+def _native_coverage(weights, factor, shape, start_y, start_x, dtype):
+    """Aggregate subpixel coverage to native fractional pixel weights."""
+    ny, nx = weights.shape[0] // factor, weights.shape[1] // factor
+    subpixels = PixelGrid.regular(weights.shape, 1, "pixel")
+    pixels = PixelGrid.regular((ny, nx), factor, "pixel")
+    coverage = Image(weights, subpixels, (), Measure.integral(), "aperture_area")
+    collected = integrate_footprints(
+        coverage, footprint_overlap(subpixels, pixels, dtype=dtype)
+    )
+    native = collected.density("grid").data
+    return jax.lax.dynamic_update_slice(
+        jnp.zeros(shape, dtype=dtype), native, (start_y, start_x)
+    )
+
+
+def _aperture_weights(rule, psf, source_position, oversample):
+    """Native exact-coverage weights at the precision of the image.
+
+    Structure (the window, its origin, the half width and whether the nominal
+    centre is in the image) is decided on host binary64 values, so it is the
+    same for every image dtype. The weights are computed at the dtype of the
+    image data on its device and never widen it.
+    """
+    _require_host_photometry(psf, source_position)
+    _validate_photometry_image(psf)
+    if not isinstance(oversample, int) or oversample < 1:
+        raise ValueError("oversample must be a positive integer")
+    if not isinstance(rule, Circular | HalfMaximum):
+        raise TypeError("rule must be Circular or HalfMaximum")
+    nominal = _host_source_pixel(psf.grid, source_position)
+    return _aperture_weights_on(
+        rule, psf.integrated().data, psf.grid, nominal, oversample
+    )
+
+
+def _aperture_weights_on(rule, data, grid, nominal, oversample):
+    """Traceable body of :func:`_aperture_weights`; ``nominal`` is host binary64."""
+    dtype = data.dtype
+    in_image = 0 <= nominal[0] < grid.shape[0] and 0 <= nominal[1] < grid.shape[1]
+    step = jnp.asarray(grid.step, dtype=dtype)
+    if isinstance(rule, Circular):
+        half_width = (
+            int(np.ceil((rule.radius_lod + PEAK_SEARCH_RADIUS_LOD) / grid.step)) + 1
+        )
+        radius_pix = rule.radius_lod / grid.step
+        if rule.centre == "peak" and in_image:
+            _, circle, sy, sx = circular_aperture(
+                data,
+                jnp.asarray(radius_pix, dtype=dtype),
+                step,
+                oversample=oversample,
+                half_width_pix=half_width,
+                nominal_center=_nominal_like(nominal, grid.shape, True, dtype),
+                return_samples=True,
+            )
+        else:
+            sy, sx, n_y, n_x = _source_window(nominal, grid.shape, half_width)
+            rows = (
+                sy
+                + (jnp.arange(n_y * oversample, dtype=dtype)[:, None] + 0.5)
+                / oversample
+                - 0.5
+                - jnp.asarray(nominal[0], dtype=dtype)
+            ) * oversample
+            cols = (
+                sx
+                + (jnp.arange(n_x * oversample, dtype=dtype)[None, :] + 0.5)
+                / oversample
+                - 0.5
+                - jnp.asarray(nominal[1], dtype=dtype)
+            ) * oversample
+            circle = _circle_square_weights(
+                rows, cols, jnp.asarray(radius_pix * oversample, dtype=dtype)
+            )
+    else:
+        half_width = core_window_half_width_pix(grid.step)
+        if not in_image:
+            half_width = max(grid.shape)
+        centre = _nominal_like(nominal, grid.shape, in_image, dtype)
+        fine, circle, sy, sx, _ = _truncation_samples(
+            data,
+            jnp.asarray(rule.fraction, dtype=dtype),
+            step,
+            oversample,
+            half_width,
+            centre,
+        )
+        search = jnp.asarray(PEAK_SEARCH_RADIUS_LOD / grid.step, dtype=dtype)
+        peak = _window_peak(fine, sy, sx, oversample, centre, search, grid.shape)
+        seed = jnp.rint((peak - jnp.array([sy, sx]) + 0.5) * oversample - 0.5)
+        circle = _connected_core(circle, seed.astype(jnp.int32))
+        circle = jnp.where(jnp.max(data) > 0, circle, 0)
+    return _native_coverage(circle, oversample, grid.shape, sy, sx, dtype)
 
 
 def _stellar_samples(data, sg, planet_grid, sy, sx, shape, factor):

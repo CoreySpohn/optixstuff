@@ -13,10 +13,12 @@ import pytest
 from conftest import make_instrument, make_linear_speckle, synthetic_coronagraph
 from hwoutils.epoch import Epoch
 from hwoutils.leaves import canonical
+from hwoutils.numerics import roundoff
 from hwoutils.testing import assert_precision_closed, precision_pair, ulps
 from test_disperser import _lenslet
 
 import optixstuff as ox
+from optixstuff.apertures import Circular, HalfMaximum
 from optixstuff.coronagraph import on_grid
 from optixstuff.grids import (
     Frame,
@@ -26,7 +28,14 @@ from optixstuff.grids import (
     integrate_footprints,
     resample,
 )
-from optixstuff.performance import SampledProfile, _stellar_samples
+from optixstuff.performance import (
+    SampledProfile,
+    _aperture_weights_on,
+    _host_source_pixel,
+    _rule_samples,
+    _rule_weights,
+    _stellar_samples,
+)
 from optixstuff.radial import radial_profile
 from optixstuff.rates import floor_rate, rate_below_floor
 from optixstuff.spectral import Knots, Transmission, rebin_bands, trapezoid_weights
@@ -235,6 +244,48 @@ def _grid_case(entry):
             32,
         ),
     }[entry]
+
+
+def _aperture_case(entry):
+    """Aperture weights on the displaced Gaussian, or two disconnected cores."""
+    step = 0.1 if entry.endswith("_fine") else 0.2
+    frame = Frame(500, 6, "circumscribed")
+    grid = ox.PixelGrid.focal(int(12 / step), step, frame)
+    x, y = grid.coordinates()
+
+    def core(offset):
+        return (
+            0.31
+            * np.exp(-((x - offset - 0.08) ** 2 + (y + 0.06) ** 2) / (2 * 0.6**2))
+            / (2 * np.pi * 0.6**2)
+            * step**2
+        )
+
+    two_cores = entry.startswith("half_maximum_two_cores")
+    data = core(1.0) + 1.1 * core(3.0) if two_cores else core(0.375)
+    # Tails below 1e-30 of the unit flux would underflow when narrowed.
+    data = jnp.asarray(np.where(data > 1e-30, data, 0.0))
+    rule = {
+        "circular_source": Circular(0.7),
+        "circular_source_fine": Circular(0.7),
+        "circular_peak": Circular(0.7, centre="peak"),
+        "circular_peak_fine": Circular(0.7, centre="peak"),
+        "half_maximum": HalfMaximum(),
+        "half_maximum_fine": HalfMaximum(),
+        "half_maximum_two_cores": HalfMaximum(),
+    }[entry]
+    position = (1.0, 0.0) if two_cores else (0.375, 0.0)
+    return (
+        partial(
+            _aperture_weights_on,
+            rule,
+            grid=grid,
+            nominal=_host_source_pixel(grid, position),
+            oversample=10,
+        ),
+        (data,),
+        512,
+    )
 
 
 def _detector_case(entry):
@@ -673,6 +724,18 @@ def _optics_case(entry):
             ),
         ),
         *(
+            ("aperture", name)
+            for name in (
+                "circular_source",
+                "circular_source_fine",
+                "circular_peak",
+                "circular_peak_fine",
+                "half_maximum",
+                "half_maximum_fine",
+                "half_maximum_two_cores",
+            )
+        ),
+        *(
             ("optics", name)
             for name in (
                 "dispersion",
@@ -746,6 +809,11 @@ def test_forward_precision_closed(group, entry, monkeypatch):
     evaluation, and 24 for the intensive sky lookup. Profile reads allow
     16 for a cubic, 32 with log-space interpolation, and 48 with the diameter
     spline. Lenslet reads allow up to 16 for log, Horner and differencing.
+    Aperture weights allow 512: the largest float32 difference from float64
+    measured on these fixtures is 283 epsilons at the weights' peak of one
+    (the refined peak moves by the float32 rounding of the image, and subpixel
+    coordinates near 150 carry about 2e-5 of absolute roundoff), and the
+    support is identical.
     Planck allows 32 for exponent sensitivity with x near six. Speckle
     intensities allow 48 for the complex two-mode dot and cross terms,
     or 64 with eight time samples or a three-node spectral mean.
@@ -758,6 +826,7 @@ def test_forward_precision_closed(group, entry, monkeypatch):
             "grid": _grid_case,
             "detector": _detector_case,
             "coronagraph": _coronagraph_case,
+            "aperture": _aperture_case,
             "optics": _optics_case,
         }[group]
         fn, args, n_ops = build(entry)
@@ -1061,3 +1130,69 @@ def test_constant_resolution_uses_polynomial_precision():
     )
     assert result.dtype == np.float64
     np.testing.assert_array_equal(result, 0)
+
+
+APERTURE_RULES = {
+    "circular_source": Circular(0.7),
+    "circular_peak": Circular(0.7, centre="peak"),
+    "half_maximum": HalfMaximum(),
+}
+
+
+def _gaussian_image(dtype, step=0.2):
+    grid = ox.PixelGrid.focal(int(12 / step), step, Frame(500, 6, "circumscribed"))
+    x, y = grid.coordinates()
+    data = (
+        0.31
+        * np.exp(-((x - 0.455) ** 2 + (y + 0.06) ** 2) / (2 * 0.6**2))
+        / (2 * np.pi * 0.6**2)
+        * step**2
+    )
+    return ox.Image(
+        jnp.asarray(data, dtype=dtype),
+        grid,
+        (),
+        ox.Measure.integral(),
+        "stellar_flux_fraction",
+    )
+
+
+@pytest.mark.parametrize("rule", APERTURE_RULES.values(), ids=APERTURE_RULES)
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_aperture_weights_follow_image_dtype(rule, dtype):
+    """Fails if the weights are computed at a precision other than the image's.
+
+    The float32 image gives float32 weights with x64 enabled, and the support is
+    the one the float64 image gives.
+    """
+    weights = rule.weights(_gaussian_image(dtype), (0.375, 0.0))
+    assert weights.dtype == dtype
+    reference = rule.weights(_gaussian_image(np.float64), (0.375, 0.0))
+    np.testing.assert_array_equal(np.asarray(weights) > 0, np.asarray(reference) > 0)
+
+
+@pytest.mark.parametrize("rule", APERTURE_RULES.values(), ids=APERTURE_RULES)
+@pytest.mark.parametrize("step", [0.2, 0.1])
+def test_aperture_weights_float64_match_the_measurement_path(rule, step):
+    """Fails if the native weights differ from the float64 measurement weights.
+
+    The measurement path (`_rule_weights`) sums stellar leakage in float64 and
+    keeps its own weights. The native weights of a float64 image agree to 512
+    float64 epsilons (measured at most 144) per pixel and in total.
+    """
+    image = _gaussian_image(np.float64, step)
+    native = np.asarray(rule.weights(image, (0.375, 0.0)))
+    measured = np.asarray(_rule_weights(rule, image, (0.375, 0.0), 10))
+    bound = roundoff(1.0, n_ops=512, dtype=np.float64)
+    np.testing.assert_allclose(native, measured, atol=bound, rtol=0)
+    np.testing.assert_allclose(
+        native.sum(), measured.sum(), atol=roundoff(measured.sum(), n_ops=512), rtol=0
+    )
+
+
+@pytest.mark.parametrize("rule", APERTURE_RULES.values(), ids=APERTURE_RULES)
+def test_leakage_quadrature_stays_float64(rule):
+    """Fails if the shared quadrature of the leakage sums narrows with the image."""
+    image = _gaussian_image(np.float32)
+    fine, weights, *_ = _rule_samples(rule, image, (0.375, 0.0), 10)
+    assert fine.dtype == weights.dtype == np.float64

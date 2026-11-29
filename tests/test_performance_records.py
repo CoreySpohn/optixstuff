@@ -7,11 +7,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.numerics import eps
+from hwoutils.numerics import eps, roundoff
 from hwoutils.testing import ulps
 from scipy.interpolate import CubicSpline
 
-from optixstuff import SampledProfile
+from optixstuff import SampledProfile, performance
 from optixstuff.apertures import Circular, HalfMaximum
 from optixstuff.grids import Frame, Image, Measure, PixelGrid
 from optixstuff.performance import (
@@ -69,7 +69,7 @@ def test_source_centre_exact_coverage_and_quadrature(displaced_gaussian_source):
 
     Basis: floating-point, 256 operations for exact native coverage and
     pi R**2, including segment integration and subpixel and pixel sums in
-    the host measurement dtype.
+    the image dtype (512 in float32, whose subpixel coordinates reach 400).
     Equal physical subpixel pitch (0.02 lod) also preserves throughput to
     256 lane operations across two detector pitches for the sampled Gaussian
     intensity, Fourier reconstruction and weighted sums; alias error <1e-18.
@@ -102,7 +102,10 @@ def test_source_centre_exact_coverage_and_quadrature(displaced_gaussian_source):
         source, star = displaced_gaussian_source(pitch)
         psf = source(0.375)
         native = np.asarray(rule.weights(psf, (0.375, 0.0), oversample=1))
-        coverage_tol = 256 * np.finfo(native.dtype).eps
+        # Float32 subpixel coordinates reach 400 (oversample 20): measured 340.
+        coverage_tol = (512 if native.dtype == np.float32 else 256) * np.finfo(
+            native.dtype
+        ).eps
         for oversample in (factor, 20):
             weights = np.asarray(rule.weights(psf, (0.375, 0.0), oversample=oversample))
             np.testing.assert_allclose(weights, native, atol=coverage_tol, rtol=0)
@@ -1048,3 +1051,66 @@ def test_record_diameter_axis_validation():
             performance_curves(
                 source, two, Circular(0.7), stellar_diameters_lod=bad, **base
             )
+
+
+APERTURE_RULES = {
+    "circular_source": Circular(0.7),
+    "circular_peak": Circular(0.7, centre="peak"),
+    "half_maximum": HalfMaximum(),
+}
+
+
+@pytest.mark.parametrize("rule", APERTURE_RULES.values(), ids=APERTURE_RULES)
+def test_aperture_weights_follow_the_image_dtype(
+    rule, precision, displaced_gaussian_source
+):
+    """Fails if the weights are not computed at the image's dtype.
+
+    A lane image gives weights of the lane dtype, with x64 disabled in the
+    float32 lane. A circle covers pi R**2 to 512 roundings of its area.
+    """
+    source, _ = displaced_gaussian_source(0.2)
+    psf = source(0.375)
+    assert psf.data.dtype == precision
+    weights = rule.weights(psf, (0.375, 0.0))
+    assert weights.dtype == precision
+    assert weights.shape == psf.grid.shape
+    if isinstance(rule, Circular):
+        area = np.pi * rule.radius_lod**2
+        np.testing.assert_allclose(
+            float(weights.sum()) * 0.2**2,
+            area,
+            atol=float(roundoff(area, n_ops=512, dtype=precision)),
+            rtol=0,
+        )
+
+
+def test_aperture_window_origin_uses_host_binary64(
+    monkeypatch, precision, displaced_gaussian_source
+):
+    """Fails if the window origin follows the image dtype instead of the host.
+
+    The nominal row sits 1e-9 pixel above a tie: float64 rounds it up to row
+    31, while float32 holds the tie exactly and rounds to even, row 30. The
+    window starts half_width (10 pixels for a 0.7 lambda/D disk at 0.2 per
+    pixel) before the rounded row, whatever the image dtype.
+    """
+    source, _ = displaced_gaussian_source(0.2)
+    psf = source(0.375)
+    row = 30.5 + 1e-9
+    y_lod = (row - psf.grid.center_y) * psf.grid.step
+    position = (0.375, y_lod)
+    nominal_row = performance._host_source_pixel(psf.grid, position)[0]
+    assert abs(nominal_row - row) < 1e-12
+    assert np.float32(nominal_row) == np.float32(30.5)
+    starts = []
+    original = performance._native_coverage
+
+    def record(weights, factor, shape, start_y, start_x, dtype):
+        starts.append((start_y, start_x))
+        return original(weights, factor, shape, start_y, start_x, dtype)
+
+    monkeypatch.setattr(performance, "_native_coverage", record)
+    Circular(0.7).weights(psf, position)
+    assert psf.data.dtype == precision
+    assert starts[0][0] == int(np.rint(np.float64(nominal_row))) - 10 == 21
