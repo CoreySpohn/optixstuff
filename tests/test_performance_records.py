@@ -1358,7 +1358,7 @@ def test_record_in_another_frame_is_the_scaled_host_build_cast_once(
     )
     target = Frame(600.0, 6, "circumscribed")
     scale = 500.0 / 600.0
-    profile = SampledProfile.from_uniform_sky(sky, frame=target, lod_scale=scale)
+    profile = SampledProfile.from_uniform_sky(sky, frame=target)
     built = []
     real = performance.PerformanceCurves
 
@@ -1378,7 +1378,6 @@ def test_record_in_another_frame_is_the_scaled_host_build_cast_once(
         **measure,
         uniform_sky=profile,
         frame=target,
-        lod_scale=scale,
     )
     (axis, _, _, tau, area, leakage, density, contrast, iwa, extent, rule, d), _ = (
         built[0]
@@ -1431,3 +1430,49 @@ def test_record_in_another_frame_is_the_scaled_host_build_cast_once(
         assert got.dtype == want.dtype
         np.testing.assert_array_equal(got, want)
     assert native.frame == grid.frame
+    # Independent: measure natively on the same pixels labelled in the target
+    # frame, with the step scaled; only the rounding order differs.
+    monkeypatch.undo()
+    step = grid.step * scale
+    target_grid = PixelGrid.focal(grid.shape[0], step, target)
+
+    def relabelled(separation):
+        image = source(separation / scale)
+        return Image(image.data, target_grid, (), image.measure, image.quantity)
+
+    measured = performance_curves(
+        relabelled,
+        replace(stars, grid=target_grid),
+        Circular(0.7),
+        separations_lod=np.asarray(measure["separations_lod"]) * scale,
+        stellar_diameters_lod=DIAMETERS * scale,
+    )
+    rtol = 4 * eps(precision)
+    np.testing.assert_allclose(
+        np.asarray(measured.separation_lod),
+        np.asarray(converted.separation_lod),
+        rtol=rtol,
+    )
+    np.testing.assert_allclose(measured.iwa_lod, converted.iwa_lod, rtol=rtol)
+    np.testing.assert_allclose(
+        measured.data_extent_lod, converted.data_extent_lod, rtol=rtol
+    )
+    for name in PerformanceCurves.interpolation:
+        np.testing.assert_allclose(
+            getattr(measured, name), getattr(converted, name), rtol=rtol, err_msg=name
+        )
+
+
+def test_frame_scale_is_the_lambda_over_d_ratio():
+    """Exact basis for one telescope: the scale is the wavelength ratio rounded
+    once. Four epsilons against the angular scales for two diameters. Fails if
+    the scale inverts or drops the diameter factor."""
+    native = Frame(500.0, 6.0, "circumscribed")
+    band = Frame(600.0, 6.0, "circumscribed")
+    assert performance._frame_scale(native, band) == 500.0 / 600.0
+    assert performance._frame_scale(native, None) is None
+    wider = Frame(600.0, 8.0, "circumscribed")
+    expected = float(native.lod_to_arcsec(500.0)) / float(wider.lod_to_arcsec(600.0))
+    np.testing.assert_allclose(
+        performance._frame_scale(native, wider), expected, rtol=4 * eps(np.float64)
+    )

@@ -7,7 +7,6 @@ required. Host construction prepares geometry and interpolation coefficients.
 from __future__ import annotations
 
 import functools
-import math
 import warnings
 from dataclasses import replace
 from types import MappingProxyType
@@ -1365,34 +1364,27 @@ def _evaluate_profile(x, values, fit, interpolation, q, *, exact_knots):
     return jnp.where(at_sample, at_knot, value)
 
 
-def _frame_scale(native, frame, lod_scale):
+def _frame_scale(native, frame):
     """Lambda/D of ``frame`` per native lambda/D, or None for no conversion.
+
+    One lambda/D is ``wavelength / diameter`` in radians, so the scale is
+    ``(native wavelength / frame wavelength) * (frame diameter / native
+    diameter)``. For one telescope the diameter factor is exactly 1 and is
+    skipped, so the scale is the wavelength ratio rounded once.
 
     Args:
         native: Frame the measurement was made in.
         frame: Frame of the record, or None to keep ``native``.
-        lod_scale: Explicit host scale, or None for the ratio of angular scales.
 
     Returns:
         The host float scale, or None.
-
-    Raises:
-        ValueError: If ``lod_scale`` is given without ``frame`` or is not
-            positive and finite.
     """
     if frame is None:
-        if lod_scale is not None:
-            raise ValueError("lod_scale needs the frame it converts to")
         return None
-    if lod_scale is None:
-        lod_scale = float(native.lod_to_arcsec(native.reference_wavelength_nm)) / float(
-            frame.lod_to_arcsec(frame.reference_wavelength_nm)
-        )
-    _refuse_traced_axis(lod_scale, "lod_scale")
-    lod_scale = float(lod_scale)
-    if not (math.isfinite(lod_scale) and lod_scale > 0):
-        raise ValueError("lod_scale must be positive and finite")
-    return lod_scale
+    scale = native.reference_wavelength_nm / frame.reference_wavelength_nm
+    if frame.diameter_m != native.diameter_m:
+        scale *= frame.diameter_m / native.diameter_m
+    return scale
 
 
 class SampledProfile(eqx.Module):
@@ -1457,19 +1449,17 @@ class SampledProfile(eqx.Module):
         )
 
     @classmethod
-    def from_uniform_sky(cls, sky, *, frame=None, lod_scale=None):
+    def from_uniform_sky(cls, sky, *, frame=None):
         """Prepare the annular mean of a dimensionless native uniform-sky map.
 
         With ``frame`` the profile is expressed in that frame's lambda/D: the
-        host float64 radii are multiplied by ``lod_scale`` before the fit, so the
-        values are fitted once from the measured float64 means.
+        host radii are converted in float64 before the fit, so the measured
+        annular means are fitted once, in the target frame, and never refitted
+        from a rounded profile.
 
         Args:
             sky: Dimensionless uniform-sky Image on a native lod grid.
             frame: Frame of the returned profile; the map's own frame when None.
-            lod_scale: Lambda/D of ``frame`` per lambda/D of the map, a host
-                float; by default the ratio of the two frames' angular scales.
-                Only with ``frame``.
 
         Returns:
             Profile of the annular mean against separation in lambda/D.
@@ -1477,7 +1467,7 @@ class SampledProfile(eqx.Module):
         radii, values, counts = radial_profile(sky)
         populated = np.asarray(counts) > 0
         radii = np.asarray(radii, dtype=np.float64)[populated]
-        scale = _frame_scale(sky.grid.frame, frame, lod_scale)
+        scale = _frame_scale(sky.grid.frame, frame)
         return cls(
             radii if scale is None else radii * scale,
             np.asarray(values, dtype=np.float64)[populated],
@@ -2080,7 +2070,6 @@ def performance_curves(
     stellar_diameters_lod=None,
     uniform_sky: SampledProfile | Image | None = None,
     frame: Frame | None = None,
-    lod_scale: float | None = None,
 ) -> PerformanceCurves:
     """Tabulate one aperture rule on one axis.
 
@@ -2114,10 +2103,11 @@ def performance_curves(
     for images sampled at a reference wavelength. The measurement stays in the
     off-axis images' lambda/D (``separations_lod`` and ``source_positions_lod``
     are given there), the rule is stated in ``frame`` (a Circular radius is
-    measured at ``radius_lod / lod_scale``), and the host float64 tables are
-    converted before the record is fitted: lengths times ``lod_scale``, areas
-    times its square, densities divided by it. The tables are therefore cast
-    once, in the target frame.
+    measured at ``radius_lod / s``, with ``s`` the lambda/D of ``frame`` per
+    lambda/D of the images), and the host float64 tables are converted before
+    the record is fitted: lengths times ``s``, areas times its square,
+    densities divided by it. The tables are therefore cast once, in the target
+    frame.
 
     Args:
         offaxis: Function of a separation in lambda/D returning the off-axis source
@@ -2141,9 +2131,6 @@ def performance_curves(
             frame.
         frame: Frame the record is expressed in; the off-axis Images' frame
             when None.
-        lod_scale: Lambda/D of ``frame`` per lambda/D of the off-axis Images, a
-            host float; by default the ratio of the two frames' angular scales.
-            Only with ``frame``.
 
     Returns:
         The photometric record on the separation axis.
@@ -2167,7 +2154,6 @@ def performance_curves(
         stellar_diameters_lod=stellar_diameters_lod,
         uniform_sky=uniform_sky,
         frame=frame,
-        lod_scale=lod_scale,
     )
 
 
@@ -2183,7 +2169,6 @@ def _performance_curves(
     stellar_diameters_lod=None,
     uniform_sky: SampledProfile | Image | None = None,
     frame=None,
-    lod_scale=None,
     oversample=CORE_OVERSAMPLE,
 ):
 
@@ -2243,7 +2228,7 @@ def _performance_curves(
         sf.reference_wavelength_nm
     )
     _require_host_photometry(images, stellars, locations)
-    scale = _frame_scale(pf, frame, lod_scale)
+    scale = _frame_scale(pf, frame)
     record_rule = rule
     if scale is not None and isinstance(rule, Circular):
         # The rule is stated in the record's lambda/D; measure it natively.
@@ -2347,9 +2332,7 @@ def _performance_curves(
         # The record's axis is in lambda/D of its own (planet) frame.
         diameters = np.asarray(stellar_diameters_lod, dtype=float) / angular_ratio
     if isinstance(uniform_sky, Image):
-        uniform_sky = SampledProfile.from_uniform_sky(
-            uniform_sky, frame=frame, lod_scale=scale
-        )
+        uniform_sky = SampledProfile.from_uniform_sky(uniform_sky, frame=frame)
     iwa, extent = _iwa(separations, tau), min(grid.shape) * grid.step / 2
     if scale is not None:
         # Convert the host float64 tables, so the record is cast once.
