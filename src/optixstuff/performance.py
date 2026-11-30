@@ -7,6 +7,7 @@ required. Host construction prepares geometry and interpolation coefficients.
 from __future__ import annotations
 
 import functools
+import math
 import warnings
 from dataclasses import replace
 from types import MappingProxyType
@@ -18,7 +19,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.interpolation import interp_linear
-from hwoutils.leaves import is_traced
+from hwoutils.leaves import HostGrid, as_float_leaf, canonical, is_traced
 from hwoutils.map_coordinates import map_coordinates
 from hwoutils.numerics import COARSEST
 from hwoutils.precision import host_build, like, precision_of
@@ -1247,50 +1248,49 @@ def _circular_ring_weights(grid, separation, rule, factor):
     return row
 
 
-def _separation_axis(separation_lod):
-    if isinstance(separation_lod, (jax.Array, jax.core.Tracer)):
-        x = jnp.asarray(separation_lod, dtype=jnp.result_type(separation_lod, 1.0))
-    else:
-        x = np.array(separation_lod, dtype=float, copy=True)
-        x.flags.writeable = False
+def _refuse_traced_axis(axis, name):
+    if any(is_traced(leaf) for leaf in jax.tree.leaves(axis)):
+        raise TypeError(
+            f"{name} must be concrete: a record's axes are static float64 host "
+            "grids. Build the record on a concrete axis outside the traced "
+            "function and trace its values instead"
+        )
+
+
+def _separation_axis(separation_lod) -> HostGrid:
+    """Validate a separation axis on float64 and hold it as a static host grid."""
+    _refuse_traced_axis(separation_lod, "separation_lod")
+    x = np.array(separation_lod, dtype=np.float64)
     if x.ndim != 1 or x.size == 0:
         raise ValueError("separation_lod must be a nonempty vector")
-    if not isinstance(x, jax.core.Tracer):
-        axis = np.asarray(x)
-        if not np.all(np.isfinite(axis)) or axis[0] < 0 or np.any(np.diff(axis) <= 0):
-            raise ValueError(
-                "separation_lod must contain increasing nonnegative finite values"
-            )
-    return x
+    if not np.all(np.isfinite(x)) or x[0] < 0 or np.any(np.diff(x) <= 0):
+        raise ValueError(
+            "separation_lod must contain increasing nonnegative finite values"
+        )
+    return separation_lod if type(separation_lod) is HostGrid else HostGrid(x)
 
 
 def _profile_fit(x, values, interpolation):
-    """Prepare a PCHIP and the end-segment slopes in the selected space."""
+    """Prepare a PCHIP and the end-segment slopes in the selected space.
+
+    ``x`` is the float64 host axis. NumPy values are fitted in float64; JAX
+    values are fitted at their own dtype with host spacings.
+    """
     if len(x) == 1:
         return None
-    traced = isinstance(values, (jax.Array, jax.core.Tracer)) or isinstance(
-        x, (jax.Array, jax.core.Tracer)
-    )
-    if traced:
-        dtype = (
-            jnp.result_type(values, x, 1.0)
-            if isinstance(x, jax.Array)
-            else values.dtype
-        )
-        y = jnp.asarray(values, dtype=dtype)
-        knots = jnp.asarray(x, dtype=dtype)
+    if isinstance(values, (jax.Array, jax.core.Tracer)):
+        dtype = values.dtype
+        y = values
         if interpolation == "log":
             # The host's 1e-300 floor underflows in float32.
             y = jnp.where(
                 y > 0, jnp.maximum(jnp.log10(jnp.where(y > 0, y, 1)), -300), -300
             )
-        coefficients = interpax.PchipInterpolator(knots, y, check=False).c
-        # Difference a host axis before rounding its spacings.
-        intervals = (
-            jnp.asarray(np.diff(x), dtype=dtype)
-            if isinstance(x, np.ndarray)
-            else jnp.diff(knots)
-        )
+        coefficients = interpax.PchipInterpolator(
+            jnp.asarray(x, dtype=dtype), y, check=False
+        ).c
+        # Difference the host axis before rounding its spacings.
+        intervals = jnp.asarray(np.diff(x), dtype=dtype)
         stack = jnp.stack
     else:
         y = np.log10(np.maximum(values, 1e-300)) if interpolation == "log" else values
@@ -1308,65 +1308,91 @@ def _profile_fit(x, values, interpolation):
     return coefficients, tails
 
 
-def _evaluate_profile(x, values, fit, interpolation, separation_lod, *, exact_knots):
-    xp = (
-        jnp
-        if isinstance(separation_lod, (jax.Array, jax.core.Tracer))
-        or isinstance(values, jax.core.Tracer)
-        or isinstance(x, jax.core.Tracer)
-        or (fit is not None and isinstance(fit[0], jax.core.Tracer))
-        else np
-    )
-    if xp is jnp:
-        leaves = (v for v in (x, values) if isinstance(v, jax.Array))
-        dtype = jnp.result_type(separation_lod, *leaves, 1.0)
-        q, values = (jnp.asarray(v, dtype=dtype) for v in (separation_lod, values))
-    else:
-        q, x, values = map(np.asarray, (separation_lod, x, values))
+def _profile_fit_leaves(x, host, leaf, interpolation):
+    """Fit one profile and return the fit at the precision of ``leaf``.
+
+    A concrete profile is fitted on ``host`` (its float64 values) and cast
+    once; a traced profile is fitted in the trace, and so is a concrete one
+    holding a non-finite sample (a NaN marks an unsupported read), which the
+    host PCHIP refuses.
+    """
+    if is_traced(leaf) or not np.all(np.isfinite(host)):
+        return _profile_fit(x, leaf, interpolation)
+    fit = _profile_fit(x, host, interpolation)
+    return None if fit is None else canonical(fit, precision=leaf.dtype)
+
+
+def _evaluate_profile(x, values, fit, interpolation, q, *, exact_knots):
+    """Read one profile at ``q``, already cast like ``values``.
+
+    ``x`` is the float64 host axis, split into working anchors and float64
+    residuals so a knot keeps its position in a float32 read.
+    """
     if fit is None:
-        return xp.full_like(q, values[0], dtype=values.dtype)
-    host_axis = xp is jnp and isinstance(x, np.ndarray)
-    if host_axis:
-        x, residual, lower, upper, exact = _host_knot_coordinates(x, dtype)
-    else:
-        x = xp.asarray(x, dtype=values.dtype) if xp is jnp else x
-        residual, lower, upper, exact = xp.zeros_like(x), x, x[-1], None
-    c, t = (xp.asarray(v, dtype=values.dtype) for v in fit)
-    k = xp.clip(xp.searchsorted(lower, q, side="right") - 1, 0, len(x) - 1)
-    i = xp.minimum(k, len(x) - 2)
-    at_sample = q == x[k]
-    if host_axis:
-        at_sample &= exact[k]
+        return jnp.full_like(q, values[0], dtype=values.dtype)
+    x, residual, lower, upper, exact = _host_knot_coordinates(x, np.dtype(values.dtype))
+    c, t = fit
+    k = jnp.clip(jnp.searchsorted(lower, q, side="right") - 1, 0, len(x) - 1)
+    i = jnp.minimum(k, len(x) - 2)
+    at_sample = (q == x[k]) & exact[k]
 
     def polynomial(dx):
         return ((c[0, i] * dx + c[1, i]) * dx + c[2, i]) * dx + c[3, i]
 
-    value = xp.where(
+    value = jnp.where(
         q < lower[0],
         t[0] + ((q - x[0]) - residual[0]) * t[2],
-        xp.where(
+        jnp.where(
             q > upper,
             t[1] + ((q - x[-1]) - residual[-1]) * t[3],
             polynomial((q - x[i]) - residual[i]),
         ),
     )
     if interpolation == "log":
-        value = xp.power(10.0, value)
-        if not exact_knots and xp is jnp:
-            correction = xp.where(at_sample, values[k] - value, value.dtype.type(0))
+        value = jnp.power(10.0, value)
+        if not exact_knots:
+            correction = jnp.where(at_sample, values[k] - value, value.dtype.type(0))
             return value + jax.lax.stop_gradient(correction)
     elif not exact_knots:
         # Aperture records historically return the polynomial at a linear endpoint.
         return value
-    if xp is np:
-        return np.where(at_sample, values[k], value)
     # The residual cancels the fit's sample tangent at a knot and retains
     # its radial derivative. The measured sample supplies its own tangent.
     anchor = polynomial((x[k] - x[i]) + (residual[k] - residual[i]))
     if interpolation == "log":
-        anchor = xp.power(10.0, anchor)
+        anchor = jnp.power(10.0, anchor)
     at_knot = values[k] + (value - anchor)
     return jnp.where(at_sample, at_knot, value)
+
+
+def _frame_scale(native, frame, lod_scale):
+    """Lambda/D of ``frame`` per native lambda/D, or None for no conversion.
+
+    Args:
+        native: Frame the measurement was made in.
+        frame: Frame of the record, or None to keep ``native``.
+        lod_scale: Explicit host scale, or None for the ratio of angular scales.
+
+    Returns:
+        The host float scale, or None.
+
+    Raises:
+        ValueError: If ``lod_scale`` is given without ``frame`` or is not
+            positive and finite.
+    """
+    if frame is None:
+        if lod_scale is not None:
+            raise ValueError("lod_scale needs the frame it converts to")
+        return None
+    if lod_scale is None:
+        lod_scale = float(native.lod_to_arcsec(native.reference_wavelength_nm)) / float(
+            frame.lod_to_arcsec(frame.reference_wavelength_nm)
+        )
+    _refuse_traced_axis(lod_scale, "lod_scale")
+    lod_scale = float(lod_scale)
+    if not (math.isfinite(lod_scale) and lod_scale > 0):
+        raise ValueError("lod_scale must be positive and finite")
+    return lod_scale
 
 
 class SampledProfile(eqx.Module):
@@ -1379,16 +1405,21 @@ class SampledProfile(eqx.Module):
     sample is constant. Sample values can depend on a traced parameter such as
     stellar diameter.
 
+    The separation axis is a static float64 host grid; the values and the fit
+    are working-precision leaves. Concrete values are fitted in float64 and
+    cast once to the values' precision; traced values are fitted in the trace.
+
     Attributes:
-        separation_lod: Increasing sample separations in lambda/D.
+        separation_lod: Increasing sample separations in lambda/D, a static
+            float64 ``HostGrid``.
         values: Sample values, one per separation, in ``quantity`` units.
         quantity: Name of the sampled quantity.
         frame: Frame defining lambda/D.
         interpolation: ``"linear"`` or ``"log"`` interpolation space.
     """
 
-    separation_lod: np.ndarray | jax.Array
-    values: np.ndarray | jax.Array
+    separation_lod: HostGrid = eqx.field(static=True)
+    values: jax.Array
     quantity: str = eqx.field(static=True)
     frame: Frame = eqx.field(static=True)
     interpolation: str = eqx.field(static=True)
@@ -1400,44 +1431,58 @@ class SampledProfile(eqx.Module):
         """Fit the supplied samples in their declared quantity and frame.
 
         Args:
-            separation_lod: Increasing sample separations in lambda/D.
+            separation_lod: Increasing sample separations in lambda/D, concrete.
             values: Sample values, one per separation.
             quantity: Name of the sampled quantity.
             frame: Frame defining lambda/D.
             interpolation: ``"linear"`` or ``"log"`` interpolation space.
             _fit: Precomputed fit carried through ``dataclasses.replace``; leave None.
+
+        Raises:
+            TypeError: If the separation axis is traced.
+            ValueError: If the axis or the values are malformed.
         """
         if interpolation not in ("linear", "log"):
             raise ValueError("interpolation must be 'linear' or 'log'")
         self.quantity, self.frame, self.interpolation = quantity, frame, interpolation
         self.separation_lod = _separation_axis(separation_lod)
-        if isinstance(values, (jax.Array, jax.core.Tracer)):
-            self.values = jnp.asarray(values, dtype=jnp.result_type(values, 1.0))
-        else:
-            self.values = np.array(values, dtype=float, copy=True)
-            self.values.flags.writeable = False
-        if self.values.shape != self.separation_lod.shape:
+        leaf = as_float_leaf(values)
+        if leaf.shape != self.separation_lod.shape:
             raise ValueError(f"{quantity} must have shape {self.separation_lod.shape}")
+        host = None if is_traced(leaf) else np.asarray(values, dtype=np.float64)
+        self.values = leaf
         # dataclasses.replace passes the previous fit; refit the current samples.
-        self._fit = _profile_fit(self.separation_lod, self.values, interpolation)
+        self._fit = _profile_fit_leaves(
+            self.separation_lod.values, host, leaf, interpolation
+        )
 
     @classmethod
-    def from_uniform_sky(cls, sky):
+    def from_uniform_sky(cls, sky, *, frame=None, lod_scale=None):
         """Prepare the annular mean of a dimensionless native uniform-sky map.
+
+        With ``frame`` the profile is expressed in that frame's lambda/D: the
+        host float64 radii are multiplied by ``lod_scale`` before the fit, so the
+        values are fitted once from the measured float64 means.
 
         Args:
             sky: Dimensionless uniform-sky Image on a native lod grid.
+            frame: Frame of the returned profile; the map's own frame when None.
+            lod_scale: Lambda/D of ``frame`` per lambda/D of the map, a host
+                float; by default the ratio of the two frames' angular scales.
+                Only with ``frame``.
 
         Returns:
             Profile of the annular mean against separation in lambda/D.
         """
         radii, values, counts = radial_profile(sky)
         populated = np.asarray(counts) > 0
+        radii = np.asarray(radii, dtype=np.float64)[populated]
+        scale = _frame_scale(sky.grid.frame, frame, lod_scale)
         return cls(
-            np.asarray(radii)[populated],
-            np.asarray(values)[populated],
+            radii if scale is None else radii * scale,
+            np.asarray(values, dtype=np.float64)[populated],
             quantity="uniform_sky_response",
-            frame=sky.grid.frame,
+            frame=sky.grid.frame if frame is None else frame,
             interpolation="linear",
         )
 
@@ -1448,14 +1493,15 @@ class SampledProfile(eqx.Module):
             separation_lod: Separations in lambda/D, scalar or array.
 
         Returns:
-            Interpolated values, shaped like ``separation_lod``.
+            Interpolated values at the precision of ``values``, shaped like
+            ``separation_lod``.
         """
         return _evaluate_profile(
-            self.separation_lod,
+            self.separation_lod.values,
             self.values,
             self._fit,
             self.interpolation,
-            separation_lod,
+            like(separation_lod, self.values),
             exact_knots=True,
         )
 
@@ -1475,12 +1521,12 @@ class SampledProfile(eqx.Module):
 
 
 def _within_samples(x, separation_lod):
-    array = (jax.Array, jax.core.Tracer)
-    xp = jnp if isinstance(separation_lod, array) or isinstance(x, array) else np
-    # Support is an inclusive decision at the shared coordinate resolution.
-    # The interpolant still reads at the caller's full precision.
+    xp = jnp if isinstance(separation_lod, (jax.Array, jax.core.Tracer)) else np
+    # Support is an inclusive decision at the shared coordinate resolution,
+    # made against the static host axis. The interpolant still reads at the
+    # record's precision.
     q = xp.asarray(separation_lod, dtype=COARSEST)
-    low, high = xp.asarray(x[0], dtype=COARSEST), xp.asarray(x[-1], dtype=COARSEST)
+    low, high = COARSEST(x.values[0]), COARSEST(x.values[-1])
     return q, (q >= low) & (q <= high)
 
 
@@ -1595,13 +1641,16 @@ def _diameter_spline_basis(diameters):
 
 
 def _diameter_weights(diameters, basis, diameter, interval):
-    """Spline weights of the K tabulated diameters at ``diameter``, shape (..., K)."""
-    traced = (jax.Array, jax.core.Tracer)
-    xp = jnp if isinstance(diameter, traced) or isinstance(diameters, traced) else np
-    d = xp.asarray(diameter)
-    x = xp.asarray(diameters, dtype=d.dtype)
-    dx = (d - x[interval])[..., None]
-    c = xp.asarray(basis, dtype=d.dtype)[interval]
+    """Spline weights of the K tabulated diameters at ``diameter``, shape (..., K).
+
+    ``diameters`` is the static host axis, read as working anchors and float64
+    residuals; ``basis`` and ``diameter`` share the record's precision.
+    """
+    anchor, residual, *_ = _host_knot_coordinates(
+        diameters.values, np.dtype(diameter.dtype)
+    )
+    dx = ((diameter - anchor[interval]) - residual[interval])[..., None]
+    c = basis[interval]
     return ((c[..., 0, :] * dx + c[..., 1, :]) * dx + c[..., 2, :]) * dx + c[..., 3, :]
 
 
@@ -1698,28 +1747,31 @@ class PerformanceCurves(eqx.Module):
     Their indicator function equals its square, so all variance moments equal
     the corresponding means.
 
-    Host NumPy inputs retain float64. JAX inputs use the same stored polynomial
-    coefficients and evaluator, and support jit/vmap/grad. An Equinox consumer
-    can convert the array leaves to its active JAX dtype once at construction.
+    The separation and diameter axes are static float64 host grids, and
+    ``iwa_lod`` and ``data_extent_lod`` static floats. The tables, their fits
+    and the diameter basis are working-precision JAX leaves: the constructor
+    validates and fits the tables in float64 on the host and casts the result
+    once to the active precision. ``evaluate`` casts its queries like the
+    tables and supports jit, vmap and grad.
     """
 
-    separation_lod: np.ndarray
+    separation_lod: HostGrid = eqx.field(static=True)
     frame: Frame = eqx.field(static=True)
     rule: ApertureRule = eqx.field(static=True)
-    throughput: np.ndarray
-    throughput_variance: np.ndarray
-    core_area_lod2: np.ndarray
-    core_area_variance_lod2: np.ndarray
-    leakage_fraction: np.ndarray
-    leakage_fraction_variance: np.ndarray
-    leakage_density_lod2: np.ndarray
-    leakage_density_variance_lod2: np.ndarray
-    raw_contrast: np.ndarray
-    iwa_lod: float
+    throughput: jax.Array
+    throughput_variance: jax.Array
+    core_area_lod2: jax.Array
+    core_area_variance_lod2: jax.Array
+    leakage_fraction: jax.Array
+    leakage_fraction_variance: jax.Array
+    leakage_density_lod2: jax.Array
+    leakage_density_variance_lod2: jax.Array
+    raw_contrast: jax.Array
+    iwa_lod: float = eqx.field(static=True)
     data_extent_lod: float = eqx.field(static=True)
     leakage_rule: str = eqx.field(static=True)
-    stellar_diameters_lod: np.ndarray | None
-    _diameter_basis: np.ndarray | None
+    stellar_diameters_lod: HostGrid | None = eqx.field(static=True)
+    _diameter_basis: jax.Array | None
     _fits: dict
     uniform_sky: SampledProfile | None = None
 
@@ -1763,7 +1815,8 @@ class PerformanceCurves(eqx.Module):
         """Validate measured arrays and prepare one set of PCHIP coefficients.
 
         Args:
-            separation_lod: Nonnegative increasing separations in lambda/D, shape (S,).
+            separation_lod: Nonnegative increasing separations in lambda/D, shape
+                (S,), concrete.
             frame: Frame defining lambda/D.
             rule: Aperture rule, Circular or HalfMaximum.
             throughput: Planet flux fraction in the aperture, shape (S,).
@@ -1777,9 +1830,9 @@ class PerformanceCurves(eqx.Module):
             data_extent_lod: Minimum array half-width in lambda/D.
             leakage_rule: One of ``LEAKAGE_RULES``.
             stellar_diameters_lod: The diameters in lambda/D of ``frame`` the leakage
-                rows are tabulated at: increasing, nonnegative, one per row. A
-                scalar is one profile of that diameter; None is one profile of
-                unknown diameter.
+                rows are tabulated at: concrete, increasing, nonnegative, one
+                per row. A scalar is one profile of that diameter; None is one
+                profile of unknown diameter.
             throughput_variance: Planet flux fraction with squared weights, shape (S,).
             core_area_variance_lod2: Area with squared weights in lambda/D squared,
                 shape (S,).
@@ -1791,6 +1844,10 @@ class PerformanceCurves(eqx.Module):
             _diameter_basis: Carried through ``dataclasses.replace``; leave None.
             _fits: Precomputed fits carried through ``dataclasses.replace``; leave
                 None.
+
+        Raises:
+            TypeError: If an axis is traced or an argument has the wrong type.
+            ValueError: If an axis or a table is malformed.
         """
         if not isinstance(rule, (Circular, HalfMaximum)):
             raise TypeError("rule must be Circular or HalfMaximum")
@@ -1802,42 +1859,32 @@ class PerformanceCurves(eqx.Module):
             if uniform_sky.frame != frame:
                 raise ValueError("uniform_sky must be in the record's lambda/D frame")
         self.uniform_sky = uniform_sky
-        x = _separation_axis(np.asarray(separation_lod))
-        self.separation_lod = x
+        self.separation_lod = _separation_axis(separation_lod)
+        x = self.separation_lod.values
         self.frame, self.rule = frame, rule
         self.iwa_lod, self.data_extent_lod = float(iwa_lod), float(data_extent_lod)
         self.leakage_rule = leakage_rule
         if stellar_diameters_lod is None:
             diameters = None
         else:
-            traced = isinstance(stellar_diameters_lod, jax.core.Tracer)
-            diameters = (
-                jnp.atleast_1d(stellar_diameters_lod)
-                if traced
-                else np.atleast_1d(np.array(stellar_diameters_lod, dtype=float))
-            )
+            _refuse_traced_axis(stellar_diameters_lod, "stellar_diameters_lod")
+            diameters = np.atleast_1d(np.array(stellar_diameters_lod, dtype=np.float64))
             if diameters.ndim != 1:
                 raise ValueError("stellar_diameters_lod must be a scalar or a vector")
-            if not traced:
-                with np.errstate(over="ignore"):
-                    knots = diameters.astype(COARSEST)
-                if (
-                    not diameters.size
-                    or diameters[0] < 0
-                    or not np.all(np.isfinite(knots))
-                    or np.any(knots[1:] <= knots[:-1])
-                ):
-                    raise ValueError(
-                        "stellar_diameters_lod must be nonnegative, finite and "
-                        "increasing at float32 coordinate resolution"
-                    )
+            with np.errstate(over="ignore"):
+                knots = diameters.astype(COARSEST)
+            if (
+                not diameters.size
+                or diameters[0] < 0
+                or not np.all(np.isfinite(knots))
+                or np.any(knots[1:] <= knots[:-1])
+            ):
+                raise ValueError(
+                    "stellar_diameters_lod must be nonnegative, finite and "
+                    "increasing at float32 coordinate resolution"
+                )
         n_diameters = 1 if diameters is None else len(diameters)
-        self.stellar_diameters_lod = diameters
-        self._diameter_basis = (
-            None
-            if diameters is None or n_diameters == 1
-            else _diameter_spline_basis(np.asarray(diameters, dtype=float))
-        )
+        self.stellar_diameters_lod = None if diameters is None else HostGrid(diameters)
         values = dict(
             throughput=throughput,
             throughput_variance=throughput_variance,
@@ -1849,23 +1896,37 @@ class PerformanceCurves(eqx.Module):
             leakage_density_variance_lod2=leakage_density_variance_lod2,
             raw_contrast=raw_contrast,
         )
-        # Replacements can change any measured array, invalidating its former fit.
-        self._fits = {}
+        # The tables are validated and fitted in float64 on the host, then
+        # cast once. Replacements can change any measured array, invalidating
+        # its former fit.
+        tables, fits = {}, {}
         for name, value in values.items():
-            a = np.array(value, dtype=float, copy=True)
+            a = np.array(value, dtype=np.float64)
             by_diameter = name in DIAMETER_QUANTITIES
             if by_diameter and a.ndim == 1:
                 a = a[None]
             shape = (n_diameters, *x.shape) if by_diameter else x.shape
             if a.shape != shape or not np.all(np.isfinite(a)):
                 raise ValueError(f"{name} must be finite and have shape {shape}")
-            a.flags.writeable = False
-            setattr(self, name, a)
-            self._fits[name] = (
+            tables[name] = a
+            fits[name] = (
                 tuple(_profile_fit(x, row, self.interpolation[name]) for row in a)
                 if by_diameter
                 else _profile_fit(x, a, self.interpolation[name])
             )
+        basis = (
+            None
+            if diameters is None or n_diameters == 1
+            else _diameter_spline_basis(diameters)
+        )
+        tables = {name: as_float_leaf(a) for name, a in tables.items()}
+        for name, table in tables.items():
+            setattr(self, name, table)
+        dtype = self.throughput.dtype
+        self._fits = canonical(fits, precision=dtype)
+        self._diameter_basis = (
+            None if basis is None else canonical(basis, precision=dtype)
+        )
 
     def evaluate(self, name, separation_lod, stellar_diameter_lod=None):
         """Evaluate one named quantity using its declared interpolation space.
@@ -1894,12 +1955,13 @@ class PerformanceCurves(eqx.Module):
             )
         if stellar_diameter_lod is not None:
             raise ValueError(f"{name} does not depend on the stellar diameter")
+        table = getattr(self, name)
         return _evaluate_profile(
-            self.separation_lod,
-            getattr(self, name),
+            self.separation_lod.values,
+            table,
             self._fits[name],
             self.interpolation[name],
-            separation_lod,
+            like(separation_lod, table),
             exact_knots=False,
         )
 
@@ -1912,7 +1974,7 @@ class PerformanceCurves(eqx.Module):
 
         def profile(k, q):
             return _evaluate_profile(
-                self.separation_lod,
+                self.separation_lod.values,
                 rows[k],
                 fits[k],
                 self.interpolation[name],
@@ -1922,71 +1984,50 @@ class PerformanceCurves(eqx.Module):
 
         if stellar_diameter_lod is None or diameters is None:
             if n_rows == 1:
-                return profile(0, separation_lod)
+                return profile(0, like(separation_lod, rows))
             raise ValueError(
                 f"{name} of a record tabulated over diameter needs stellar_diameter_lod"
             )
-        traced = (jax.Array, jax.core.Tracer)
-        use_jax = (
-            isinstance(separation_lod, traced)
-            or isinstance(stellar_diameter_lod, traced)
-            or isinstance(diameters, jax.core.Tracer)
-            or isinstance(rows, jax.core.Tracer)
-        )
-        xp = jnp if use_jax else np
-        knots = xp.asarray(diameters, dtype=COARSEST)
-        query = xp.asarray(stellar_diameter_lod, dtype=COARSEST)
-        distance = xp.maximum(knots[0] - query, query - knots[-1])
+        knots = jnp.asarray(diameters.values, dtype=COARSEST)
+        query = jnp.asarray(stellar_diameter_lod, dtype=COARSEST)
+        distance = jnp.maximum(knots[0] - query, query - knots[-1])
         if n_rows == 1:
             return _require(
                 distance - _SINGLE_DIAMETER_ATOL <= _SINGLE_DIAMETER_RTOL * knots[0],
-                profile(0, separation_lod),
+                profile(0, like(separation_lod, rows)),
                 "this record holds one profile, at one stellar diameter; a star "
                 "of a different diameter needs a record tabulated over diameter",
             )
-        if use_jax:
-            leaves = (v for v in (rows, diameters) if isinstance(v, jax.Array))
-            dtype = jnp.result_type(separation_lod, stellar_diameter_lod, *leaves, 1.0)
-        else:
-            dtype = np.result_type(
-                np.asarray(separation_lod),
-                np.asarray(stellar_diameter_lod),
-                diameters.dtype,
-                1.0,
-            )
-        q, d = xp.broadcast_arrays(
-            xp.asarray(separation_lod, dtype=dtype),
-            xp.asarray(stellar_diameter_lod, dtype=dtype),
+        q, d = jnp.broadcast_arrays(
+            like(separation_lod, rows), like(stellar_diameter_lod, rows)
         )
         d = _require(
             distance <= _DIAMETER_RANGE_RTOL * knots[-1],
             d,
             "the stellar diameter is outside the tabulated range of the record",
         )
-        per_row = xp.stack([profile(k, q) for k in range(n_rows)], axis=-1)
-        query = xp.broadcast_to(query, d.shape)
-        k = xp.clip(xp.searchsorted(knots, query, side="right") - 1, 0, n_rows - 1)
+        per_row = jnp.stack([profile(k, q) for k in range(n_rows)], axis=-1)
+        query = jnp.broadcast_to(query, d.shape)
+        k = jnp.clip(jnp.searchsorted(knots, query, side="right") - 1, 0, n_rows - 1)
         at_knot = query == knots[k]
-        measured = xp.take_along_axis(per_row, k[..., None], axis=-1)[..., 0]
-        interval = xp.minimum(k, n_rows - 2)
+        measured = jnp.take_along_axis(per_row, k[..., None], axis=-1)[..., 0]
+        interval = jnp.minimum(k, n_rows - 2)
         weights = _diameter_weights(diameters, self._diameter_basis, d, interval)
         tiny = np.finfo(per_row.dtype).tiny
-        logs = xp.log(xp.maximum(per_row, tiny))
-        if use_jax:
-            # At a measured knot, the row supplies separation derivatives.
-            # The spline still supplies the diameter tangent there.
-            logs = xp.where(at_knot[..., None], jax.lax.stop_gradient(logs), logs)
+        # At a measured knot, the row supplies separation derivatives.
+        # The spline still supplies the diameter tangent there.
+        logs = jnp.log(jnp.maximum(per_row, tiny))
+        logs = jnp.where(at_knot[..., None], jax.lax.stop_gradient(logs), logs)
         # The weights sum to one. Center the log values on an adjacent row
         # so error in that sum does not multiply the common log level.
-        reference = xp.take_along_axis(logs, k[..., None], axis=-1)
-        log_value = reference[..., 0] + xp.sum(weights * (logs - reference), axis=-1)
-        value = xp.exp(log_value)
-        interpolated = xp.where(
-            xp.all(per_row <= 0, axis=-1), value.dtype.type(0), value
+        reference = jnp.take_along_axis(logs, k[..., None], axis=-1)
+        log_value = reference[..., 0] + jnp.sum(weights * (logs - reference), axis=-1)
+        value = jnp.exp(log_value)
+        interpolated = jnp.where(
+            jnp.all(per_row <= 0, axis=-1), value.dtype.type(0), value
         )
-        if use_jax:
-            measured = measured + (interpolated - jax.lax.stop_gradient(interpolated))
-        return xp.where(at_knot, measured, interpolated)
+        measured = measured + (interpolated - jax.lax.stop_gradient(interpolated))
+        return jnp.where(at_knot, measured, interpolated)
 
     def supported(self, separation_lod):
         """Report where the record holds data for this record's aperture rule.
@@ -2038,6 +2079,8 @@ def performance_curves(
     stellar_diameter_lod=None,
     stellar_diameters_lod=None,
     uniform_sky: SampledProfile | Image | None = None,
+    frame: Frame | None = None,
+    lod_scale: float | None = None,
 ) -> PerformanceCurves:
     """Tabulate one aperture rule on one axis.
 
@@ -2067,6 +2110,15 @@ def performance_curves(
     (that aperture averaged over position angle) or the
     deprecated ``azimuthal_ring_mean``; see :class:`PerformanceCurves`.
 
+    ``frame`` expresses the record in another lambda/D, such as a band centre
+    for images sampled at a reference wavelength. The measurement stays in the
+    off-axis images' lambda/D (``separations_lod`` and ``source_positions_lod``
+    are given there), the rule is stated in ``frame`` (a Circular radius is
+    measured at ``radius_lod / lod_scale``), and the host float64 tables are
+    converted before the record is fitted: lengths times ``lod_scale``, areas
+    times its square, densities divided by it. The tables are therefore cast
+    once, in the target frame.
+
     Args:
         offaxis: Function of a separation in lambda/D returning the off-axis source
             Image on the +x axis.
@@ -2084,8 +2136,14 @@ def performance_curves(
         stellar_diameters_lod: Increasing diameters in lambda/D of the stellar
             Image's frame, one per map of a diameter-axis ``stellar``; excludes
             ``stellar_diameter_lod``.
-        uniform_sky: Optional dimensionless uniform-sky Image or annular mean
-            profile in the off-axis Image's lambda/D frame.
+        uniform_sky: Optional dimensionless uniform-sky Image in the off-axis
+            Image's lambda/D frame, or annular mean profile in the record's
+            frame.
+        frame: Frame the record is expressed in; the off-axis Images' frame
+            when None.
+        lod_scale: Lambda/D of ``frame`` per lambda/D of the off-axis Images, a
+            host float; by default the ratio of the two frames' angular scales.
+            Only with ``frame``.
 
     Returns:
         The photometric record on the separation axis.
@@ -2108,6 +2166,8 @@ def performance_curves(
         stellar_diameter_lod=stellar_diameter_lod,
         stellar_diameters_lod=stellar_diameters_lod,
         uniform_sky=uniform_sky,
+        frame=frame,
+        lod_scale=lod_scale,
     )
 
 
@@ -2122,6 +2182,8 @@ def _performance_curves(
     stellar_diameter_lod=None,
     stellar_diameters_lod=None,
     uniform_sky: SampledProfile | Image | None = None,
+    frame=None,
+    lod_scale=None,
     oversample=CORE_OVERSAMPLE,
 ):
 
@@ -2181,6 +2243,11 @@ def _performance_curves(
         sf.reference_wavelength_nm
     )
     _require_host_photometry(images, stellars, locations)
+    scale = _frame_scale(pf, frame, lod_scale)
+    record_rule = rule
+    if scale is not None and isinstance(rule, Circular):
+        # The rule is stated in the record's lambda/D; measure it natively.
+        rule = replace(rule, radius_lod=rule.radius_lod / scale)
 
     def tabulate(images, stellars, locations):
         tau, area = [], []
@@ -2280,18 +2347,27 @@ def _performance_curves(
         # The record's axis is in lambda/D of its own (planet) frame.
         diameters = np.asarray(stellar_diameters_lod, dtype=float) / angular_ratio
     if isinstance(uniform_sky, Image):
-        uniform_sky = SampledProfile.from_uniform_sky(uniform_sky)
+        uniform_sky = SampledProfile.from_uniform_sky(
+            uniform_sky, frame=frame, lod_scale=scale
+        )
+    iwa, extent = _iwa(separations, tau), min(grid.shape) * grid.step / 2
+    if scale is not None:
+        # Convert the host float64 tables, so the record is cast once.
+        area_scale = scale**2
+        separations, iwa, extent = separations * scale, iwa * scale, extent * scale
+        diameters = None if diameters is None else diameters * scale
+        area, density = area * area_scale, density / area_scale
     return PerformanceCurves(
         separations,
-        grid.frame,
-        rule,
+        grid.frame if frame is None else frame,
+        record_rule,
         tau,
         area,
         leakage,
         density,
         contrast,
-        _iwa(separations, tau),
-        min(grid.shape) * grid.step / 2,
+        iwa,
+        extent,
         leakage_rule,
         diameters,
         throughput_variance=tau,

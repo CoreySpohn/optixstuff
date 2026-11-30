@@ -12,6 +12,7 @@ from conftest import GaussianTableCoronagraph, make_instrument, make_telescope
 from hwoutils import model_paths
 from hwoutils.constants import c, h, k_B
 from hwoutils.epoch import Epoch
+from hwoutils.leaves import as_float_leaf
 from hwoutils.provenance import StampMismatchError
 from hwoutils.testing import ulps
 
@@ -584,7 +585,8 @@ def test_t15_pupil_diameters_and_identifier(precision):
     two-ring segmented pupil with 1.65 m segments and no gap has circumscribed
     diameter 2 hypot(sqrt(3) n p / 2 + a, n p / 2) and inscribed diameter
     2 sqrt((sqrt(3) n p / 2 + a / 2)^2 + (sqrt(3) a / 2)^2) with a = 0.825,
-    p = sqrt(3) a. Basis: 16 float64 epsilons. The identifier is static,
+    p = sqrt(3) a. Basis: 16 epsilons of the diameter leaves' working
+    precision. The identifier is static,
     defaults to None and rejects an empty string.
     """
     simple = ox.SimplePupil(
@@ -600,13 +602,10 @@ def test_t15_pupil_diameters_and_identifier(precision):
     segmented = ox.SegmentedPupil(n_rings=n, segment_point_to_point_m=2 * a)
     circ = 2 * np.hypot(np.sqrt(3) * n * p / 2 + a, n * p / 2)
     insc = 2 * np.hypot(np.sqrt(3) * n * p / 2 + a / 2, np.sqrt(3) * a / 2)
+    rtol = 16 * np.finfo(jnp.result_type(segmented.diameter("circumscribed"))).eps
+    np.testing.assert_allclose(segmented.frame(500.0).diameter_m, circ, rtol=rtol)
     np.testing.assert_allclose(
-        segmented.frame(500.0).diameter_m, circ, rtol=16 * np.finfo(float).eps
-    )
-    np.testing.assert_allclose(
-        segmented.frame(500.0, "inscribed").diameter_m,
-        insc,
-        rtol=16 * np.finfo(float).eps,
+        segmented.frame(500.0, "inscribed").diameter_m, insc, rtol=rtol
     )
     assert simple.pupil_id == "p1"
     assert segmented.pupil_id is None
@@ -707,8 +706,10 @@ def test_t19_thermal_dtype_is_the_same_with_and_without_emission(precision):
 
     Exact dtype basis, asserted in each lane: float32 operands, and where x64 is
     available also float64 wavelengths and a float32 wavelength against a strong
-    float64 area (the mixed operands that decide the joint dtype). The host field
-    radius is computed eagerly as a float.
+    float64 area (the mixed operands that decide the joint dtype). The area is a
+    working-precision leaf of the pupil, so the joint dtype is that of the
+    wavelength and the stored area. The host field radius is computed eagerly
+    as a float.
     """
     cases = [(np.float32, AREA)]
     if precision == np.float64:
@@ -721,7 +722,8 @@ def test_t19_thermal_dtype_is_the_same_with_and_without_emission(precision):
         on = ox.Observatory(telescope, (_config("a", warm_emission=warm),)).select("a")
         zero = off.thermal_photon_rate_per_sr(wavelength)
         emitted = on.thermal_photon_rate_per_sr(wavelength)
-        assert zero.dtype == emitted.dtype == jnp.result_type(wavelength, area, 1.0)
+        stored = telescope.pupil.collecting_area_m2
+        assert zero.dtype == emitted.dtype == jnp.result_type(wavelength, stored, 1.0)
     assert isinstance(off.spectral_field_lod(Band(450.0, 550.0)), float)
 
 
@@ -928,7 +930,7 @@ def test_a_leaf_added_to_a_detector_subclass_lies_under_a_read():
             self.extra = extra
 
     detector = ExtraDetector(
-        extra=jnp.array(0.5), pixel_scale_arcsec=0.01, shape=(64, 96)
+        extra=as_float_leaf(0.5), pixel_scale_arcsec=0.01, shape=(64, 96)
     )
     observatory = ox.Observatory(
         ox.Telescope(_pupil()), (_config("a", detector=detector),)

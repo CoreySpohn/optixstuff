@@ -25,7 +25,7 @@ class TestSegmentedPupil:
 
     @pytest.mark.parametrize("n", [0, 1, 2, 3])
     def test_scalar_interface(self, n):
-        """16 float64 eps: vertex radius, scalloped inradius, six triangle areas."""
+        """16 working-precision eps for the diameters and the area (leaves)."""
         p = _pupil(n)
         a, g = 0.825, 0.012
         pitch = np.sqrt(3) * a + g
@@ -39,14 +39,17 @@ class TestSegmentedPupil:
                 np.sqrt(3) * a / 2 if n % 2 == 0 else 0,
             )
         )
+        diameters = [p.diameter("circumscribed"), p.diameter("inscribed")]
         np.testing.assert_allclose(
-            [
-                p.diameter("circumscribed"),
-                p.diameter("inscribed"),
-                p.collecting_area_m2,
-            ],
-            [circ, insc, (1 + 3 * n * (n + 1)) * 6 * np.sqrt(3) / 4 * a * a],
-            rtol=16 * np.finfo(float).eps,
+            diameters,
+            [circ, insc],
+            rtol=16 * np.finfo(jnp.result_type(*diameters)).eps,
+        )
+        # The area is a leaf in the working precision.
+        np.testing.assert_allclose(
+            p.collecting_area_m2,
+            (1 + 3 * n * (n + 1)) * 6 * np.sqrt(3) / 4 * a * a,
+            rtol=16 * np.finfo(p.collecting_area_m2.dtype).eps,
         )
 
     def test_segments_fit_within_diameter(self):

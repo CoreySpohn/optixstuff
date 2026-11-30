@@ -223,7 +223,7 @@ def mismatches(measurement):
         "quantity": dict(quantity="photons"),
         "measure": dict(measure=Measure.intensive()),
         "reconstruction": dict(reconstruction="nearest"),
-        "dtype": dict(data=image.data.astype(jnp.float16)),
+        "dtype": dict(data=image.data.astype(jnp.int32)),
     }
     by_exposure = {
         "bands": dict(bands=exposure.bands[::-1]),

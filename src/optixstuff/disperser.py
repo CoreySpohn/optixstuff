@@ -11,6 +11,7 @@ import abc
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.leaves import as_float_leaf
 from jax import Array
 
 from optixstuff.optical_elements import AbstractOpticalElement, ConstantThroughput
@@ -119,20 +120,20 @@ class LensletDisperser(AbstractDisperser):
         psflet_pack_path: Path to a frozen PSFlet template pack, or None.
     """
 
-    pitch_m: float
-    pixsize_m: float
-    angle_rad: float
-    lam_ref_nm: float
-    pix_per_reselt: float
-    dispersion_coeffs: Array = eqx.field(converter=jnp.asarray)
-    psflet_params: Array = eqx.field(converter=jnp.asarray)
-    psflet_ref_nm: float
+    pitch_m: Array = eqx.field(converter=as_float_leaf)
+    pixsize_m: Array = eqx.field(converter=as_float_leaf)
+    angle_rad: Array = eqx.field(converter=as_float_leaf)
+    lam_ref_nm: Array = eqx.field(converter=as_float_leaf)
+    pix_per_reselt: Array = eqx.field(converter=as_float_leaf)
+    dispersion_coeffs: Array = eqx.field(converter=as_float_leaf)
+    psflet_params: Array = eqx.field(converter=as_float_leaf)
+    psflet_ref_nm: Array = eqx.field(converter=as_float_leaf)
     grid_kind: str = eqx.field(static=True)
     n_lenslets: int = eqx.field(static=True)
     psflet_kind: str = eqx.field(static=True)
     detector_shape: tuple[int, int] = eqx.field(static=True)
     throughput_element: AbstractOpticalElement = ConstantThroughput(1.0)
-    sky_pitch_arcsec: float | None = None
+    sky_pitch_arcsec: float | None = eqx.field(static=True, default=None)
     psflet_pack_path: str | None = eqx.field(static=True, default=None)
 
     def spectral_breaks_nm(self) -> np.ndarray:

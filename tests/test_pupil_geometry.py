@@ -2,6 +2,7 @@
 
 import inspect
 
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
@@ -19,7 +20,7 @@ def concrete_subclasses(base):
 
 @pytest.mark.parametrize("cls", concrete_subclasses(AbstractPupil))
 def test_pupil_contract(cls):
-    """Floating-point: 16 float64 eps for hex distances and six triangle areas."""
+    """Floating-point: 16 working-precision eps for hex distances and areas."""
     if cls is SimplePupil:
         pupil = cls(
             circumscribed_diameter_m=6.0,
@@ -38,14 +39,17 @@ def test_pupil_contract(cls):
         expected = (circ, insc, area)
     else:
         pytest.fail(f"Add a primitive fixture for {cls.__name__}")
+    diameters = [pupil.diameter("circumscribed"), pupil.diameter("inscribed")]
     np.testing.assert_allclose(
-        [
-            pupil.diameter("circumscribed"),
-            pupil.diameter("inscribed"),
-            pupil.collecting_area_m2,
-        ],
-        expected,
-        rtol=16 * np.finfo(float).eps,
+        diameters,
+        expected[:2],
+        rtol=16 * np.finfo(jnp.result_type(*diameters)).eps,
+    )
+    # The area is a leaf in the working precision.
+    np.testing.assert_allclose(
+        pupil.collecting_area_m2,
+        expected[2],
+        rtol=16 * np.finfo(pupil.collecting_area_m2.dtype).eps,
     )
     assert pupil.diameter("inscribed") < pupil.diameter("circumscribed")
     with pytest.raises(ValueError, match="convention"):
