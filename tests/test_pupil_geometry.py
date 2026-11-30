@@ -1,5 +1,6 @@
 """Pupil geometry from independent dimensions and header metadata."""
 
+import dataclasses
 import inspect
 
 import equinox as eqx
@@ -80,7 +81,9 @@ def test_frame_takes_the_float64_construction_diameter(cls):
     pupil narrowed to float32 gives the identical Frame, and its diameter is
     within 4 float64 ULPs of the truth (the float32 rounding of the leaf is
     about 1e-8 relative, ten million times larger). A leaf replaced with
-    ``eqx.tree_at`` is a new diameter, and the frame follows it.
+    ``eqx.tree_at`` is a new diameter, and the frame follows it. A pupil
+    rebuilt with ``dataclasses.replace`` keeps the frame, and a batched pupil
+    still builds.
     """
     from hwoutils.leaves import canonical
 
@@ -110,6 +113,16 @@ def test_frame_takes_the_float64_construction_diameter(cls):
         )
     moved = eqx.tree_at(lambda p: p.circumscribed_diameter_m, pupil, as_float_leaf(8.0))
     assert moved.frame(500.0).diameter_m == 8.0
+    if cls is SimplePupil:
+        # A rebuilt pupil keeps the float64 diameters of the one it copies.
+        rebuilt = dataclasses.replace(narrowed, pupil_id="design-a")
+        assert rebuilt.frame(500.0) == pupil.frame(500.0)
+        # A batched pupil (for vmap) keeps no host copy and still builds.
+        batched = cls(
+            circumscribed_diameter_m=jnp.full(2, 7.2),
+            collecting_area_m2=jnp.full(2, 30.0),
+        )
+        assert jax.vmap(lambda p: p.collecting_area_m2)(batched).shape == (2,)
 
 
 @pytest.mark.parametrize("offset", [-1e-9, 1e-9])

@@ -113,6 +113,7 @@ class SimplePupil(AbstractPupil):
         collecting_area_m2,
         inscribed_diameter_m=None,
         pupil_id=None,
+        _host_diameters_m=None,
     ):
         """Store both diameter conventions and the independently measured area.
 
@@ -123,6 +124,8 @@ class SimplePupil(AbstractPupil):
                 circumscribed diameter.
             pupil_id: Identifier of the declared prescription, a non-empty
                 string, or None for unknown.
+            _host_diameters_m: Float64 diameters carried through
+                ``dataclasses.replace``; leave None.
         """
         self.pupil_id = _check_pupil_id(pupil_id)
         self.circumscribed_diameter_m = circumscribed_diameter_m
@@ -137,6 +140,7 @@ class SimplePupil(AbstractPupil):
             circumscribed_diameter_m
             if inscribed_diameter_m is None
             else inscribed_diameter_m,
+            carried=_host_diameters_m,
         )
 
     def _host_diameter(self, convention):
@@ -198,11 +202,18 @@ class SimplePupil(AbstractPupil):
         )
 
 
-def _host_values(*values):
-    """Concrete scalars as host float64 values, or None if any is traced."""
-    if any(is_traced(v) for v in values):
+def _host_values(*values, carried=None):
+    """Concrete scalars as host float64 values, or None for traced or batched ones.
+
+    ``carried`` holds float64 values a rebuilt pupil (``dataclasses.replace``)
+    passes back; each is kept where its value still rounds to the input.
+    """
+    if any(is_traced(v) or np.ndim(v) != 0 for v in values):
         return None
-    return tuple(float(np.asarray(v, dtype=np.float64)) for v in values)
+    carried = (None,) * len(values) if carried is None else carried
+    return tuple(
+        _construction_value(v, c) for v, c in zip(values, carried, strict=True)
+    )
 
 
 def _construction_value(leaf, host):
