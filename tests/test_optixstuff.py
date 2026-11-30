@@ -41,7 +41,7 @@ class TestSimplePupil:
 
 class TestConstantThroughputElement:
     def test_get_throughput(self, throughput_element):
-        assert throughput_element.get_throughput(500.0) == pytest.approx(0.8)
+        assert float(throughput_element.get_throughput(500.0)) == pytest.approx(0.8)
 
     def test_wavelength_independent(self, throughput_element):
         t1 = throughput_element.get_throughput(400.0)
@@ -189,13 +189,13 @@ class TestInstrument:
     def test_system_throughput_single_element(self, simple_pupil, simple_detector):
         el = ox.ConstantThroughput(throughput=0.7)
         path = _select(simple_pupil, simple_detector, (el,))
-        assert path.system_throughput(500.0) == pytest.approx(0.7)
+        assert float(path.system_throughput(500.0)) == pytest.approx(0.7)
 
     def test_system_throughput_two_elements(self, simple_pupil, simple_detector):
         el1 = ox.ConstantThroughput(throughput=0.8)
         el2 = ox.ConstantThroughput(throughput=0.9)
         path = _select(simple_pupil, simple_detector, (el1, el2))
-        assert path.system_throughput(500.0) == pytest.approx(0.72)
+        assert float(path.system_throughput(500.0)) == pytest.approx(0.72)
 
 
 @pytest.mark.parametrize(
@@ -229,7 +229,8 @@ def test_pointing_detector_pixel_sign(
             east_pixels * scale_arcsec, north_pixels * scale_arcsec, parity=-1
         )
     )(pointing)
-    assert grid.unit_to_pixel(x, y) == pytest.approx((cx + dx, cy + dy))
+    pixel = tuple(float(v) for v in grid.unit_to_pixel(x, y))
+    assert pixel == pytest.approx((cx + dx, cy + dy))
 
 
 def test_pointing_float_leaves(precision):

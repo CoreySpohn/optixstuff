@@ -119,10 +119,14 @@ def test_segmented_amplitude_area_matches_the_hexagon_area_formula(n_rings):
     )
     lit = float(np.asarray(pupil.amplitude(grid)).sum())
     sampled_area = lit * (grid.step * pupil.circumscribed_diameter_m) ** 2
-    assert sampled_area == pytest.approx(pupil.collecting_area_m2, rel=2e-2)
+    assert float(sampled_area) == pytest.approx(
+        float(pupil.collecting_area_m2), rel=2e-2
+    )
     closed = SegmentedPupil(n_rings=n_rings, segment_point_to_point_m=1.0)
     closed_area = (
         float(np.asarray(closed.amplitude(grid)).sum())
         * (grid.step * closed.circumscribed_diameter_m) ** 2
     )
-    assert closed_area == pytest.approx(closed.collecting_area_m2, rel=2e-2)
+    assert float(closed_area) == pytest.approx(
+        float(closed.collecting_area_m2), rel=2e-2
+    )
