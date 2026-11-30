@@ -341,8 +341,9 @@ def test_t7_curve_only_configuration():
 def test_t8_frame_mismatch_names_the_configuration():
     """Fails if a coronagraph frame 1 percent off the pupil is accepted.
 
-    Contract test, exact. A traced diameter is skipped: the same build under
-    ``jit`` with a traced pupil diameter does not raise.
+    Contract test, exact. The diameter is a static host value, so the check is
+    never skipped: the same build under ``jit`` with a traced collecting area
+    raises at trace time as well.
     """
     coronagraph = GaussianTableCoronagraph(diameter_m=6.06)
     with pytest.raises(ValueError, match="instrument 'imager' coronagraph"):
@@ -351,16 +352,15 @@ def test_t8_frame_mismatch_names_the_configuration():
         )
 
     @jax.jit
-    def traced(diameter):
-        pupil = ox.SimplePupil(
-            circumscribed_diameter_m=diameter, collecting_area_m2=AREA
-        )
+    def traced(area):
+        pupil = ox.SimplePupil(circumscribed_diameter_m=6.0, collecting_area_m2=area)
         observatory = ox.Observatory(
             ox.Telescope(pupil), (_config("imager", coronagraph=coronagraph),)
         )
         return observatory.select("imager").effective_area_m2(550.0)
 
-    assert float(traced(jnp.asarray(6.0))) == AREA
+    with pytest.raises(ValueError, match="instrument 'imager' coronagraph"):
+        traced(jnp.asarray(AREA))
 
 
 @vv.case("observatory", "code-verification")

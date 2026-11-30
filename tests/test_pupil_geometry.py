@@ -58,13 +58,10 @@ def test_pupil_contract(cls):
     assert pupil.diameter("inscribed") < pupil.diameter("circumscribed")
     with pytest.raises(ValueError, match="convention"):
         pupil.diameter("effective")
-    # The frame holds the float64 diameter; the leaf is it at working precision.
-    leaf = pupil.diameter("circumscribed")
-    assert np.asarray(pupil.frame(500.0).diameter_m, dtype=leaf.dtype) == leaf
+    assert pupil.frame(500.0).diameter_m == pupil.diameter("circumscribed")
     assert pupil.pupil_id is None
     frame = pupil.frame(500.0, "inscribed")
-    leaf = pupil.diameter("inscribed")
-    assert np.asarray(frame.diameter_m, dtype=leaf.dtype) == leaf
+    assert frame.diameter_m == pupil.diameter("inscribed")
     assert frame.diameter_convention == "inscribed"
     for name in ("diameter_m", "area_m2"):
         assert not hasattr(pupil, name)
@@ -72,18 +69,19 @@ def test_pupil_contract(cls):
 
 @pytest.mark.parametrize("cls", [SimplePupil, SegmentedPupil])
 def test_frame_takes_the_float64_construction_diameter(cls):
-    """Fails if a pupil builds its static Frame from a working-precision leaf.
+    """Fails if a pupil diameter is a leaf or its Frame depends on the precision.
 
     Truth: the float64 diameters of the construction inputs, none of which is
     a float32 number (SimplePupil: the inputs 7.2 m and 6.1 m; SegmentedPupil:
-    the closed-form ring diameters evaluated here in float64). Basis: the Frame
-    is a static host value and must not depend on the leaf precision, so the
-    pupil narrowed to float32 gives the identical Frame, and its diameter is
-    within 4 float64 ULPs of the truth (the float32 rounding of the leaf is
-    about 1e-8 relative, ten million times larger). A leaf replaced with
-    ``eqx.tree_at`` is a new diameter, and the frame follows it. A pupil
-    rebuilt with ``dataclasses.replace`` keeps the frame, and a batched pupil
-    still builds.
+    the closed-form ring diameters evaluated here in float64). Basis:
+    floating-point, the frame diameter is within 4 float64 ULPs of the truth,
+    while the float32 rounding of a diameter is about 1e-8 relative, ten
+    million times larger, so a diameter stored as a working-precision leaf
+    fails in the float32 lane. The diameters are static host floats and the
+    collecting area is the only leaf, so narrowing the pupil to float32 leaves
+    the Frame identical. A SimplePupil rebuilt with ``dataclasses.replace`` at
+    8.3 m, also not a float32 number, has a frame of exactly 8.3 m in both
+    lanes.
     """
     from hwoutils.leaves import canonical
 
@@ -104,47 +102,122 @@ def test_frame_takes_the_float64_construction_diameter(cls):
             "inscribed": 2
             * np.hypot(np.sqrt(3) * n * pitch / 2 + a / 2, np.sqrt(3) * a / 2),
         }
+    leaves = jax.tree.leaves(pupil)
+    assert len(leaves) == 1 and leaves[0] is pupil.collecting_area_m2
     narrowed = canonical(pupil, precision="float32")
     for convention, diameter in truth.items():
+        assert type(pupil.diameter(convention)) is float
         frame = pupil.frame(500.0, convention)
         assert narrowed.frame(500.0, convention) == frame
         np.testing.assert_array_max_ulp(
             np.float64(frame.diameter_m), np.float64(diameter), maxulp=4
         )
-    moved = eqx.tree_at(lambda p: p.circumscribed_diameter_m, pupil, as_float_leaf(8.0))
-    assert moved.frame(500.0).diameter_m == 8.0
     if cls is SimplePupil:
-        # A rebuilt pupil keeps the float64 diameters of the one it copies.
-        rebuilt = dataclasses.replace(narrowed, pupil_id="design-a")
-        assert rebuilt.frame(500.0) == pupil.frame(500.0)
-        # A batched pupil (for vmap) keeps no host copy and still builds.
-        batched = cls(
+        rebuilt = dataclasses.replace(narrowed, circumscribed_diameter_m=8.3)
+        assert rebuilt.frame(500.0).diameter_m == 8.3
+
+
+def test_a_traced_or_array_diameter_is_refused_and_the_area_batches():
+    """Fails if a pupil takes a diameter it cannot hold as a static host float.
+
+    Truth: the structural contract. A diameter, segment size or gap built
+    under ``jax.jit`` is a tracer and raises TypeError at construction; an
+    array diameter raises ValueError; both messages name the collecting area as
+    the quantity to batch. A pupil with a scalar diameter and an array area
+    builds, and ``jax.vmap`` over it returns the areas. Exact: refusals and an
+    identity map.
+    """
+    with pytest.raises(TypeError, match="collecting_area_m2"):
+        jax.jit(
+            lambda d: SimplePupil(circumscribed_diameter_m=d, collecting_area_m2=30.0)
+        )(7.2)
+    with pytest.raises(TypeError, match="segment_gap_m"):
+        jax.jit(
+            lambda g: SegmentedPupil(
+                n_rings=1, segment_point_to_point_m=1.0, segment_gap_m=g
+            )
+        )(0.01)
+    with pytest.raises(ValueError, match="collecting_area_m2"):
+        SimplePupil(
             circumscribed_diameter_m=jnp.full(2, 7.2),
             collecting_area_m2=jnp.full(2, 30.0),
         )
-        assert jax.vmap(lambda p: p.collecting_area_m2)(batched).shape == (2,)
+    batched = SimplePupil(
+        circumscribed_diameter_m=7.2, collecting_area_m2=jnp.asarray([30.0, 31.0])
+    )
+    areas = jax.vmap(lambda p: p.collecting_area_m2)(batched)
+    np.testing.assert_array_equal(areas, batched.collecting_area_m2)
+
+
+def test_pupils_of_one_diameter_share_a_compiled_program():
+    """Fails if a new collecting area retraces, or a new diameter does not.
+
+    Truth: the count of Python traces of one ``eqx.filter_jit`` function built
+    inside the test. The area is a leaf, so two pupils of one diameter and
+    different areas trace once; the diameter is static, so a third pupil of
+    another diameter traces again. Exact counts, as deltas within the test.
+    """
+    traces = []
+
+    @eqx.filter_jit
+    def area_per_diameter(pupil):
+        traces.append(None)
+        return pupil.collecting_area_m2 / pupil.diameter("circumscribed")
+
+    first = SimplePupil(circumscribed_diameter_m=7.2, collecting_area_m2=30.0)
+    area_per_diameter(first)
+    area_per_diameter(dataclasses.replace(first, collecting_area_m2=31.0))
+    assert len(traces) == 1
+    area_per_diameter(dataclasses.replace(first, circumscribed_diameter_m=8.3))
+    assert len(traces) == 2
+
+
+def _hexagon_edge(edge):
+    """Pupil, edge height in meters, circumscribed diameter and covered side.
+
+    ``single``: one flat-top hexagon of half-size a = 0.825 m on the axis, top
+    edge at y = sqrt(3) a / 2, covered below. ``ring``: one ring with a = 0.75 m
+    and a gap of 0.3 m; the outer segment above the axis is centered at
+    y = p = sqrt(3) a + gap and its lower edge at y = p - sqrt(3) a / 2, covered
+    above. Every value is the closed form evaluated here in float64.
+    """
+    if edge == "single":
+        a = 0.825
+        pupil = SegmentedPupil(n_rings=0, segment_point_to_point_m=2 * a)
+        return pupil, np.sqrt(3) / 2 * a, 2 * a, -1
+    a, gap = 0.75, 0.3
+    pupil = SegmentedPupil(n_rings=1, segment_point_to_point_m=2 * a, segment_gap_m=gap)
+    pitch = np.sqrt(3) * a + gap
+    circumscribed = 2 * np.hypot(np.sqrt(3) * pitch / 2 + a, pitch / 2)
+    return pupil, pitch - np.sqrt(3) / 2 * a, circumscribed, 1
 
 
 @pytest.mark.parametrize("offset", [-1e-9, 1e-9])
-def test_segment_edge_is_decided_in_float64(offset):
-    """Fails if the segment mask is decided in float32 arithmetic.
+@pytest.mark.parametrize("edge", ["single", "ring"])
+def test_segment_edge_is_decided_in_float64(edge, offset):
+    """Fails if the segment mask is decided in float32 arithmetic or geometry.
 
-    Truth: one flat-top hexagon of half-size a = 0.825 m centred on the axis
-    has its top edge at y = sqrt(3) a / 2. A pixel centre is placed a relative
-    1e-9 inside or outside that edge, far beyond float64 roundoff (1e-16) and
-    well inside float32 rounding (6e-8), where float32 arithmetic puts the
-    outer pixel inside. Basis: exact, the mask is 0 or 1, in both precisions,
-    since the coverage is decided on the host from the float64 geometry.
+    Truth: the closed-form edge heights of ``_hexagon_edge``. A pixel center
+    is placed a relative 1e-9 inside or outside the edge, far beyond float64
+    roundoff (1e-16) and well inside float32 rounding (6e-8), where float32
+    arithmetic in the comparisons puts the outer pixel inside. The ring case
+    has a gap of 0.2 segment sizes, so its edge height and the circumscribed
+    scale of the grid depend on size and gap with different weights: a size
+    and gap rounded to float32 before the geometry (0.3 m is not a float32
+    number) move the edge by about 7e-9 relative to the grid, and the mask
+    flips. The single hexagon has D = 2a and does not see that rounding.
+    Basis: exact, the mask is 0 or 1, in both precisions.
     """
     from optixstuff.grids import PixelGrid
 
-    a = 0.825
-    pupil = SegmentedPupil(n_rings=0, segment_point_to_point_m=2 * a)
-    # Row 1 of the grid lies at y = step * D_circ, with D_circ = 2 a for n = 0.
-    step = np.sqrt(3) / 2 * a * (1 + offset) / (2 * a)
+    pupil, height, circumscribed, covered = _hexagon_edge(edge)
+    # Row 0 is the axis, inside the center segment; row 1 lies at
+    # y = step * D_circ, a relative ``offset`` from the edge.
+    step = height * (1 + offset) / circumscribed
     grid = PixelGrid.regular((2, 1), step, "pupil_diameter", center=(0.0, 0.0))
     amplitude = np.asarray(pupil.amplitude(grid))
-    np.testing.assert_array_equal(amplitude[:, 0], [1.0, 1.0 if offset < 0 else 0.0])
+    expected = 1.0 if np.sign(offset) == covered else 0.0
+    np.testing.assert_array_equal(amplitude[:, 0], [1.0, expected])
 
 
 def test_sampled_amplitude_of_a_simple_pupil_is_the_lattice_disk():

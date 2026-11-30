@@ -5,7 +5,6 @@ import math
 from math import sqrt
 
 import equinox as eqx
-import jax
 import jax.numpy as jnp
 import numpy as np
 from equinox import AbstractVar
@@ -16,7 +15,12 @@ from optixstuff.grids import Frame
 
 
 class AbstractPupil(eqx.Module):
-    """Aperture geometry in metres, independent of its optical consumers.
+    """Aperture geometry in meters, independent of its optical consumers.
+
+    The diameters are structural: host floats in float64 that set the static
+    lambda/D ``Frame`` and the sampled aperture, fixed at construction. The
+    collecting area is the pupil's leaf, the quantity a batch, a gradient or a
+    fit moves. To change a diameter, rebuild the pupil.
 
     The pupil also names the calibrated prescription it stands for, when it
     declares one: ``pupil_id`` is a short identifier or ``None`` for unknown.
@@ -24,43 +28,26 @@ class AbstractPupil(eqx.Module):
     with this pupil.
 
     Attributes:
-        collecting_area_m2: Collecting area in square meters.
+        collecting_area_m2: Collecting area in square meters, a leaf.
         pupil_id: Identifier of the declared prescription, or None.
     """
 
-    collecting_area_m2: AbstractVar[float]
+    collecting_area_m2: AbstractVar[Array]
     pupil_id: str | None = eqx.field(default=None, static=True, kw_only=True)
 
     @abc.abstractmethod
     def diameter(self, convention: str) -> float:
-        """Return metres for static 'circumscribed' or 'inscribed'; else raise.
+        """Return the diameter under 'circumscribed' or 'inscribed'; else raise.
 
         Args:
             convention: ``"circumscribed"`` or ``"inscribed"``.
 
         Returns:
-            Diameter in meters under that convention.
+            Diameter in meters under that convention, a host float.
         """
-
-    def _host_diameter(self, convention: str) -> float:
-        """Diameter in metres as a host float64, for static geometry.
-
-        Pupils that keep their float64 construction values override this, so a
-        static value built from it does not depend on the leaf precision.
-
-        Args:
-            convention: ``"circumscribed"`` or ``"inscribed"``.
-
-        Returns:
-            Diameter in meters under that convention.
-        """
-        return float(self.diameter(convention))
 
     def frame(self, reference_wavelength_nm, convention="circumscribed") -> Frame:
         """Build static lambda/D geometry from this pupil's declared diameter.
-
-        The frame takes the float64 diameter the pupil was built from, so it is
-        the same Frame whether the diameter leaves are float32 or float64.
 
         Args:
             reference_wavelength_nm: Reference wavelength in nm of the lambda/D scale.
@@ -69,9 +56,7 @@ class AbstractPupil(eqx.Module):
         Returns:
             The Frame carrying the diameter under that convention.
         """
-        return Frame(
-            reference_wavelength_nm, self._host_diameter(convention), convention
-        )
+        return Frame(reference_wavelength_nm, self.diameter(convention), convention)
 
     def amplitude(self, grid):
         """Sampled transmission amplitude of the aperture on a pupil grid.
@@ -91,20 +76,24 @@ class AbstractPupil(eqx.Module):
 class SimplePupil(AbstractPupil):
     """An aperture with independently supplied diameters and collecting area.
 
-    All dimensions are metres. For a filled circular aperture only, the
+    All dimensions are meters. For a filled circular aperture only, the
     inscribed diameter may be omitted and defaults to the circumscribed one.
     Area is supplied independently; it never determines either diameter.
 
+    The diameters are static host floats in float64, so the frame and the
+    sampled disk are the same at either leaf precision, and two pupils of one
+    diameter share a compiled program. A traced or array diameter is refused;
+    the collecting area is the only leaf and may be batched or freed.
+
     Attributes:
-        circumscribed_diameter_m: Circumscribed diameter in meters.
-        inscribed_diameter_m: Inscribed diameter in meters.
-        collecting_area_m2: Collecting area in square meters.
+        circumscribed_diameter_m: Circumscribed diameter in meters, a host float.
+        inscribed_diameter_m: Inscribed diameter in meters, a host float.
+        collecting_area_m2: Collecting area in square meters, a leaf.
     """
 
-    circumscribed_diameter_m: Array = eqx.field(converter=as_float_leaf)
-    inscribed_diameter_m: Array = eqx.field(converter=as_float_leaf)
+    circumscribed_diameter_m: float = eqx.field(static=True)
+    inscribed_diameter_m: float = eqx.field(static=True)
     collecting_area_m2: Array = eqx.field(converter=as_float_leaf)
-    _host_diameters_m: tuple | None = eqx.field(static=True, repr=False)
 
     def __init__(
         self,
@@ -113,58 +102,48 @@ class SimplePupil(AbstractPupil):
         collecting_area_m2,
         inscribed_diameter_m=None,
         pupil_id=None,
-        _host_diameters_m=None,
     ):
         """Store both diameter conventions and the independently measured area.
 
         Args:
-            circumscribed_diameter_m: Circumscribed diameter in meters.
+            circumscribed_diameter_m: Circumscribed diameter in meters, a
+                concrete positive scalar.
             collecting_area_m2: Collecting area in square meters.
-            inscribed_diameter_m: Inscribed diameter in meters; defaults to the
-                circumscribed diameter.
+            inscribed_diameter_m: Inscribed diameter in meters, a concrete
+                positive scalar; defaults to the circumscribed diameter.
             pupil_id: Identifier of the declared prescription, a non-empty
                 string, or None for unknown.
-            _host_diameters_m: Float64 diameters carried through
-                ``dataclasses.replace``; leave None.
+
+        Raises:
+            TypeError: If a diameter is traced.
+            ValueError: If a diameter is not a finite positive scalar.
         """
         self.pupil_id = _check_pupil_id(pupil_id)
-        self.circumscribed_diameter_m = circumscribed_diameter_m
-        self.inscribed_diameter_m = (
-            circumscribed_diameter_m
-            if inscribed_diameter_m is None
-            else inscribed_diameter_m
+        circumscribed = _structural_length(
+            "circumscribed_diameter_m", circumscribed_diameter_m
         )
+        inscribed = (
+            circumscribed
+            if inscribed_diameter_m is None
+            else _structural_length("inscribed_diameter_m", inscribed_diameter_m)
+        )
+        if circumscribed <= 0 or inscribed <= 0:
+            raise ValueError(
+                f"pupil diameters must be positive, got {circumscribed} m "
+                f"circumscribed and {inscribed} m inscribed"
+            )
+        self.circumscribed_diameter_m = circumscribed
+        self.inscribed_diameter_m = inscribed
         self.collecting_area_m2 = collecting_area_m2
-        self._host_diameters_m = _host_values(
-            circumscribed_diameter_m,
-            circumscribed_diameter_m
-            if inscribed_diameter_m is None
-            else inscribed_diameter_m,
-            carried=_host_diameters_m,
-        )
-
-    def _host_diameter(self, convention):
-        """The float64 construction diameter while its leaf still holds it.
-
-        Args:
-            convention: ``"circumscribed"`` or ``"inscribed"``.
-
-        Returns:
-            Diameter in meters under that convention.
-        """
-        leaf = self.diameter(convention)
-        host = self._host_diameters_m
-        index = 0 if convention == "circumscribed" else 1
-        return _construction_value(leaf, None if host is None else host[index])
 
     def diameter(self, convention):
-        """Return the explicitly selected diameter in metres.
+        """Return the explicitly selected diameter in meters.
 
         Args:
             convention: ``"circumscribed"`` or ``"inscribed"``.
 
         Returns:
-            Diameter in meters under that convention.
+            Diameter in meters under that convention, a host float.
         """
         if convention == "circumscribed":
             return self.circumscribed_diameter_m
@@ -176,18 +155,18 @@ class SimplePupil(AbstractPupil):
         """Filled circular aperture sampled on a pupil grid.
 
         Args:
-            grid: Centred pupil-plane ``PixelGrid`` in units of the pupil diameter;
-                the disk has radius 0.5 in those units.
+            grid: Centered pupil-plane ``PixelGrid`` in units of the pupil
+                diameter; the disk has radius 0.5 in those units.
 
         Returns:
-            Array of shape ``grid.shape`` at the precision of the pupil's
-            leaves, 1 on and inside the disk, 0 outside. It is sampled on the
+            Array of shape ``grid.shape`` at the precision of the collecting
+            area, 1 on and inside the disk, 0 outside. It is sampled on the
             host, so ``grid`` must be concrete.
         """
         x = (np.arange(grid.shape[1]) - grid.center_x) * grid.step
         y = (np.arange(grid.shape[0]) - grid.center_y) * grid.step
         inside = x[None, :] ** 2 + y[:, None] ** 2 <= 0.25
-        return jnp.asarray(inside, dtype=self.circumscribed_diameter_m.dtype)
+        return jnp.asarray(inside, dtype=self.collecting_area_m2.dtype)
 
     def __repr__(self):
         """Summarize the two diameter conventions and collecting area.
@@ -202,35 +181,36 @@ class SimplePupil(AbstractPupil):
         )
 
 
-def _host_values(*values, carried=None):
-    """Concrete scalars as host float64 values, or None for traced or batched ones.
+def _structural_length(name, value):
+    """A structural pupil length as a host float64, refusing a traced or array value.
 
-    ``carried`` holds float64 values a rebuilt pupil (``dataclasses.replace``)
-    passes back; each is kept where its value still rounds to the input.
+    Args:
+        name: Field name, for the message.
+        value: The supplied length in meters.
+
+    Returns:
+        The length as a Python float.
+
+    Raises:
+        TypeError: If ``value`` is traced.
+        ValueError: If ``value`` is not a finite scalar.
     """
-    if any(is_traced(v) or np.ndim(v) != 0 for v in values):
-        return None
-    carried = (None,) * len(values) if carried is None else carried
-    return tuple(
-        _construction_value(v, c) for v, c in zip(values, carried, strict=True)
+    remedy = (
+        f"{name} is structural: it sets the static lambda/D frame and the "
+        "sampled aperture, so it is a concrete scalar fixed at construction. "
+        "Rebuild the pupil to change it, and batch, differentiate or fit the "
+        "collecting area (collecting_area_m2), the pupil's leaf"
     )
-
-
-def _construction_value(leaf, host):
-    """A host float64 value of ``leaf``: its construction value when unchanged.
-
-    A float32 leaf holds its float64 input rounded, so static geometry built
-    from the leaf would depend on the precision. While the leaf still equals
-    the construction value cast to its dtype, that value is returned; a leaf
-    replaced since (``eqx.tree_at``) is returned as its own value, and a traced
-    leaf raises when it is converted.
-    """
-    if host is None or is_traced(leaf):
-        return float(leaf)
-    value = np.asarray(leaf)
-    if np.asarray(host, dtype=value.dtype) == value:
-        return host
-    return float(value)
+    if is_traced(value):
+        raise TypeError(f"{name} must be concrete, not traced. {remedy}")
+    if np.ndim(value) != 0:
+        raise ValueError(
+            f"{name} must be a scalar, got shape {np.shape(value)}. {remedy}"
+        )
+    length = float(value)
+    if not math.isfinite(length):
+        raise ValueError(f"{name} must be finite, got {length}")
+    return length
 
 
 def _check_pupil_id(pupil_id):
@@ -259,7 +239,7 @@ def _segmented_diameters(n_rings, segment_point_to_point_m, segment_gap_m):
 
 
 def _hex_axial_coords(n_rings):
-    """Axial centres of a complete hexagonal layout, centre first."""
+    """Axial centers of a complete hexagonal layout, center first."""
     return [(0, 0)] + [
         (q, r)
         for q in range(-n_rings, n_rings + 1)
@@ -269,12 +249,12 @@ def _hex_axial_coords(n_rings):
 
 
 class SegmentedPupil(AbstractPupil):
-    """Complete rings of flat-top hexagons, including the centre segment.
+    """Complete rings of flat-top hexagons, including the center segment.
 
     Write a=segment_point_to_point_m/2, p=sqrt(3)*a+gap and n=n_rings.
-    The outer-ring centre at (sqrt(3)*n*p/2, n*p/2) plus vertex (a,0)
+    The outer-ring center at (sqrt(3)*n*p/2, n*p/2) plus vertex (a,0)
     has the maximum radius: D_circ=2*hypot(sqrt(3)*n*p/2+a,n*p/2).
-    D_insc is the largest centred circle inside the scalloped outer outline,
+    D_insc is the largest centered circle inside the scalloped outer outline,
     bridging gaps at the perimeter and ignoring internal segment gaps. For
     n>0 its nearest reentrant vertices have x=sqrt(3)*n*p/2+a/2;
     odd rings have a gap bridge at y=0, even rings have a vertex at
@@ -283,26 +263,32 @@ class SegmentedPupil(AbstractPupil):
     Area=(1+3*n*(n+1))*6*(sqrt(3)/4)*a**2, the sum of six equilateral
     triangles per segment. Gaps alter pitch and extent, not segment area.
 
+    The segment size, the gap and the two diameters are static host floats in
+    float64, derived once at construction, so the frame and the segment mask
+    are the same at either leaf precision. The collecting area, derived in
+    float64 and cast, is the only leaf. Build a new pupil to change the
+    geometry.
+
     Attributes:
-        segment_point_to_point_m: Vertex-to-vertex size of one segment in meters.
-        segment_gap_m: Gap between neighboring segments in meters.
-        collecting_area_m2: Total segment area in square meters.
-        circumscribed_diameter_m: Circumscribed diameter in meters.
-        inscribed_diameter_m: Inscribed diameter in meters.
+        segment_point_to_point_m: Vertex-to-vertex size of one segment in
+            meters, a host float.
+        segment_gap_m: Gap between neighboring segments in meters, a host float.
+        collecting_area_m2: Total segment area in square meters, a leaf.
+        circumscribed_diameter_m: Circumscribed diameter in meters, a host float.
+        inscribed_diameter_m: Inscribed diameter in meters, a host float.
         n_rings: Number of complete rings around the center segment.
         n_segments: Total number of segments.
         segment_shape: Segment shape, ``"hexagon"``.
     """
 
-    segment_point_to_point_m: Array = eqx.field(converter=as_float_leaf)
-    segment_gap_m: Array = eqx.field(converter=as_float_leaf)
+    segment_point_to_point_m: float = eqx.field(static=True)
+    segment_gap_m: float = eqx.field(static=True)
     collecting_area_m2: Array = eqx.field(converter=as_float_leaf)
-    circumscribed_diameter_m: Array = eqx.field(converter=as_float_leaf)
-    inscribed_diameter_m: Array = eqx.field(converter=as_float_leaf)
+    circumscribed_diameter_m: float = eqx.field(static=True)
+    inscribed_diameter_m: float = eqx.field(static=True)
     n_rings: int = eqx.field(static=True)
     n_segments: int = eqx.field(static=True)
     segment_shape: str = eqx.field(static=True)
-    _host_segment_m: tuple = eqx.field(static=True, repr=False)
 
     def __init__(
         self,
@@ -317,72 +303,45 @@ class SegmentedPupil(AbstractPupil):
 
         Args:
             n_rings: Number of complete rings around the center segment, nonnegative.
-            segment_point_to_point_m: Vertex-to-vertex size of one segment in meters.
-            segment_gap_m: Gap between neighboring segments in meters.
+            segment_point_to_point_m: Vertex-to-vertex size of one segment in
+                meters, a concrete positive scalar.
+            segment_gap_m: Gap between neighboring segments in meters, a
+                concrete nonnegative scalar.
             segment_shape: Segment shape; only ``"hexagon"`` is supported.
             pupil_id: Identifier of the declared prescription, a non-empty
                 string, or None for unknown.
+
+        Raises:
+            TypeError: If the segment size or gap is traced.
+            ValueError: If the shape, ring count, size or gap is invalid.
         """
         self.pupil_id = _check_pupil_id(pupil_id)
         if segment_shape != "hexagon":
             raise ValueError("segment_shape must be hexagon")
         if int(n_rings) != n_rings or n_rings < 0:
             raise ValueError("n_rings must be a nonnegative integer")
-        if segment_point_to_point_m <= 0 or segment_gap_m < 0:
+        size = _structural_length("segment_point_to_point_m", segment_point_to_point_m)
+        gap = _structural_length("segment_gap_m", segment_gap_m)
+        if size <= 0 or gap < 0:
             raise ValueError("segment size must be positive and gap nonnegative")
         self.n_rings = int(n_rings)
         self.n_segments = 1 + 3 * self.n_rings * (self.n_rings + 1)
         self.segment_shape = segment_shape
-        self.segment_point_to_point_m = segment_point_to_point_m
-        self.segment_gap_m = segment_gap_m
-        # The geometry is derived on the host in float64 and kept there, so
-        # static values built from it do not depend on the leaf precision.
-        self._host_segment_m = _host_values(segment_point_to_point_m, segment_gap_m)
-        circumscribed, inscribed = _segmented_diameters(
-            self.n_rings, *self._host_segment_m
-        )
+        self.segment_point_to_point_m = size
+        self.segment_gap_m = gap
+        circumscribed, inscribed = _segmented_diameters(self.n_rings, size, gap)
         self.circumscribed_diameter_m = circumscribed
         self.inscribed_diameter_m = inscribed
-        a = self._host_segment_m[0] / 2
-        self.collecting_area_m2 = self.n_segments * 3 * sqrt(3) / 2 * a**2
-
-    def _host_geometry(self):
-        """Host float64 segment size, gap and diameters while the leaves hold them.
-
-        Returns:
-            ``(point_to_point_m, gap_m, circumscribed_m)``; each is the float64
-            construction value unless its leaf has been replaced since.
-        """
-        size, gap = self._host_segment_m
-        circumscribed, _ = _segmented_diameters(self.n_rings, size, gap)
-        return (
-            _construction_value(self.segment_point_to_point_m, size),
-            _construction_value(self.segment_gap_m, gap),
-            _construction_value(self.circumscribed_diameter_m, circumscribed),
-        )
-
-    def _host_diameter(self, convention):
-        """The float64 diameter derived from the construction geometry.
-
-        Args:
-            convention: ``"circumscribed"`` or ``"inscribed"``.
-
-        Returns:
-            Diameter in meters under that convention.
-        """
-        leaf = self.diameter(convention)
-        diameters = _segmented_diameters(self.n_rings, *self._host_segment_m)
-        index = 0 if convention == "circumscribed" else 1
-        return _construction_value(leaf, diameters[index])
+        self.collecting_area_m2 = self.n_segments * 3 * sqrt(3) / 2 * (size / 2) ** 2
 
     def diameter(self, convention):
-        """Return metres under one of the two explicit diameter conventions.
+        """Return meters under one of the two explicit diameter conventions.
 
         Args:
             convention: ``"circumscribed"`` or ``"inscribed"``.
 
         Returns:
-            Diameter in meters under that convention.
+            Diameter in meters under that convention, a host float.
         """
         if convention == "circumscribed":
             return self.circumscribed_diameter_m
@@ -391,21 +350,25 @@ class SegmentedPupil(AbstractPupil):
         raise ValueError(f"Unknown diameter convention: {convention!r}")
 
     @property
-    def segment_flat_to_flat_m(self):
+    def segment_flat_to_flat_m(self) -> float:
         """Twice the hexagon apothem, sqrt(3)/2 times vertex-to-vertex size."""
         return self.segment_point_to_point_m * sqrt(3) / 2
 
     @property
-    def segment_pitch_m(self):
-        """Neighbouring segment centre distance in metres."""
+    def segment_pitch_m(self) -> float:
+        """Neighboring segment center distance in meters."""
         return self.segment_flat_to_flat_m + self.segment_gap_m
 
     @property
-    def segment_centers_m(self):
-        """Flat-top lattice (n_segments, 2) coordinates, ordered (x,y)."""
-        axial = jnp.asarray(_hex_axial_coords(self.n_rings))
+    def segment_centers_m(self) -> np.ndarray:
+        """Flat-top lattice coordinates, ordered (x, y), center segment first.
+
+        Returns:
+            NumPy float64 array of shape ``(n_segments, 2)`` in meters.
+        """
+        axial = np.asarray(_hex_axial_coords(self.n_rings), dtype=np.float64)
         q, r = axial[:, 0], axial[:, 1]
-        return self.segment_pitch_m * jnp.stack(
+        return self.segment_pitch_m * np.stack(
             (sqrt(3) / 2 * (q + r), (r - q) / 2), axis=-1
         )
 
@@ -413,35 +376,27 @@ class SegmentedPupil(AbstractPupil):
         """Hexagonal segments sampled on a pupil grid, gaps dark.
 
         Args:
-            grid: Centred pupil-plane ``PixelGrid`` in units of the
-                circumscribed diameter; the lattice is placed at its metre
+            grid: Centered pupil-plane ``PixelGrid`` in units of the
+                circumscribed diameter; the lattice is placed at its meter
                 size over that scale.
 
         Returns:
-            Array of shape ``grid.shape`` at the precision of the pupil's
-            leaves, 1 inside a segment and 0 in the gaps and outside, the
-            union of the flat-top hexagons of ``segment_centers_m``. It is
-            sampled on the host in double precision from the concrete segment
-            geometry, so the pupil's leaves must be concrete: a traced segment
-            size or gap raises.
+            Array of shape ``grid.shape`` at the precision of the collecting
+            area, 1 inside a segment and 0 in the gaps and outside, the union
+            of the flat-top hexagons of ``segment_centers_m``. Coverage is
+            decided on the host in float64 from the static geometry, so the
+            mask is the same at either leaf precision.
         """
-        # Decide coverage on the host in double precision from the float64
-        # construction geometry, so the mask is the same at either leaf
-        # precision.
-        size, gap, scale = self._host_geometry()
+        scale = self.circumscribed_diameter_m
         x = (np.arange(grid.shape[1]) - grid.center_x) * grid.step * scale
         y = (np.arange(grid.shape[0]) - grid.center_y) * grid.step * scale
-        a = size / 2
-        pitch = size * sqrt(3) / 2 + gap
-        axial = np.asarray(_hex_axial_coords(self.n_rings), dtype=np.float64)
-        q, r = axial[:, 0], axial[:, 1]
-        centers = pitch * np.stack((sqrt(3) / 2 * (q + r), (r - q) / 2), axis=-1)
+        a = self.segment_point_to_point_m / 2
         inside = np.zeros(grid.shape, dtype=bool)
-        for cx, cy in centers:
+        for cx, cy in self.segment_centers_m:
             dx = np.abs(x - cx)[None, :]
             dy = np.abs(y - cy)[:, None]
             inside |= (dy <= sqrt(3) / 2 * a) & (sqrt(3) * dx + dy <= sqrt(3) * a)
-        return jnp.asarray(inside, dtype=self.segment_point_to_point_m.dtype)
+        return jnp.asarray(inside, dtype=self.collecting_area_m2.dtype)
 
     def __repr__(self):
         """Summarize aperture extents, segment count and collecting area.
@@ -465,28 +420,22 @@ def check_pupil_matches_frame(pupil, frame, *, source="coronagraph"):
 
     The frame carries the diameter its angular scale was computed for, in the
     convention it names; a pupil of another diameter would take the angular
-    scale from one telescope and the collecting area from another. Traced
-    diameters are skipped.
+    scale from one telescope and the collecting area from another.
 
     Args:
         pupil: The pupil whose diameter is checked.
         frame: The ``Frame`` of the coronagraph tables or curves.
         source: What carries the frame, for the error message.
 
-    Returns:
-        None.
-
     Raises:
         ValueError: If the pupil diameter differs from ``frame.diameter_m``.
     """
-    supplied = pupil.diameter(frame.diameter_convention)
-    if isinstance(supplied, jax.core.Tracer):
-        return
+    supplied = float(pupil.diameter(frame.diameter_convention))
     if not math.isclose(
-        float(supplied), frame.diameter_m, rel_tol=_FRAME_DIAMETER_RTOL, abs_tol=0.0
+        supplied, frame.diameter_m, rel_tol=_FRAME_DIAMETER_RTOL, abs_tol=0.0
     ):
         raise ValueError(
-            f"pupil {frame.diameter_convention} diameter {float(supplied)} m "
+            f"pupil {frame.diameter_convention} diameter {supplied} m "
             f"differs from the {source}'s lambda/D frame ({frame.diameter_m} m); "
             f"build the pupil with the {source}'s diameters"
         )
