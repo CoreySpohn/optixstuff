@@ -118,3 +118,35 @@ sampling = SpectralSampling(quadrature, resolution)
 - Every `AbstractSpeckleField` checks `epoch` and a finite `epoch_d`.
 - `Exposure.on_epoch` has no different-split branch, because `hwoutils.epoch.Epoch`
   stores one canonical split. Equal epochs return the event itself.
+
+## Pupil diameters are structural
+
+A pupil's diameters set the static lambda/D `Frame` and the sampled aperture, so they
+are host values, not leaves. The collecting area is the one leaf of a pupil.
+
+- `SimplePupil.circumscribed_diameter_m` and `inscribed_diameter_m`, and
+  `SegmentedPupil.segment_point_to_point_m`, `segment_gap_m`, `circumscribed_diameter_m`
+  and `inscribed_diameter_m` are static Python floats in float64. `pupil.diameter(...)`
+  returns a float, `segment_pitch_m` and `segment_flat_to_flat_m` are floats, and
+  `segment_centers_m` is a NumPy float64 array of shape `(n_segments, 2)`.
+- A traced diameter, segment size or gap raises `TypeError` at construction, and an
+  array one raises `ValueError`. Batch, differentiate or fit `collecting_area_m2`
+  instead: a pupil with a scalar diameter and an array area still vmaps.
+- `eqx.tree_at` cannot reach a diameter. Build a new pupil instead, which also gives the
+  frame check a new diameter to test:
+
+  ```python notest
+  # 7.x
+  pupil = eqx.tree_at(lambda p: p.circumscribed_diameter_m, pupil, 8.3)
+
+  # 8.x
+  pupil = dataclasses.replace(pupil, circumscribed_diameter_m=8.3)
+  ```
+
+- Pupils of different diameters have different tree structures, so `jax.tree.map`
+  cannot stack them and a jitted function of a pupil compiles once per diameter, as it
+  already did for the coronagraph frame of that diameter. Pupils of one diameter and
+  different areas share a structure and a compiled program.
+- `check_pupil_matches_frame` no longer skips a traced diameter, since none exists.
+- A `Frame` built from a pupil is the same in a float32 and a float64 tree, including
+  after `canonical(pupil, precision="float32")`.

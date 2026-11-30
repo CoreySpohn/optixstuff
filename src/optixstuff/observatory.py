@@ -67,10 +67,12 @@ def _refuse_telescope_offsets(elements):
 class Telescope(eqx.Module):
     """The collecting geometry and the throughput every configuration shares.
 
-    The pupil holds the one copy of the collecting area and the diameters in
-    the model, and the identifier of the prescription it declares, so replacing
-    the pupil replaces the identity in the same write. The attenuating elements
-    are the throughput all configurations share, such as mirror coatings.
+    The pupil holds the one copy of the collecting area (a leaf) and the
+    diameters (static host floats that set the lambda/D frame) in the model,
+    and the identifier of the prescription it declares, so replacing the pupil
+    replaces the identity in the same write. A diameter changes only with a
+    new pupil. The attenuating elements are the throughput all configurations
+    share, such as mirror coatings.
 
     Attributes:
         pupil: The collecting geometry.

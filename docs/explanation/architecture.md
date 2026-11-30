@@ -318,6 +318,13 @@ time with `frames_for_time`.
 ## Aperture frames, images, and performance records
 
 A pupil stores collecting area independently of its two diameter conventions.
+The diameters, and a segmented pupil's segment size and gap, are structural:
+static host floats in float64, fixed at construction, so a pupil's frame and
+its sampled mask do not depend on the precision of its leaves. The collecting
+area is the pupil's only leaf, the quantity to batch, differentiate or fit. A
+traced or array diameter is refused at construction; to change a diameter,
+build a new pupil (`dataclasses.replace` on a `SimplePupil`, or the
+constructor); the next `select` repeats the frame check against it.
 `pupil.frame(reference_wavelength_nm, convention="circumscribed")` creates a
 shared `Frame` without asking the consumer to repeat a diameter conversion.
 For segmented apertures the inscribed circle follows the scalloped outer outline,

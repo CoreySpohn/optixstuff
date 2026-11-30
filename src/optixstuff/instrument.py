@@ -16,7 +16,6 @@ from optixstuff._repr import indent
 from optixstuff.coronagraph import AbstractCoronagraph
 from optixstuff.detector import AbstractDetector
 from optixstuff.disperser import AbstractDisperser
-from optixstuff.grids import Frame
 from optixstuff.optical_elements import (
     AbstractOpticalElement,
     check_element_names,
@@ -237,8 +236,7 @@ class Instrument(eqx.Module):
         half_diagonal_arcsec = 0.5 * math.hypot(ny, nx) * detector.pixel_scale_arcsec
         coronagraph = selected.coronagraph
         if coronagraph is None:
-            diameter_m = float(selected.pupil.diameter("circumscribed"))
-            frame = Frame(band.center_nm, diameter_m, "circumscribed")
+            frame = selected.pupil.frame(band.center_nm)
         else:
             frame = coronagraph.frame
         return half_diagonal_arcsec / float(frame.lod_to_arcsec(band.center_nm))
