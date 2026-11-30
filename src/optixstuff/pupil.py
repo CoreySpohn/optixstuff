@@ -267,7 +267,20 @@ class SegmentedPupil(AbstractPupil):
     float64, derived once at construction, so the frame and the segment mask
     are the same at either leaf precision. The collecting area, derived in
     float64 and cast, is the only leaf. Build a new pupil to change the
-    geometry.
+    geometry: the diameters are derived, so neither ``eqx.tree_at`` nor
+    ``dataclasses.replace`` sets one. Every length scales with the segment size
+    and gap together, so a pupil of the same layout and another circumscribed
+    diameter is::
+
+        scale = 8.0 / pupil.circumscribed_diameter_m
+        resized = SegmentedPupil(
+            n_rings=pupil.n_rings,
+            segment_point_to_point_m=pupil.segment_point_to_point_m * scale,
+            segment_gap_m=pupil.segment_gap_m * scale,
+        )
+
+    The resized pupil is another prescription, so it does not inherit the
+    old ``pupil_id``.
 
     Attributes:
         segment_point_to_point_m: Vertex-to-vertex size of one segment in
