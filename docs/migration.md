@@ -1,4 +1,4 @@
-# Moving from 7.x
+# Moving from 7.0 to 8.0
 
 optixstuff 8.0 reshapes how hardware and observations are described. This page lists
 each break with the replacement. Every old name is removed without an alias.
@@ -12,7 +12,7 @@ configurations. Hardware is read through the view returned by
 `Instrument` had.
 
 ```python notest
-# 7.x
+# 7.0
 instrument = Instrument(
     primary=SimplePrimary(circumscribed_diameter_m=6.0, collecting_area_m2=28.0),
     attenuating_elements=(throughput,),
@@ -21,7 +21,7 @@ instrument = Instrument(
 )
 area = instrument.effective_area_m2(550.0)
 
-# 8.x
+# 8.0
 pupil = SimplePupil(circumscribed_diameter_m=6.0, collecting_area_m2=28.0)
 observatory = Observatory(
     Telescope(pupil),
@@ -72,10 +72,10 @@ component from it. A value that is not a selected view is refused by
 beside the exposure.
 
 ```python notest
-# 7.x
+# 7.0
 exposure = Exposure(time_d, pointing, quadrature, plan, resolution)
 
-# 8.x
+# 8.0
 exposure = Exposure(
     time_d, pointing, plan, epoch=scene.epoch, instrument="imager", bands=bands
 )
@@ -94,7 +94,7 @@ sampling = SpectralSampling(quadrature, resolution)
 ## Digests and build stamps
 
 - `Quadrature.layout_digest` and `Quadrature.digest` are the full 64 hex digits (they
-  were 16), and `digest` now includes the piece layout. Digests differ from 7.x.
+  were 16), and `digest` now includes the piece layout. Digests differ from 7.0.
   `Quadrature.key` is the 16-hex display form.
 - `build_facts(quadrature, *, instrument, selected=None, scene=None, field_lod=None,
   **extra)` takes the `Quadrature` as a positional-only first argument in place of the
@@ -136,10 +136,10 @@ are host values, not leaves. The collecting area is the one leaf of a pupil.
   frame check a new diameter to test:
 
   ```python notest
-  # 7.x
+  # 7.0
   pupil = eqx.tree_at(lambda p: p.circumscribed_diameter_m, pupil, 8.3)
 
-  # 8.x
+  # 8.0
   pupil = dataclasses.replace(pupil, circumscribed_diameter_m=8.3)
   ```
 
@@ -150,3 +150,128 @@ are host values, not leaves. The collecting area is the one leaf of a pupil.
 - `check_pupil_matches_frame` no longer skips a traced diameter, since none exists.
 - A `Frame` built from a pupil is the same in a float32 and a float64 tree, including
   after `canonical(pupil, precision="float32")`.
+
+## Record axes are static host grids
+
+The separation axis of a record fixes its interpolation knots, so it is part of the
+record's structure and stays float64 in every process. `SampledProfile.separation_lod` and
+`PerformanceCurves.separation_lod`, `stellar_diameters_lod` and `iwa_lod` are static host
+values (a float64 `HostGrid`, or a float), not leaves. A traced axis raises `TypeError`
+("must be concrete"), so build a record on the host and pass only its tables through
+`jax.jit`. The tables and fits are working-precision JAX leaves, every read returns the
+record's dtype, and the NumPy evaluation path is removed: a NumPy query no longer returns a
+NumPy float64 result.
+
+- Read an axis on the host with `np.asarray(record.separation_lod)` and rescale it there.
+- Cast a query with `hwoutils.precision.like(query, record.throughput)` where its dtype
+  matters.
+
+```text
+# 7.0
+profile = SampledProfile(jnp.asarray(x), values, ...)  # a traced axis was a leaf
+value = profile.evaluate(np.array([1.5]))  # NumPy in, NumPy float64 out
+```
+
+```python
+import numpy as np
+from hwoutils.precision import like
+
+from optixstuff import SampledProfile
+from optixstuff.grids import Frame
+
+profile = SampledProfile(
+    np.array([1.0, 2.0, 3.0]),
+    np.array([0.1, 0.2, 0.25]),
+    quantity="throughput",
+    frame=Frame(500, 6, "circumscribed"),
+    interpolation="linear",
+)
+axis = np.asarray(profile.separation_lod)  # the float64 host axis
+value = profile.evaluate(like(np.array([1.5]), profile.values))
+assert value.dtype == profile.values.dtype
+```
+
+## `Rates.stellar_companions` is `Rates.field_sources`
+
+The component carries every unbound source in the field, background stars and resolved
+galaxies as well as companions, so it is named for the field. Only the name changes.
+
+```text
+# 7.0
+rates.stellar_companions
+```
+
+```python
+import jax.numpy as jnp
+
+from optixstuff import Band, Rates
+
+rates = Rates((Band(500.0, 600.0),), "electron", field_sources=jnp.ones(1))
+field = rates.field_sources
+```
+
+## Host steps return the precision of their image
+
+A host preparation step now returns data at the precision of the image it was given, as
+every other read does, so a float32 pipeline stays float32 end to end.
+
+- `ring_symmetrized` still builds its map in float64, to retain faint stellar leakage, but
+  returns the data at the precision of the input image. It returned float64 data in a
+  float32 process.
+- `Circular.weights` and `HalfMaximum.weights` return the dtype of the image they are laid
+  on. A float32 image gave float64 weights.
+
+A caller that relied on float64 output from a float32 image casts the image to float64
+first, in a process with float64 enabled.
+
+```text
+# 7.0
+ring_symmetrized(star).data.dtype           # float64
+Circular(0.7).weights(star, (0.0, 0.0)).dtype  # float64
+```
+
+```python
+import jax.numpy as jnp
+
+from optixstuff import Circular, HalfMaximum, Image, Measure, PixelGrid
+from optixstuff.grids import Frame
+from optixstuff.performance import ring_symmetrized
+
+grid = PixelGrid.focal(9, 0.5, Frame(500, 6, "circumscribed"))
+x, y = grid.coordinates()
+data = jnp.exp(-(x * x + y * y)).astype(jnp.float32)
+star = Image(data, grid, (), Measure.integral(), "stellar_flux_fraction")
+
+assert ring_symmetrized(star).data.dtype == jnp.float32
+assert Circular(0.7).weights(star, (0.0, 0.0)).dtype == jnp.float32
+assert HalfMaximum().weights(star, (0.0, 0.0)).dtype == jnp.float32
+```
+
+## The Observatory states its observer
+
+The `Observatory` that replaces a 7.0 `Instrument` (first section) takes an optional
+`observer`, the trajectory of the telescope (an orbix `AbstractObserver`), which the
+parallax of field sources is measured from. It belongs to the observatory, since swapping
+the telescope or an instrument leaves it unchanged. The default `None` means not stated,
+and only a renderer that needs the observer, such as one given a scene with field sources,
+refuses it, so a 7.0 model ported as in the first section needs nothing more. A value that
+is not an `AbstractObserver` raises `TypeError`.
+
+```python
+from orbix.observatory import L2HaloObserver
+
+from optixstuff import Detector, Instrument, Observatory, SimplePupil, Telescope
+
+pupil = SimplePupil(circumscribed_diameter_m=6.0, collecting_area_m2=28.0)
+detector = Detector(pixel_scale_arcsec=0.01, shape=(1, 1), qe=0.9)
+observatory = Observatory(
+    Telescope(pupil),
+    (Instrument("imager", detector=detector),),
+    observer=L2HaloObserver.from_default(),
+)
+```
+
+## Dependency floors
+
+optixstuff 8.0 requires `hwoutils>=4.0.0` and, for the observer type, `orbix>=7.0.0`, a new
+runtime dependency.
