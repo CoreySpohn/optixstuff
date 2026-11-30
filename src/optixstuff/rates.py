@@ -83,7 +83,8 @@ class Rates(eqx.Module):
         local_zodi: Local zodiacal light rate, in the same unit.
         exozodi: Exozodiacal light rate, in the same unit.
         thermal: Warm-optics thermal emission rate, in the same unit.
-        field_sources: Rate of unbound sources in the field, in the same unit.
+        field_sources: Rate of the unbound point sources and the resolved
+            galaxies in the field, in the same unit.
         bands: Wavelength bands naming the leading axis.
         carrier: ``"photon"`` before detector yield, ``"electron"`` after it.
         quadrature: Wavelength nodes and weights of spectral records, or None once
@@ -142,8 +143,8 @@ class Rates(eqx.Module):
             local_zodi: Local zodiacal light rate; scalar zero when absent.
             exozodi: Exozodiacal light rate; scalar zero when absent.
             thermal: Warm-optics thermal emission rate; scalar zero when absent.
-            field_sources: Rate of unbound sources in the field; scalar zero when
-                absent.
+            field_sources: Rate of the unbound point sources and the resolved
+                galaxies in the field; scalar zero when absent.
             n_pix: Sum of aperture weights in detector pixels, scalar or one value per
                 band; None for per-pixel values.
             variance: Rates of the same kind summed with squared weights; its ``n_pix``

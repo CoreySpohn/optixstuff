@@ -8,12 +8,15 @@ conversion).
 """
 
 from dataclasses import replace
+from fractions import Fraction
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.precision import PrecisionError, float_dtype
+from hwoutils.testing import assert_precision_closed
 
 from optixstuff.coronagraph import on_grid
 from optixstuff.grids import (
@@ -439,3 +442,125 @@ def test_coverage_follows_the_shifted_footprint_and_may_be_traced():
     assert len(traces) == 1
     assert isinstance(coverage(grid, grid), np.ndarray)
     assert isinstance(coverage(grid, grid, shift_pix=np.array([3.0, 0.0])), np.ndarray)
+
+
+@pytest.mark.float64_only(reason="a float32 shift in an x64 process")
+@pytest.mark.parametrize("read", READS, ids=lambda r: r[1])
+def test_float32_shift_stays_float32_in_an_x64_process(read):
+    """Fails if a traced float32 shift widens the coverage or the read to float64.
+
+    Truth: the jaxpr of each function traced on a float32 image and shift
+    holds no 64-bit value (``assert_precision_closed``); the x64 flag must not
+    set the working precision of the host map. Tolerance: none, a dtype check.
+    """
+    image, grid = _setup(read)
+    image = Image(
+        image.data.astype(jnp.float32),
+        image.grid,
+        (),
+        image.measure,
+        "x",
+        image.reconstruction,
+    )
+    shift = jnp.array([0.25, -0.5], dtype=jnp.float32)
+    assert_precision_closed(lambda s: coverage(image.grid, grid, shift_pix=s), shift)
+    assert_precision_closed(lambda s: resample(image, grid, shift_pix=s).data, shift)
+    assert_precision_closed(lambda s: on_grid(image, grid, shift_pix=s).data, shift)
+
+
+def _exact_support(n, ratio, shift):
+    """Covered target pixels of an n-pixel source in exact rational arithmetic.
+
+    Source and target share the centre (n - 1) / 2; a target corner maps to
+    ``ratio * (index - centre - shift +- 1/2) + centre`` source pixels and is
+    covered on the closed footprint [-1/2, n - 1/2].
+    """
+    centre = Fraction(n - 1, 2)
+
+    def axis(s):
+        inside = []
+        for j in range(n):
+            corners = (
+                ratio * (j - centre - s + Fraction(c, 2)) + centre for c in (-1, 1)
+            )
+            inside.append(
+                all(-Fraction(1, 2) <= x <= n - Fraction(1, 2) for x in corners)
+            )
+        return np.array(inside)
+
+    return axis(shift[1])[:, None] & axis(shift[0])[None, :]
+
+
+def test_support_decision_agrees_across_precisions_and_traces():
+    """Fails if host, traced, float32 or float64 reads decide a support apart.
+
+    A target of pitch 1.5 source pixels shifted by (1/3, 1/4) columns puts
+    the corners of whole columns exactly on the source edge. Truth: the
+    support in exact rational arithmetic with the closed footprint, against
+    which every read must agree, exactly (booleans): the host read of the
+    exact shift and of its float32 value, and the traced read at the lane's
+    precision and, in an x64 process, at float32 and float64. The float32
+    value of 1/3 sits 1e-8 column past the exact edge, below float32
+    resolution of the corner, so it is on the edge too.
+    """
+    n = 16
+    source = PixelGrid.regular((n, n), 0.02, "arcsec")
+    target = PixelGrid.regular((n, n), 0.03, "arcsec")
+    expected = _exact_support(n, Fraction(3, 2), (Fraction(1, 3), Fraction(1, 4)))
+    assert 0 < expected.sum() < n * n
+    shift = np.array([1 / 3, 0.25])
+    traced = jax.jit(lambda s: coverage(source, target, shift_pix=s))
+    reads = {
+        "host": coverage(source, target, shift_pix=shift),
+        "host float32 value": coverage(
+            source, target, shift_pix=shift.astype(np.float32)
+        ),
+        "traced": traced(jnp.asarray(shift, dtype=float_dtype())),
+        "traced float32": traced(jnp.asarray(shift, dtype=jnp.float32)),
+    }
+    if float_dtype() == np.float64:
+        reads["traced float64"] = traced(jnp.asarray(shift, dtype=jnp.float64))
+    for name, support in reads.items():
+        np.testing.assert_array_equal(np.asarray(support), expected, err_msg=name)
+
+
+@pytest.mark.float64_only(reason="a float32 shift on a float64 image")
+@pytest.mark.parametrize("read", READS, ids=lambda r: r[1])
+def test_float32_shift_on_a_float64_image_reads_at_the_image_precision(read):
+    """Fails if a float32 shift lowers the precision of a float64 image's read.
+
+    Truth: the same read with the shift widened to float64 first, which is
+    exact, so the image (the owner of the read) sets the working precision
+    and the two agree bitwise. Tolerance: exact-algebra, zero.
+    """
+    image, grid = _setup(read, ratio=0.7)
+    shift = jnp.array([1 / 3, 0.123456789], dtype=jnp.float32)
+    for read_fn in (resample, on_grid):
+        traced = jax.jit(lambda s, f=read_fn: f(image, grid, shift_pix=s).data)
+        np.testing.assert_array_equal(traced(shift), traced(shift.astype(jnp.float64)))
+
+
+@pytest.mark.float64_only(reason="two traced precisions in one process")
+def test_coverage_refuses_a_shift_and_a_map_of_different_traced_precisions():
+    """Fails if coverage promotes a mixed-precision traced pair instead of refusing.
+
+    The traced operands of ``coverage`` are the shift and the grid basis that
+    sets the map. Truth: the precision contract (``hwoutils.precision_of``): a
+    float64 traced basis with a float32 traced shift has no one working
+    precision and is refused with ``PrecisionError``, while matched pairs read
+    the full support of two coincident grids. Tolerance: none, an exception
+    and a count.
+    """
+    target = PixelGrid.regular((8, 8), STEP, "arcsec")
+
+    @jax.jit
+    def support(step, shift):
+        source = PixelGrid((8, 8), 3.5, 3.5, ((step, 0.0), (0.0, step)), "arcsec")
+        return coverage(source, target, shift_pix=shift)
+
+    step = jnp.asarray(STEP, dtype=jnp.float64)
+    with pytest.raises(PrecisionError, match="Mixed floating precisions"):
+        support(step, jnp.zeros(2, dtype=jnp.float32))
+    for dtype in (jnp.float32, jnp.float64):
+        full = support(step.astype(dtype), jnp.zeros(2, dtype=dtype))
+        assert int(np.asarray(full).sum()) == 64

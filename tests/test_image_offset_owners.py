@@ -96,15 +96,31 @@ def test_offset_must_be_a_pair():
 def test_telescope_train_may_not_carry_an_image_offset():
     """Fails if an offset upstream of the coronagraph is summed or silently kept.
 
-    Truth: the ruling that such an offset is a pointing error on the mask, not
-    an image offset. The view refuses it with a ValueError that names the
+    Truth: an offset before the coronagraph moves the star on the mask, which
+    is a pointing error and not a displacement of the finished image, so the
+    telescope refuses it at construction with a ValueError that names the
     element, while an unset telescope element is accepted.
     """
-    observatory = ox.Observatory(
+    with pytest.raises(ValueError, match="mirror"):
         make_telescope(
             attenuating_elements=(
                 ox.ConstantThroughput(0.9, name="mirror", image_offset_mas=[1, 2]),
             )
+        )
+    make_telescope(attenuating_elements=(ox.ConstantThroughput(0.9, name="mirror"),))
+    assert _view().image_offset_arcsec() is None
+
+
+def test_an_offset_written_onto_the_telescope_is_refused_at_select():
+    """Fails if ``eqx.tree_at`` can slip a telescope-train offset past the check.
+
+    Truth: the same rule as at construction; ``tree_at`` skips
+    ``__check_init__``, so the view refuses the offset by name when it is
+    built.
+    """
+    observatory = ox.Observatory(
+        make_telescope(
+            attenuating_elements=(ox.ConstantThroughput(0.9, name="mirror"),)
         ),
         (
             ox.Instrument(
@@ -113,6 +129,11 @@ def test_telescope_train_may_not_carry_an_image_offset():
             ),
         ),
     )
+    edited = eqx.tree_at(
+        lambda o: o.telescope.attenuating_elements[0].image_offset_mas,
+        observatory,
+        jnp.array([1.0, 2.0]),
+        is_leaf=lambda x: x is None,
+    )
     with pytest.raises(ValueError, match="mirror"):
-        observatory.select("a")
-    assert _view().image_offset_arcsec() is None
+        edited.select("a")

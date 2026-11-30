@@ -138,6 +138,7 @@ class SimplePupil(AbstractPupil):
 
         Returns:
             Array of shape ``grid.shape``, 1 on and inside the disk, 0 outside.
+            It is sampled on the host, so ``grid`` must be concrete.
         """
         x = (np.arange(grid.shape[1]) - grid.center_x) * grid.step
         y = (np.arange(grid.shape[0]) - grid.center_y) * grid.step
@@ -302,7 +303,9 @@ class SegmentedPupil(AbstractPupil):
         Returns:
             Array of shape ``grid.shape``, 1 inside a segment and 0 in the
             gaps and outside, the union of the flat-top hexagons of
-            ``segment_centers_m``.
+            ``segment_centers_m``. It is sampled on the host from the
+            concrete segment geometry, so the pupil's leaves must be concrete:
+            a traced segment size or gap raises.
         """
         scale = self.circumscribed_diameter_m
         x = (np.arange(grid.shape[1]) - grid.center_x) * grid.step * scale
