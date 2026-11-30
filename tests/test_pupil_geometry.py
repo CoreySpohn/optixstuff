@@ -2,9 +2,12 @@
 
 import inspect
 
+import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.leaves import as_float_leaf
 
 from optixstuff import AbstractPupil, SegmentedPupil, SimplePupil
 
@@ -86,7 +89,7 @@ def test_a_pupil_without_a_sampled_form_refuses_by_name():
     """Fails if the abstract amplitude stops refusing by class name."""
 
     class Bare(AbstractPupil):
-        collecting_area_m2: float = 1.0
+        collecting_area_m2: jax.Array = eqx.field(default=1.0, converter=as_float_leaf)
         pupil_id: None = None
 
         def diameter(self, convention):

@@ -10,7 +10,6 @@ import jax.numpy as jnp
 import numpy as np
 from equinox import AbstractVar
 from hwoutils.leaves import as_float_leaf
-from hwoutils.precision import float_dtype
 from jaxtyping import Array
 
 from optixstuff.grids import Frame
@@ -137,13 +136,14 @@ class SimplePupil(AbstractPupil):
                 the disk has radius 0.5 in those units.
 
         Returns:
-            Array of shape ``grid.shape``, 1 on and inside the disk, 0 outside.
-            It is sampled on the host, so ``grid`` must be concrete.
+            Array of shape ``grid.shape`` at the precision of the pupil's
+            leaves, 1 on and inside the disk, 0 outside. It is sampled on the
+            host, so ``grid`` must be concrete.
         """
         x = (np.arange(grid.shape[1]) - grid.center_x) * grid.step
         y = (np.arange(grid.shape[0]) - grid.center_y) * grid.step
         inside = x[None, :] ** 2 + y[:, None] ** 2 <= 0.25
-        return jnp.asarray(inside, dtype=float_dtype())
+        return jnp.asarray(inside, dtype=self.circumscribed_diameter_m.dtype)
 
     def __repr__(self):
         """Summarize the two diameter conventions and collecting area.
@@ -301,22 +301,25 @@ class SegmentedPupil(AbstractPupil):
                 size over that scale.
 
         Returns:
-            Array of shape ``grid.shape``, 1 inside a segment and 0 in the
-            gaps and outside, the union of the flat-top hexagons of
-            ``segment_centers_m``. It is sampled on the host from the
-            concrete segment geometry, so the pupil's leaves must be concrete:
-            a traced segment size or gap raises.
+            Array of shape ``grid.shape`` at the precision of the pupil's
+            leaves, 1 inside a segment and 0 in the gaps and outside, the
+            union of the flat-top hexagons of ``segment_centers_m``. It is
+            sampled on the host in double precision from the concrete segment
+            geometry, so the pupil's leaves must be concrete: a traced segment
+            size or gap raises.
         """
-        scale = self.circumscribed_diameter_m
+        # Decide coverage on the host in double precision from the stored
+        # values, so the mask is the same at either leaf precision.
+        scale = float(self.circumscribed_diameter_m)
         x = (np.arange(grid.shape[1]) - grid.center_x) * grid.step * scale
         y = (np.arange(grid.shape[0]) - grid.center_y) * grid.step * scale
-        a = self.segment_point_to_point_m / 2
+        a = float(self.segment_point_to_point_m) / 2
         inside = np.zeros(grid.shape, dtype=bool)
-        for cx, cy in np.asarray(self.segment_centers_m):
+        for cx, cy in np.asarray(self.segment_centers_m, dtype=np.float64):
             dx = np.abs(x - cx)[None, :]
             dy = np.abs(y - cy)[:, None]
             inside |= (dy <= sqrt(3) / 2 * a) & (sqrt(3) * dx + dy <= sqrt(3) * a)
-        return jnp.asarray(inside, dtype=float_dtype())
+        return jnp.asarray(inside, dtype=self.segment_point_to_point_m.dtype)
 
     def __repr__(self):
         """Summarize aperture extents, segment count and collecting area.
