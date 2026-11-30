@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from equinox import AbstractVar
-from hwoutils.leaves import as_float_leaf
+from hwoutils.leaves import as_float_leaf, is_traced
 from jaxtyping import Array
 
 from optixstuff.grids import Frame
@@ -42,8 +42,25 @@ class AbstractPupil(eqx.Module):
             Diameter in meters under that convention.
         """
 
+    def _host_diameter(self, convention: str) -> float:
+        """Diameter in metres as a host float64, for static geometry.
+
+        Pupils that keep their float64 construction values override this, so a
+        static value built from it does not depend on the leaf precision.
+
+        Args:
+            convention: ``"circumscribed"`` or ``"inscribed"``.
+
+        Returns:
+            Diameter in meters under that convention.
+        """
+        return float(self.diameter(convention))
+
     def frame(self, reference_wavelength_nm, convention="circumscribed") -> Frame:
         """Build static lambda/D geometry from this pupil's declared diameter.
+
+        The frame takes the float64 diameter the pupil was built from, so it is
+        the same Frame whether the diameter leaves are float32 or float64.
 
         Args:
             reference_wavelength_nm: Reference wavelength in nm of the lambda/D scale.
@@ -52,7 +69,9 @@ class AbstractPupil(eqx.Module):
         Returns:
             The Frame carrying the diameter under that convention.
         """
-        return Frame(reference_wavelength_nm, self.diameter(convention), convention)
+        return Frame(
+            reference_wavelength_nm, self._host_diameter(convention), convention
+        )
 
     def amplitude(self, grid):
         """Sampled transmission amplitude of the aperture on a pupil grid.
@@ -85,6 +104,7 @@ class SimplePupil(AbstractPupil):
     circumscribed_diameter_m: Array = eqx.field(converter=as_float_leaf)
     inscribed_diameter_m: Array = eqx.field(converter=as_float_leaf)
     collecting_area_m2: Array = eqx.field(converter=as_float_leaf)
+    _host_diameters_m: tuple | None = eqx.field(static=True, repr=False)
 
     def __init__(
         self,
@@ -112,6 +132,26 @@ class SimplePupil(AbstractPupil):
             else inscribed_diameter_m
         )
         self.collecting_area_m2 = collecting_area_m2
+        self._host_diameters_m = _host_values(
+            circumscribed_diameter_m,
+            circumscribed_diameter_m
+            if inscribed_diameter_m is None
+            else inscribed_diameter_m,
+        )
+
+    def _host_diameter(self, convention):
+        """The float64 construction diameter while its leaf still holds it.
+
+        Args:
+            convention: ``"circumscribed"`` or ``"inscribed"``.
+
+        Returns:
+            Diameter in meters under that convention.
+        """
+        leaf = self.diameter(convention)
+        host = self._host_diameters_m
+        index = 0 if convention == "circumscribed" else 1
+        return _construction_value(leaf, None if host is None else host[index])
 
     def diameter(self, convention):
         """Return the explicitly selected diameter in metres.
@@ -158,11 +198,53 @@ class SimplePupil(AbstractPupil):
         )
 
 
+def _host_values(*values):
+    """Concrete scalars as host float64 values, or None if any is traced."""
+    if any(is_traced(v) for v in values):
+        return None
+    return tuple(float(np.asarray(v, dtype=np.float64)) for v in values)
+
+
+def _construction_value(leaf, host):
+    """A host float64 value of ``leaf``: its construction value when unchanged.
+
+    A float32 leaf holds its float64 input rounded, so static geometry built
+    from the leaf would depend on the precision. While the leaf still equals
+    the construction value cast to its dtype, that value is returned; a leaf
+    replaced since (``eqx.tree_at``) is returned as its own value, and a traced
+    leaf raises when it is converted.
+    """
+    if host is None or is_traced(leaf):
+        return float(leaf)
+    value = np.asarray(leaf)
+    if np.asarray(host, dtype=value.dtype) == value:
+        return host
+    return float(value)
+
+
 def _check_pupil_id(pupil_id):
     """Return ``pupil_id`` when it is None or a non-empty string."""
     if pupil_id is not None and (not isinstance(pupil_id, str) or not pupil_id):
         raise ValueError("pupil_id must be None or a non-empty string")
     return pupil_id
+
+
+def _segmented_diameters(n_rings, segment_point_to_point_m, segment_gap_m):
+    """Circumscribed and inscribed diameters of complete hexagon rings, host floats."""
+    a, n = segment_point_to_point_m / 2, n_rings
+    p = sqrt(3) * a + segment_gap_m
+    circumscribed = 2 * ((sqrt(3) * n * p / 2 + a) ** 2 + (n * p / 2) ** 2) ** 0.5
+    inscribed = (
+        sqrt(3) * a
+        if n == 0
+        else 2
+        * (
+            (sqrt(3) * n * p / 2 + a / 2) ** 2
+            + (sqrt(3) * a / 2 if n % 2 == 0 else 0) ** 2
+        )
+        ** 0.5
+    )
+    return circumscribed, inscribed
 
 
 def _hex_axial_coords(n_rings):
@@ -209,6 +291,7 @@ class SegmentedPupil(AbstractPupil):
     n_rings: int = eqx.field(static=True)
     n_segments: int = eqx.field(static=True)
     segment_shape: str = eqx.field(static=True)
+    _host_segment_m: tuple = eqx.field(static=True, repr=False)
 
     def __init__(
         self,
@@ -241,22 +324,45 @@ class SegmentedPupil(AbstractPupil):
         self.segment_shape = segment_shape
         self.segment_point_to_point_m = segment_point_to_point_m
         self.segment_gap_m = segment_gap_m
-        a, n = segment_point_to_point_m / 2, self.n_rings
-        p = sqrt(3) * a + segment_gap_m
-        self.circumscribed_diameter_m = (
-            2 * ((sqrt(3) * n * p / 2 + a) ** 2 + (n * p / 2) ** 2) ** 0.5
+        # The geometry is derived on the host in float64 and kept there, so
+        # static values built from it do not depend on the leaf precision.
+        self._host_segment_m = _host_values(segment_point_to_point_m, segment_gap_m)
+        circumscribed, inscribed = _segmented_diameters(
+            self.n_rings, *self._host_segment_m
         )
-        self.inscribed_diameter_m = (
-            sqrt(3) * a
-            if n == 0
-            else 2
-            * (
-                (sqrt(3) * n * p / 2 + a / 2) ** 2
-                + (sqrt(3) * a / 2 if n % 2 == 0 else 0) ** 2
-            )
-            ** 0.5
-        )
+        self.circumscribed_diameter_m = circumscribed
+        self.inscribed_diameter_m = inscribed
+        a = self._host_segment_m[0] / 2
         self.collecting_area_m2 = self.n_segments * 3 * sqrt(3) / 2 * a**2
+
+    def _host_geometry(self):
+        """Host float64 segment size, gap and diameters while the leaves hold them.
+
+        Returns:
+            ``(point_to_point_m, gap_m, circumscribed_m)``; each is the float64
+            construction value unless its leaf has been replaced since.
+        """
+        size, gap = self._host_segment_m
+        circumscribed, _ = _segmented_diameters(self.n_rings, size, gap)
+        return (
+            _construction_value(self.segment_point_to_point_m, size),
+            _construction_value(self.segment_gap_m, gap),
+            _construction_value(self.circumscribed_diameter_m, circumscribed),
+        )
+
+    def _host_diameter(self, convention):
+        """The float64 diameter derived from the construction geometry.
+
+        Args:
+            convention: ``"circumscribed"`` or ``"inscribed"``.
+
+        Returns:
+            Diameter in meters under that convention.
+        """
+        leaf = self.diameter(convention)
+        diameters = _segmented_diameters(self.n_rings, *self._host_segment_m)
+        index = 0 if convention == "circumscribed" else 1
+        return _construction_value(leaf, diameters[index])
 
     def diameter(self, convention):
         """Return metres under one of the two explicit diameter conventions.
@@ -308,14 +414,19 @@ class SegmentedPupil(AbstractPupil):
             geometry, so the pupil's leaves must be concrete: a traced segment
             size or gap raises.
         """
-        # Decide coverage on the host in double precision from the stored
-        # values, so the mask is the same at either leaf precision.
-        scale = float(self.circumscribed_diameter_m)
+        # Decide coverage on the host in double precision from the float64
+        # construction geometry, so the mask is the same at either leaf
+        # precision.
+        size, gap, scale = self._host_geometry()
         x = (np.arange(grid.shape[1]) - grid.center_x) * grid.step * scale
         y = (np.arange(grid.shape[0]) - grid.center_y) * grid.step * scale
-        a = float(self.segment_point_to_point_m) / 2
+        a = size / 2
+        pitch = size * sqrt(3) / 2 + gap
+        axial = np.asarray(_hex_axial_coords(self.n_rings), dtype=np.float64)
+        q, r = axial[:, 0], axial[:, 1]
+        centers = pitch * np.stack((sqrt(3) / 2 * (q + r), (r - q) / 2), axis=-1)
         inside = np.zeros(grid.shape, dtype=bool)
-        for cx, cy in np.asarray(self.segment_centers_m, dtype=np.float64):
+        for cx, cy in centers:
             dx = np.abs(x - cx)[None, :]
             dy = np.abs(y - cy)[:, None]
             inside |= (dy <= sqrt(3) / 2 * a) & (sqrt(3) * dx + dy <= sqrt(3) * a)

@@ -57,13 +57,81 @@ def test_pupil_contract(cls):
     assert pupil.diameter("inscribed") < pupil.diameter("circumscribed")
     with pytest.raises(ValueError, match="convention"):
         pupil.diameter("effective")
-    assert pupil.frame(500.0).diameter_m == pupil.diameter("circumscribed")
+    # The frame holds the float64 diameter; the leaf is it at working precision.
+    leaf = pupil.diameter("circumscribed")
+    assert np.asarray(pupil.frame(500.0).diameter_m, dtype=leaf.dtype) == leaf
     assert pupil.pupil_id is None
     frame = pupil.frame(500.0, "inscribed")
-    assert frame.diameter_m == pupil.diameter("inscribed")
+    leaf = pupil.diameter("inscribed")
+    assert np.asarray(frame.diameter_m, dtype=leaf.dtype) == leaf
     assert frame.diameter_convention == "inscribed"
     for name in ("diameter_m", "area_m2"):
         assert not hasattr(pupil, name)
+
+
+@pytest.mark.parametrize("cls", [SimplePupil, SegmentedPupil])
+def test_frame_takes_the_float64_construction_diameter(cls):
+    """Fails if a pupil builds its static Frame from a working-precision leaf.
+
+    Truth: the float64 diameters of the construction inputs, none of which is
+    a float32 number (SimplePupil: the inputs 7.2 m and 6.1 m; SegmentedPupil:
+    the closed-form ring diameters evaluated here in float64). Basis: the Frame
+    is a static host value and must not depend on the leaf precision, so the
+    pupil narrowed to float32 gives the identical Frame, and its diameter is
+    within 4 float64 ULPs of the truth (the float32 rounding of the leaf is
+    about 1e-8 relative, ten million times larger). A leaf replaced with
+    ``eqx.tree_at`` is a new diameter, and the frame follows it.
+    """
+    from hwoutils.leaves import canonical
+
+    if cls is SimplePupil:
+        pupil = cls(
+            circumscribed_diameter_m=7.2,
+            inscribed_diameter_m=6.1,
+            collecting_area_m2=30.0,
+        )
+        truth = {"circumscribed": 7.2, "inscribed": 6.1}
+    else:
+        n, a, gap = 2, 0.825, 0.004
+        pitch = np.sqrt(3) * a + gap
+        pupil = cls(n_rings=n, segment_point_to_point_m=2 * a, segment_gap_m=gap)
+        truth = {
+            "circumscribed": 2
+            * np.hypot(np.sqrt(3) * n * pitch / 2 + a, n * pitch / 2),
+            "inscribed": 2
+            * np.hypot(np.sqrt(3) * n * pitch / 2 + a / 2, np.sqrt(3) * a / 2),
+        }
+    narrowed = canonical(pupil, precision="float32")
+    for convention, diameter in truth.items():
+        frame = pupil.frame(500.0, convention)
+        assert narrowed.frame(500.0, convention) == frame
+        np.testing.assert_array_max_ulp(
+            np.float64(frame.diameter_m), np.float64(diameter), maxulp=4
+        )
+    moved = eqx.tree_at(lambda p: p.circumscribed_diameter_m, pupil, as_float_leaf(8.0))
+    assert moved.frame(500.0).diameter_m == 8.0
+
+
+@pytest.mark.parametrize("offset", [-1e-9, 1e-9])
+def test_segment_edge_is_decided_in_float64(offset):
+    """Fails if the segment mask is decided in float32 arithmetic.
+
+    Truth: one flat-top hexagon of half-size a = 0.825 m centred on the axis
+    has its top edge at y = sqrt(3) a / 2. A pixel centre is placed a relative
+    1e-9 inside or outside that edge, far beyond float64 roundoff (1e-16) and
+    well inside float32 rounding (6e-8), where float32 arithmetic puts the
+    outer pixel inside. Basis: exact, the mask is 0 or 1, in both precisions,
+    since the coverage is decided on the host from the float64 geometry.
+    """
+    from optixstuff.grids import PixelGrid
+
+    a = 0.825
+    pupil = SegmentedPupil(n_rings=0, segment_point_to_point_m=2 * a)
+    # Row 1 of the grid lies at y = step * D_circ, with D_circ = 2 a for n = 0.
+    step = np.sqrt(3) / 2 * a * (1 + offset) / (2 * a)
+    grid = PixelGrid.regular((2, 1), step, "pupil_diameter", center=(0.0, 0.0))
+    amplitude = np.asarray(pupil.amplitude(grid))
+    np.testing.assert_array_equal(amplitude[:, 0], [1.0, 1.0 if offset < 0 else 0.0])
 
 
 def test_sampled_amplitude_of_a_simple_pupil_is_the_lattice_disk():
