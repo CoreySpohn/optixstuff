@@ -143,6 +143,28 @@ are host values, not leaves. The collecting area is the one leaf of a pupil.
   pupil = dataclasses.replace(pupil, circumscribed_diameter_m=8.3)
   ```
 
+- `dataclasses.replace` sets a diameter only on a `SimplePupil`. A `SegmentedPupil`
+  derives its diameters from `n_rings`, the segment size and the gap, so
+  `dataclasses.replace` refuses a diameter there (`TypeError`). Rebuild it with the size
+  and gap scaled together. The resized pupil is another prescription, so it does not keep
+  the old `pupil_id`:
+
+  ```python
+  from optixstuff import SegmentedPupil
+
+  pupil = SegmentedPupil(
+      n_rings=2, segment_point_to_point_m=1.2, segment_gap_m=0.01, pupil_id="example"
+  )
+  scale = 8.0 / pupil.circumscribed_diameter_m
+  pupil = SegmentedPupil(
+      n_rings=pupil.n_rings,
+      segment_point_to_point_m=pupil.segment_point_to_point_m * scale,
+      segment_gap_m=pupil.segment_gap_m * scale,
+  )
+  assert abs(pupil.circumscribed_diameter_m - 8.0) < 1e-12
+  assert pupil.pupil_id is None
+  ```
+
 - Pupils of different diameters have different tree structures, so `jax.tree.map`
   cannot stack them and a jitted function of a pupil compiles once per diameter, as it
   already did for the coronagraph frame of that diameter. Pupils of one diameter and
@@ -257,8 +279,20 @@ and only a renderer that needs the observer, such as one given a scene with fiel
 refuses it, so a 7.0 model ported as in the first section needs nothing more. A value that
 is not an `AbstractObserver` raises `TypeError`.
 
+- Build the `Observatory` with `observer=`, or set it on an existing one with
+  `dataclasses.replace(observatory, observer=...)`.
+- Use `L2HaloObserver.from_default()` for a telescope at L2 and `GeocentricObserver()` for
+  data taken from Earth orbit.
+- A renderer refuses a concrete event time outside a tabulated observer, but it does not
+  check a traced event time. Check it on the host with `observer.require_covers(scene.epoch,
+  time_d, what)` before tracing.
+
 ```python
-from orbix.observatory import L2HaloObserver
+import dataclasses
+
+import jax.numpy as jnp
+from hwoutils.epoch import Epoch
+from orbix.observatory import GeocentricObserver, L2HaloObserver
 
 from optixstuff import Detector, Instrument, Observatory, SimplePupil, Telescope
 
@@ -268,6 +302,12 @@ observatory = Observatory(
     Telescope(pupil),
     (Instrument("imager", detector=detector),),
     observer=L2HaloObserver.from_default(),
+)
+
+# Or on an existing observatory, with a host check of the event times.
+observatory = dataclasses.replace(observatory, observer=GeocentricObserver())
+observatory.observer.require_covers(
+    Epoch(2451545.0), jnp.array([0.0, 10.0]), "the exposure times"
 )
 ```
 
