@@ -15,6 +15,7 @@ from hwoutils.epoch import Epoch
 from hwoutils.leaves import as_float_leaf
 from hwoutils.provenance import StampMismatchError
 from hwoutils.testing import ulps
+from orbix.observatory import GeocentricObserver
 
 import optixstuff as ox
 from optixstuff.spectral import Band, Quadrature, Transmission
@@ -433,7 +434,9 @@ def test_t11_names_and_selection():
     Contract, exact. Duplicate, empty, all-digit and bracketed names raise;
     ``select`` of a missing name lists the names; ``select`` works under jit
     and vmap and picks the named configuration, not the first; a lone
-    ``Instrument`` raises a ``TypeError`` that shows the tuple form.
+    ``Instrument`` raises a ``TypeError`` that shows the tuple form. The
+    observer is stated or None, and anything but an orbix observer (a bare
+    position array) raises a ``TypeError``.
     """
     telescope = ox.Telescope(_pupil())
     for bad in ("", "7", "a[0]", "a b", "1x"):
@@ -445,7 +448,12 @@ def test_t11_names_and_selection():
         ox.Observatory(telescope, _config("a"))
     with pytest.raises(ValueError, match="at least one"):
         ox.Observatory(telescope, ())
+    with pytest.raises(TypeError, match="AbstractObserver"):
+        ox.Observatory(telescope, (_config("a"),), observer=jnp.zeros(3))
+    observer = GeocentricObserver()
+    assert ox.Observatory(telescope, (_config("a"),), observer).observer is observer
     observatory = _two_filters()
+    assert observatory.observer is None
     assert observatory.names == ("red", "blue")
     with pytest.raises(ValueError, match=r"\['red', 'blue'\]"):
         observatory.select("missing")

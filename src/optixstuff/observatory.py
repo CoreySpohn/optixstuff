@@ -9,6 +9,7 @@ import numpy as np
 from hwoutils.constants import arcsec2mas
 from hwoutils.provenance import build_stamps, compare_stamps
 from jaxtyping import Array
+from orbix.observatory import AbstractObserver
 
 from optixstuff.coronagraph import AbstractCoronagraph
 from optixstuff.detector import AbstractDetector
@@ -180,16 +181,24 @@ class Observatory(eqx.Module):
     leaves. Select a configuration with :meth:`select`; a raw assignment into
     the tree is not revalidated until the next ``select``.
 
+    The observer is the trajectory of the telescope
+    (``orbix.observatory.AbstractObserver``), which the parallax of field
+    sources is measured from. It belongs here: swapping the telescope or an
+    instrument leaves it unchanged. ``None`` means not stated; a renderer that
+    needs the observer (a scene with field sources) refuses it.
+
     Attributes:
         telescope: The shared telescope.
         instruments: The configurations, with unique names.
+        observer: Trajectory of the telescope, or None when not stated.
     """
 
     telescope: Telescope
     instruments: tuple[Instrument, ...] = eqx.field(converter=_instruments)
+    observer: AbstractObserver | None = None
 
     def __check_init__(self):
-        """Require types, a configuration, unique names and a matching pupil.
+        """Require types, a configuration, unique names, a pupil match, an observer.
 
         Every coronagraph (every child of a multiband product) must carry a
         lambda/D frame of the telescope's diameter, and two known, different
@@ -208,6 +217,14 @@ class Observatory(eqx.Module):
             raise ValueError(f"instrument names repeat: {repeated}")
         for instrument in self.instruments:
             _check_configuration(instrument, self.telescope)
+        if self.observer is not None and not isinstance(
+            self.observer, AbstractObserver
+        ):
+            raise TypeError(
+                "observer must be an orbix.observatory.AbstractObserver (for "
+                "example L2HaloObserver.from_default()) or None; got "
+                f"{type(self.observer).__name__}"
+            )
 
     @property
     def names(self) -> tuple[str, ...]:
