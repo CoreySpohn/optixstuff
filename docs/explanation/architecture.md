@@ -23,7 +23,7 @@ One screen maps who owns what and which call takes which:
 | `AbstractPupil` (`SimplePupil`, `SegmentedPupil`) | collecting area, diameters, optional `pupil_id` | you | `Telescope` |
 | `Telescope` | one pupil, the shared mirror-coating train | you | `Observatory` |
 | `Instrument` | one named configuration: its train, coronagraph, detector, disperser, speckle field, flux scale, warm emission | you | `Observatory` |
-| `Observatory` | one telescope and the tuple of configurations | you | `Observatory.select(name)` |
+| `Observatory` | one telescope, the tuple of configurations, the optional observer (the telescope's trajectory) | you | `Observatory.select(name)` |
 | `SelectedInstrument` | two references, a telescope and one configuration; no leaf of its own | `observatory.select(name)` | rate, image and exposure-time calls |
 
 An `Exposure` holds only the name of the configuration it observes with; the
@@ -235,6 +235,31 @@ This example needs a built observatory.
 bigger = eqx.tree_at(lambda o: o.telescope.pupil.collecting_area_m2, observatory, 30.0)
 selected = bigger.select("imager")  # checked here, before any trace
 ```
+
+The observatory also holds the observer, the trajectory of the telescope
+(an `orbix.observatory.AbstractObserver`), in its `observer` field. Field
+sources and field galaxies move by parallax, and their parallax is measured
+from the observer's position, so the observer belongs to the observatory: it
+stays the same when the telescope or an instrument is swapped. It is not part
+of the selected view: `SelectedInstrument` holds the telescope and one
+configuration, and `image_reads()` lists the hardware paths of that view only.
+An image of a scene with field sources reads `observatory.observer` as well. The
+default is `None`, not stated; a renderer refuses a scene with field sources
+until one is set, and renders any other scene. To add an observer to a built
+observatory, replace the field:
+
+```python notest
+import dataclasses
+
+from orbix.observatory import L2HaloObserver
+
+observatory = dataclasses.replace(observatory, observer=L2HaloObserver.from_default())
+```
+
+A tabulated observer (`orbix.observatory.PrecomputedObserver`) covers only its
+table's span. A renderer checks a concrete event time against that span and
+refuses one outside it; a traced time cannot be checked, so the caller checks
+it on the host before the trace.
 
 Two configurations built from one detector (or coronagraph) object hold
 independent copies of its leaves: changing the detector of one leaves the other

@@ -544,7 +544,12 @@ class SelectedInstrument(eqx.Module):
         raise ValueError(f"unknown attribute {attribute!r} for owner_path")
 
     def image_reads(self) -> tuple[str, ...]:
-        """Every hardware path an image of this configuration depends on.
+        """Every hardware path of the selected view an image depends on.
+
+        The list covers the selected view only: the telescope and the
+        configuration. An image of a scene with field sources also reads
+        ``observatory.observer``, the telescope trajectory the parallax is
+        measured from, which the view does not hold and this list does not name.
 
         The set follows the structure of the telescope and the configuration:
         each of their non-static fields is one read, so a field added to either
