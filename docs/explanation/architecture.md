@@ -23,7 +23,7 @@ One screen maps who owns what and which call takes which:
 | `AbstractPupil` (`SimplePupil`, `SegmentedPupil`) | collecting area, diameters, optional `pupil_id` | you | `Telescope` |
 | `Telescope` | one pupil, the shared mirror-coating train | you | `Observatory` |
 | `Instrument` | one named configuration: its train, coronagraph, detector, disperser, speckle field, flux scale, warm emission | you | `Observatory` |
-| `Observatory` | one telescope and the tuple of configurations | you | `Observatory.select(name)` |
+| `Observatory` | one telescope, the tuple of configurations, the optional observer (the telescope's trajectory) | you | `Observatory.select(name)` |
 | `SelectedInstrument` | two references, a telescope and one configuration; no leaf of its own | `observatory.select(name)` | rate, image and exposure-time calls |
 
 An `Exposure` holds only the name of the configuration it observes with; the
@@ -236,6 +236,31 @@ bigger = eqx.tree_at(lambda o: o.telescope.pupil.collecting_area_m2, observatory
 selected = bigger.select("imager")  # checked here, before any trace
 ```
 
+The observatory also holds the observer, the trajectory of the telescope
+(an `orbix.observatory.AbstractObserver`), in its `observer` field. Field
+sources and field galaxies move by parallax, and their parallax is measured
+from the observer's position, so the observer belongs to the observatory: it
+stays the same when the telescope or an instrument is swapped. It is not part
+of the selected view: `SelectedInstrument` holds the telescope and one
+configuration, and `image_reads()` lists the hardware paths of that view only.
+An image of a scene with field sources reads `observatory.observer` as well. The
+default is `None`, not stated; a renderer refuses a scene with field sources
+until one is set, and renders any other scene. To add an observer to a built
+observatory, replace the field:
+
+```python notest
+import dataclasses
+
+from orbix.observatory import L2HaloObserver
+
+observatory = dataclasses.replace(observatory, observer=L2HaloObserver.from_default())
+```
+
+A tabulated observer (`orbix.observatory.PrecomputedObserver`) covers only its
+table's span. A renderer checks a concrete event time against that span and
+refuses one outside it; a traced time cannot be checked, so the caller checks
+it on the host before the trace.
+
 Two configurations built from one detector (or coronagraph) object hold
 independent copies of its leaves: changing the detector of one leaves the other
 unchanged. The container does not own simulation logic; it just holds hardware.
@@ -323,8 +348,29 @@ static host floats in float64, fixed at construction, so a pupil's frame and
 its sampled mask do not depend on the precision of its leaves. The collecting
 area is the pupil's only leaf, the quantity to batch, differentiate or fit. A
 traced or array diameter is refused at construction; to change a diameter,
-build a new pupil (`dataclasses.replace` on a `SimplePupil`, or the
-constructor); the next `select` repeats the frame check against it.
+build a new pupil; the next `select` repeats the frame check against it. A
+`SimplePupil` stores its diameters, so `dataclasses.replace` sets one. A
+`SegmentedPupil` derives its diameters from the ring count, the segment size and
+the gap, so neither `eqx.tree_at` nor `dataclasses.replace` sets one: build it
+again with the segment size and gap scaled together, which scales every length
+of the layout by one factor. The resized pupil is another prescription and does
+not inherit the old `pupil_id`.
+
+```python
+import math
+
+from optixstuff import SegmentedPupil
+
+pupil = SegmentedPupil(n_rings=2, segment_point_to_point_m=1.2, segment_gap_m=0.01)
+scale = 8.0 / pupil.circumscribed_diameter_m
+resized = SegmentedPupil(
+    n_rings=pupil.n_rings,
+    segment_point_to_point_m=pupil.segment_point_to_point_m * scale,
+    segment_gap_m=pupil.segment_gap_m * scale,
+)
+assert math.isclose(resized.circumscribed_diameter_m, 8.0)
+```
+
 `pupil.frame(reference_wavelength_nm, convention="circumscribed")` creates a
 shared `Frame` without asking the consumer to repeat a diameter conversion.
 For segmented apertures the inscribed circle follows the scalloped outer outline,
