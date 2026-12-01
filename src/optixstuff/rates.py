@@ -4,10 +4,9 @@ from collections.abc import Sequence
 from typing import Literal
 
 import equinox as eqx
-import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import as_leaf
+from hwoutils.leaves import as_leaf, is_traced
 from hwoutils.numerics import COARSEST
 from jax.typing import ArrayLike
 from jaxtyping import Array
@@ -223,7 +222,7 @@ class Rates(eqx.Module):
     def _check_flags(self):
         """Require ``supported`` to imply ``static_supported`` on concrete flags."""
         strict, static = self.supported, self.static_supported
-        if static is None or isinstance(static, jax.core.Tracer):
+        if static is None or is_traced(static):
             return
         if strict is None:
             if not np.all(np.asarray(static)):
@@ -231,7 +230,7 @@ class Rates(eqx.Module):
                     "supported=None beside a static_supported with a False entry"
                 )
             return
-        if isinstance(strict, jax.core.Tracer):
+        if is_traced(strict):
             return
         if np.any(np.asarray(strict) & ~np.asarray(static)):
             raise ValueError("supported is True where static_supported is False")

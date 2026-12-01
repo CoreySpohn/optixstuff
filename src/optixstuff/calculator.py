@@ -13,9 +13,8 @@ from ``Instrument.warm_emission``, and the stray-light companions are zero.
 """
 
 import equinox as eqx
-import jax
 import jax.numpy as jnp
-from hwoutils.leaves import as_float_leaf
+from hwoutils.leaves import as_float_leaf, require_range
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
@@ -59,16 +58,15 @@ class PostProcessing(eqx.Module):
 
     def __check_init__(self):
         """Reject concrete nonfinite or out-of-range values."""
-        for value in (self.speckle_residual_fraction, self.exozodi_residual_fraction):
-            if not isinstance(value, jax.core.Tracer) and not bool(
-                jnp.all(jnp.isfinite(value) & (value >= 0) & (value <= 1))
-            ):
-                raise ValueError("residual fractions must be finite and in [0, 1]")
-        value = self.background_variance_factor
-        if not isinstance(value, jax.core.Tracer) and not bool(
-            jnp.all(jnp.isfinite(value) & (value >= 1))
-        ):
-            raise ValueError("background_variance_factor must be finite and >= 1")
+        require_range(
+            "speckle_residual_fraction", self.speckle_residual_fraction, 0.0, 1.0
+        )
+        require_range(
+            "exozodi_residual_fraction", self.exozodi_residual_fraction, 0.0, 1.0
+        )
+        require_range(
+            "background_variance_factor", self.background_variance_factor, 1.0
+        )
 
 
 class ExposureTime(eqx.Module):

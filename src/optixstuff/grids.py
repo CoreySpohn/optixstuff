@@ -18,7 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import arcsec2rad, two_pi
 from hwoutils.conversions import lambda_d_to_arcsec
-from hwoutils.leaves import as_leaf, canonical
+from hwoutils.leaves import as_leaf, canonical, holds_tracer, is_traced
 from hwoutils.map_coordinates import map_coordinates
 from hwoutils.numerics import COARSEST, eps
 from hwoutils.precision import float_dtype, like, precision_of
@@ -30,19 +30,9 @@ class _XY(NamedTuple):
     y: object
 
 
-def _traced(*values) -> bool:
-    """Whether any value, or any entry of a nested sequence, is a JAX tracer."""
-    for value in values:
-        if isinstance(value, jax.core.Tracer):
-            return True
-        if isinstance(value, (tuple, list)) and _traced(*value):
-            return True
-    return False
-
-
 def _cos_sin(angle_deg):
     """Cosine and sine of a degree angle; host floats unless the angle is traced."""
-    if isinstance(angle_deg, jax.core.Tracer):
+    if is_traced(angle_deg):
         angle = jnp.radians(angle_deg)
         return jnp.cos(angle), jnp.sin(angle)
     angle = math.radians(angle_deg)
@@ -122,7 +112,7 @@ class SkyOrientation:
 
     def __post_init__(self):
         """Canonicalize host values and reject undefined orientations."""
-        if not isinstance(self.pa_y_deg, jax.core.Tracer):
+        if not is_traced(self.pa_y_deg):
             object.__setattr__(self, "pa_y_deg", float(self.pa_y_deg))
             if not math.isfinite(self.pa_y_deg):
                 raise ValueError("orientation needs finite pa_y_deg")
@@ -166,7 +156,7 @@ class _Sky(NamedTuple):
 
 def _checked_wavelength(wavelength_nm):
     """Return a concrete positive float, or a traced wavelength unchanged."""
-    if isinstance(wavelength_nm, jax.core.Tracer):
+    if is_traced(wavelength_nm):
         return wavelength_nm
     wavelength_nm = float(wavelength_nm)
     if not math.isfinite(wavelength_nm) or wavelength_nm <= 0:
@@ -214,7 +204,7 @@ class PixelGrid:
         shape = tuple(index(n) for n in self.shape)
         if len(shape) != 2 or min(shape) < 1:
             raise ValueError("shape must contain positive (ny, nx)")
-        if _traced(self.basis):
+        if holds_tracer(self.basis):
             if len(self.basis) != 2 or any(len(row) != 2 for row in self.basis):
                 raise ValueError("basis must have shape (2, 2)")
             basis = tuple(tuple(row) for row in self.basis)
@@ -349,7 +339,7 @@ class PixelGrid:
         if dtype is None:
             dtype = (
                 jnp.result_type(*self.basis[0], *self.basis[1])
-                if _traced(self.basis)
+                if holds_tracer(self.basis)
                 else float_dtype()
             )
         rows, columns = jnp.indices(self.shape, dtype=dtype)
@@ -791,7 +781,7 @@ def _validate_reconstruction(reconstruction):
 def _same_orientation(first, second):
     """Equality that never converts a traced angle to a host bool."""
     return first is second or (
-        not _traced(first.pa_y_deg, second.pa_y_deg) and first == second
+        not holds_tracer((first.pa_y_deg, second.pa_y_deg)) and first == second
     )
 
 
@@ -812,7 +802,7 @@ def _pixel_map(source, target):
         if source.orientation is None
         else (source.orientation.pa_y_deg, target.orientation.pa_y_deg)
     )
-    traced = _traced(source.basis, target.basis, angles)
+    traced = holds_tracer((source.basis, target.basis, angles))
     xp = jnp if traced else np
     dtype = (
         jnp.result_type(
@@ -852,7 +842,7 @@ def _band_limited_matrix(n_source, positions, width, pad_factor, dtype, integrat
     Positions and width may be traced; the matrix is then built with JAX
     operations and is differentiable in both. Host inputs give a NumPy matrix.
     """
-    xp = jnp if _traced(positions, width) else np
+    xp = jnp if holds_tracer((positions, width)) else np
     positions = xp.asarray(positions)
     samples = np.arange(n_source, dtype=dtype)
     n_padded = math.ceil(pad_factor * n_source)
@@ -1018,7 +1008,7 @@ def _cubic_spline_matrix(n_source, positions, width, dtype, integrate):
     samples the spline at p, zero outside the footprint. Positions and width
     may be traced; the matrix is then built with JAX operations.
     """
-    xp = jnp if _traced(positions, width) else np
+    xp = jnp if holds_tracer((positions, width)) else np
     positions = xp.asarray(positions)
     knots = np.arange(-2, n_source + 2, dtype=positions.dtype)
     if integrate:
@@ -1052,7 +1042,7 @@ def _footprint_matrix(n_source, positions, width, reconstruction, dtype):
     if reconstruction == "cubic_spline":
         return _cubic_spline_matrix(n_source, positions, width, dtype, True)
     antiderivative = _LOCAL_ANTIDERIVATIVE[reconstruction]
-    xp = jnp if _traced(positions, width) else np
+    xp = jnp if holds_tracer((positions, width)) else np
     positions = xp.asarray(positions)
     samples = np.arange(n_source, dtype=positions.dtype)
     high = positions[:, None] + width / 2 - samples
@@ -1073,14 +1063,14 @@ def _require_axis_aligned(name, source_grid, target_grid, mapping):
     if (
         source is not None
         and not _same_orientation(source, target)
-        and _traced(source.pa_y_deg, target.pa_y_deg)
+        and holds_tracer((source.pa_y_deg, target.pa_y_deg))
     ):
         raise NotImplementedError(
             f"{name} reconstruction does not support a traced orientation angle "
             "that differs between the grids; give both grids one orientation"
         )
     for matrix in (source_grid.basis, target_grid.basis, mapping):
-        if _traced(matrix) or isinstance(matrix, jax.core.Tracer):
+        if holds_tracer(matrix):
             continue  # a traced basis keeps the diagonal form it was built with
         matrix = np.asarray(matrix)
         tolerance = 32 * np.finfo(float).eps * np.max(np.abs(matrix))
@@ -1099,7 +1089,7 @@ def _check_shift(shift_pix):
     """
     if shift_pix is None:
         return None
-    if isinstance(shift_pix, jax.core.Tracer):
+    if is_traced(shift_pix):
         shift = shift_pix
         if shift.shape != (2,):
             raise ValueError("shift_pix must have shape (2,): (columns, rows)")
@@ -1138,7 +1128,7 @@ def _axis_positions(source_grid, target_grid, mapping, shift, data):
     ``data`` is the image read; a traced map or shift is cast like it, so the
     positions take the image's precision.
     """
-    traced = _traced(mapping, shift)
+    traced = holds_tracer((mapping, shift))
     xp = jnp if traced else np
     dtype = mapping.dtype
     if traced:
@@ -1321,7 +1311,7 @@ def _read_margins(source_grid, target_grid, reconstruction, measure, mapping):
     ):
         return sampling, sampling
     deposit = _deposits(source_grid, target_grid, measure, reconstruction)
-    traced = _traced(deposit, mapping)
+    traced = holds_tracer((deposit, mapping))
     if not traced and not deposit:
         return sampling, sampling
     half_support = _DEPOSIT_HALF_SUPPORT[reconstruction]
@@ -1346,7 +1336,7 @@ def _all_valid(xp, valid, first_x, last_x, first_y, last_y):
     ny, nx = valid.shape
     counts = xp.cumsum(xp.cumsum(xp.asarray(valid, dtype=xp.int32), axis=0), axis=1)
     table = xp.pad(counts, ((1, 0), (1, 0)))
-    geometry = jnp if _traced(first_x, last_x, first_y, last_y) else np
+    geometry = jnp if holds_tracer((first_x, last_x, first_y, last_y)) else np
     x0, x1 = (geometry.clip(i, 0, nx).astype(np.int32) for i in (first_x, last_x + 1))
     y0, y1 = (geometry.clip(i, 0, ny).astype(np.int32) for i in (first_y, last_y + 1))
     count = table[y1, x1] - table[y0, x1] - table[y1, x0] + table[y0, x0]
@@ -1458,12 +1448,12 @@ def coverage(
         margin_x, margin_y = _read_margins(
             source_grid, target_grid, reconstruction, measure, mapping
         )
-    traced = _traced(mapping, shift)
+    traced = holds_tracer((mapping, shift))
     xp = jnp if traced else np
     dtype = mapping.dtype
     if traced:
         # The traced values set the precision; mixed precisions are refused.
-        owners = tuple(v for v in (mapping, shift) if isinstance(v, jax.core.Tracer))
+        owners = tuple(v for v in (mapping, shift) if is_traced(v))
         dtype = precision_of(owners)
         mapping = like(mapping, owners)
         shift = None if shift is None else like(shift, owners)
@@ -1514,7 +1504,7 @@ def coverage(
     last_x = xp.ceil(xs.max(axis=0) + margin_x - slack_x + 0.5) - 1
     first_y = xp.floor(ys.min(axis=0) - margin_y + slack_y - 0.5) + 1
     last_y = xp.ceil(ys.max(axis=0) + margin_y - slack_y + 0.5) - 1
-    mask_backend = jnp if traced or _traced(valid) else np
+    mask_backend = jnp if traced or holds_tracer(valid) else np
     return covered & _all_valid(mask_backend, valid, first_x, last_x, first_y, last_y)
 
 
@@ -1642,7 +1632,7 @@ def _resample(image, target_grid, reconstruction, pad_factor, shift):
     selected = image.reconstruction if reconstruction is None else reconstruction
     _validate_reconstruction(selected)
     mapping = _pixel_map(source_grid, target_grid)
-    traced = _traced(mapping)
+    traced = holds_tracer(mapping)
     output_reconstruction = image.reconstruction
     # A traced scale cannot pick the output reconstruction on the host; the
     # source reconstruction is kept.
@@ -1717,7 +1707,7 @@ def _resample(image, target_grid, reconstruction, pad_factor, shift):
             # Sampling moves the sampling points opposite to the image;
             # deposition moves the target pixels with it. A traced shift or
             # map is cast like the image, whose precision the read keeps.
-            if _traced(mapping, shift):
+            if holds_tracer((mapping, shift)):
                 step, step_map = like(shift, data), like(mapping, data)
             else:
                 step, step_map = shift, mapping
@@ -1736,7 +1726,7 @@ def _resample(image, target_grid, reconstruction, pad_factor, shift):
                 from_grid.center_x,
                 from_grid.center_y,
             )
-            traced_delta = isinstance(delta, jax.core.Tracer)
+            traced_delta = is_traced(delta)
             if delta is not None:
                 # A traced displacement joins the host origin at the image's
                 # precision, never the x64 flag's.

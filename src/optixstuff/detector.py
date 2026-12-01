@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import jax.scipy.special as jsp
 import numpy as np
-from hwoutils.leaves import as_float_leaf
+from hwoutils.leaves import as_float_leaf, require_range
 from hwoutils.precision import float_dtype, require_float64
 from jax.typing import ArrayLike
 from jaxtyping import Array
@@ -20,15 +20,6 @@ from optixstuff.exposure import FramePlan
 from optixstuff.grids import PixelGrid
 from optixstuff.rates import RATE_FLOOR_RTOL, Rates, _component_shape, floor_rate
 from optixstuff.spectral import Knots, as_knots
-
-
-def _check_range(name, value, low, high=float("inf")):
-    """Reject concrete nonfinite or out-of-range construction parameters."""
-    value = jnp.asarray(value)
-    if not isinstance(value, jax.core.Tracer) and not bool(
-        jnp.all(jnp.isfinite(value) & (value >= low) & (value <= high))
-    ):
-        raise ValueError(f"{name} must be finite and in [{low}, {high}]")
 
 
 def _per_band_pixels(n_pix, rate):
@@ -176,18 +167,18 @@ class AbstractDetector(eqx.Module):
         """Validate host geometry, survival and per-pixel hardware parameters."""
         if not isfinite(self.pixel_scale_arcsec) or self.pixel_scale_arcsec <= 0:
             raise ValueError("pixel_scale_arcsec must be finite and positive")
-        _check_range("survival_fraction", self.survival_fraction, 0.0, 1.0)
+        require_range("survival_fraction", self.survival_fraction, 0.0, 1.0)
         for name in (
             "dark_current_e_per_pixel_s",
             "clock_induced_charge_e_per_pixel_frame",
             "read_noise_e_rms",
             "read_time_s",
         ):
-            _check_range(name, getattr(self, name), 0.0)
-        _check_range("excess_noise_factor_sq", self.excess_noise_factor_sq, 1.0)
+            require_range(name, getattr(self, name), 0.0)
+        require_range("excess_noise_factor_sq", self.excess_noise_factor_sq, 1.0)
         if self.photon_counting:
-            _check_range("read_noise_e_rms", self.read_noise_e_rms, 0.0, 0.0)
-            _check_range(
+            require_range("read_noise_e_rms", self.read_noise_e_rms, 0.0, 0.0)
+            require_range(
                 "excess_noise_factor_sq", self.excess_noise_factor_sq, 1.0, 1.0
             )
 
@@ -689,7 +680,7 @@ class Detector(AbstractDetector):
 
     def __check_init__(self):
         """Validate concrete QE values and measured wavelength samples."""
-        _check_range("QE", self._qe, 0.0, 1.0)
+        require_range("QE", self._qe, 0.0, 1.0)
         if self._qe.ndim != 0:
             raise ValueError("constant QE must be scalar")
         if self._qe_knots is not None:
@@ -698,7 +689,7 @@ class Detector(AbstractDetector):
                 raise ValueError(
                     "QE curve requires matching 1D arrays with >=2 samples"
                 )
-            _check_range("QE", qe, 0.0, 1.0)
+            require_range("QE", qe, 0.0, 1.0)
 
     def quantum_efficiency(self, wavelength_nm: ArrayLike) -> Array:
         """Return constant or linearly interpolated QE at every input wavelength.

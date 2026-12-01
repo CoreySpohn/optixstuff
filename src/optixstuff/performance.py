@@ -18,7 +18,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.interpolation import interp_linear
-from hwoutils.leaves import HostGrid, as_float_leaf, canonical, is_traced
+from hwoutils.leaves import (
+    HostGrid,
+    as_float_leaf,
+    canonical,
+    is_concrete,
+    is_traced,
+)
 from hwoutils.map_coordinates import map_coordinates
 from hwoutils.numerics import COARSEST
 from hwoutils.precision import host_build, like, precision_of
@@ -353,7 +359,7 @@ def _circle_square_weights(rows, cols, radius):
 
 
 def _require_host_photometry(*inputs):
-    if any(is_traced(value) for value in jax.tree.leaves(inputs)):
+    if not is_concrete(inputs):
         raise TypeError(
             "Photometry preparation requires concrete images and coordinates"
         )
@@ -1246,7 +1252,7 @@ def _circular_ring_weights(grid, separation, rule, factor):
 
 
 def _refuse_traced_axis(axis, name):
-    if any(is_traced(leaf) for leaf in jax.tree.leaves(axis)):
+    if not is_concrete(axis):
         raise TypeError(
             f"{name} must be concrete: a record's axes are static float64 host "
             "grids. Build the record on a concrete axis outside the traced "
@@ -1275,7 +1281,7 @@ def _profile_fit(x, values, interpolation):
     """
     if len(x) == 1:
         return None
-    if isinstance(values, (jax.Array, jax.core.Tracer)):
+    if isinstance(values, jax.Array):
         dtype = values.dtype
         y = values
         if interpolation == "log":
@@ -1509,7 +1515,7 @@ class SampledProfile(eqx.Module):
 
 
 def _within_samples(x, separation_lod):
-    xp = jnp if isinstance(separation_lod, (jax.Array, jax.core.Tracer)) else np
+    xp = jnp if isinstance(separation_lod, jax.Array) else np
     # Support is an inclusive decision at the shared coordinate resolution,
     # made against the static host axis. The interpolant still reads at the
     # record's precision.
@@ -1606,7 +1612,7 @@ def _require(ok, value, message):
     Concrete inputs raise ``ValueError``; traced inputs raise at run time
     through ``equinox.error_if``, so the check survives ``jit`` and ``vmap``.
     """
-    if isinstance(ok, jax.core.Tracer) or isinstance(value, jax.core.Tracer):
+    if is_traced(ok) or is_traced(value):
         return eqx.error_if(jnp.asarray(value), ~jnp.all(ok), message)
     if not np.all(np.asarray(ok)):
         raise ValueError(message)

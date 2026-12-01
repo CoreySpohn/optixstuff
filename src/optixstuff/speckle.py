@@ -16,7 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 from equinox import AbstractVar
 from hwoutils.epoch import Epoch, elapsed_seconds
-from hwoutils.leaves import as_complex_leaf, as_float_leaf
+from hwoutils.leaves import as_complex_leaf, as_float_leaf, require_range
 from hwoutils.precision import like
 from jax.typing import ArrayLike
 from jaxtyping import Array
@@ -110,10 +110,7 @@ class FocalResponse(eqx.Module):
             )
         if self.input_energy.shape not in ((), self.e_nom.shape[:-2]):
             raise ValueError("input_energy must be scalar or match the wavelength axis")
-        if not isinstance(self.input_energy, jax.core.Tracer):
-            energy = np.asarray(self.input_energy)
-            if not np.all(np.isfinite(energy) & (energy > 0)):
-                raise ValueError("input_energy must be positive and finite")
+        require_range("input_energy", self.input_energy, 0.0, open_low=True)
         if (
             self.grid.frame is not None
             and self.reference_wavelength_nm != self.grid.frame.reference_wavelength_nm

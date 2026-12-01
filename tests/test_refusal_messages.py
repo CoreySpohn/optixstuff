@@ -76,24 +76,24 @@ def test_residual_fraction_refusal_message(name):
 
 
 RESIDUAL_MESSAGES = {
-    "speckle_residual_fraction": "residual fractions must be finite and in [0, 1]",
-    "exozodi_residual_fraction": "residual fractions must be finite and in [0, 1]",
+    name: f"{name} must be finite and in [0.0, 1.0]"
+    for name in ("speckle_residual_fraction", "exozodi_residual_fraction")
 }
 
 
 def test_background_variance_factor_refusal_message():
     """Fails if the variance-factor refusal changes wording."""
     message = _refusal(ox.PostProcessing, background_variance_factor=0.5)
-    assert message == "background_variance_factor must be finite and >= 1"
+    assert message == "background_variance_factor must be finite and in [1.0, inf]"
 
 
 @pytest.mark.parametrize(
     ("args", "message"),
     [
-        ((0.0, 0.5), "temperature_K must be finite and positive"),
-        ((np.nan, 0.5), "temperature_K must be finite and positive"),
-        ((290.0, 1.2), "effective_emissivity must lie in [0, 1]"),
-        ((290.0, -0.1), "effective_emissivity must lie in [0, 1]"),
+        ((0.0, 0.5), "temperature_K must be finite and in (0.0, inf]"),
+        ((np.nan, 0.5), "temperature_K must be finite and in (0.0, inf]"),
+        ((290.0, 1.2), "effective_emissivity must be finite and in [0.0, 1.0]"),
+        ((290.0, -0.1), "effective_emissivity must be finite and in [0.0, 1.0]"),
     ],
 )
 def test_warm_emission_refusal_messages(args, message):
@@ -108,14 +108,14 @@ def test_warm_emission_refusal_messages(args, message):
 def test_flux_scale_refusal_message(bad):
     """Fails if the flux-scale refusal changes wording."""
     message = _refusal(ox.Instrument, "imager", detector=_detector(), flux_scale=bad)
-    assert message == "flux_scale must be finite and positive"
+    assert message == "flux_scale must be finite and in (0.0, inf]"
 
 
 @pytest.mark.parametrize("bad", [-1, 0, np.inf])
 def test_frame_time_refusal_message(bad):
     """Fails if the frame-time refusal changes wording."""
     message = _refusal(ox.FramePlan, bad, 1)
-    assert message == "frame_time_s must be finite and strictly positive"
+    assert message == "frame_time_s must be finite and in (0.0, inf]"
 
 
 def test_n_frames_refusal_message():
@@ -130,4 +130,4 @@ def test_input_energy_refusal_message(linear_speckle, bad):
     response = linear_speckle.response
     with pytest.raises(ValueError) as err:
         replace(response, input_energy=jnp.asarray(bad))
-    assert str(err.value) == "input_energy must be positive and finite"
+    assert str(err.value) == "input_energy must be finite and in (0.0, inf]"

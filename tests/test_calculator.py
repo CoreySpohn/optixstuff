@@ -96,9 +96,9 @@ def test_snr_is_detector_statistics_plus_residual_squares():
     )
     np.testing.assert_array_equal(ox.snr(rates, detector, 0.0, **kwargs), [0.0])
     for bad in (-0.01, 1.01, np.nan):
-        with pytest.raises(ValueError, match=r"\[0, 1\]"):
+        with pytest.raises(ValueError, match=r"\[0.0, 1.0\]"):
             ox.PostProcessing(bad, 0, background_variance_factor=1.0)
-        with pytest.raises(ValueError, match=r"\[0, 1\]"):
+        with pytest.raises(ValueError, match=r"\[0.0, 1.0\]"):
             ox.PostProcessing(0, bad, background_variance_factor=1.0)
 
 

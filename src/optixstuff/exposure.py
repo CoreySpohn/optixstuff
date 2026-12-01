@@ -6,7 +6,13 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.conversions import mas_to_arcsec
 from hwoutils.epoch import Epoch
-from hwoutils.leaves import as_float_leaf, as_leaf, is_traced
+from hwoutils.leaves import (
+    as_float_leaf,
+    as_leaf,
+    is_concrete,
+    is_traced,
+    require_range,
+)
 from hwoutils.precision import PrecisionError, require_float64
 
 from optixstuff.grids import SkyOrientation
@@ -39,7 +45,7 @@ def _timing_dtype(*values):
 def _timing_arraylike(value):
     """Normalize sequences while retaining checked host integer conversion."""
     if isinstance(value, (tuple, list)):
-        traced = any(is_traced(item) for item in jax.tree.leaves(value))
+        traced = not is_concrete(value)
         return jnp.asarray(value) if traced else np.asarray(value)
     return value
 
@@ -86,11 +92,8 @@ class FramePlan(eqx.Module):
     def __check_init__(self):
         """Validate field shapes and concrete values before the plan is used."""
         _band_shape(self.frame_time_s.shape, self.n_frames.shape)
-        if not isinstance(self.frame_time_s, jax.core.Tracer):
-            frame = np.asarray(self.frame_time_s)
-            if np.iscomplexobj(frame) or not np.all(np.isfinite(frame) & (frame > 0)):
-                raise ValueError("frame_time_s must be finite and strictly positive")
-        if not isinstance(self.n_frames, jax.core.Tracer):
+        require_range("frame_time_s", self.frame_time_s, 0.0, open_low=True)
+        if not is_traced(self.n_frames):
             count = np.asarray(self.n_frames)
             if np.iscomplexobj(count) or not np.all(
                 np.isnan(count)
@@ -327,7 +330,7 @@ class Exposure(eqx.Module):
             raise ValueError("bands must be a nonempty tuple of Band")
         if self.plan is not None and jnp.ndim(self.time_d) == 0:
             for leaf in (self.plan.frame_time_s, self.plan.n_frames):
-                if not isinstance(leaf, jax.core.Tracer) and leaf.shape not in (
+                if not is_traced(leaf) and leaf.shape not in (
                     (),
                     (len(self.bands),),
                 ):
@@ -365,7 +368,7 @@ class Exposure(eqx.Module):
                 f"of {shift!r} d between the two epochs. Build the event on "
                 "the target epoch from the original host date."
             )
-        if isinstance(time_d, jax.core.Tracer):
+        if is_traced(time_d):
             require_float64("Traced epoch shift (or build the event on the target)")
             time_d = time_d + shift
         else:

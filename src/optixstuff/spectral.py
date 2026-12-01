@@ -18,7 +18,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import HostGrid, as_float_leaf, is_traced
+from hwoutils.leaves import HostGrid, as_float_leaf, is_concrete, is_traced
 from hwoutils.numerics import COARSEST, same, same_tolerance
 from hwoutils.precision import host_build
 from numpy.polynomial.legendre import leggauss
@@ -412,7 +412,7 @@ def trapezoid_weights(x):
     x = x.astype(jnp.result_type(x, 1.0))
     if x.ndim < 1 or x.shape[-1] == 0:
         raise ValueError("x must have a nonempty last axis")
-    if not isinstance(x, jax.core.Tracer):
+    if not is_traced(x):
         values = np.asarray(x)
         if not np.all(np.isfinite(values)) or np.any(np.diff(values, axis=-1) <= 0):
             raise ValueError("x must be finite and strictly increasing")
@@ -619,13 +619,6 @@ def _piece_order(order, cycles):
     return max(order, 2 * math.ceil((order + NODES_PER_CYCLE * cycles) / 2))
 
 
-def _is_traced(quadrature):
-    return any(
-        isinstance(x, jax.core.Tracer)
-        for x in (quadrature.nodes_nm, quadrature.weights_nm)
-    )
-
-
 def _merge_breaks(declared, extra):
     """Sorted breaks of both sources; breaks within the merge tolerance merge.
 
@@ -734,9 +727,7 @@ class Quadrature(eqx.Module):
             )
         if self.weights_nm.shape != shape:
             raise ValueError("weights_nm must match nodes_nm, shape (W, Q)")
-        if not isinstance(self.weights_nm, jax.core.Tracer) and bool(
-            jnp.any(self.weights_nm < 0)
-        ):
+        if not is_traced(self.weights_nm) and bool(jnp.any(self.weights_nm < 0)):
             raise ValueError("weights must be nonnegative")
         if self.pieces is not None and len(self.pieces) != len(self.bands):
             raise ValueError("pieces must hold one row per band")
@@ -911,7 +902,7 @@ class Quadrature(eqx.Module):
         Raises:
             TypeError: If a leaf is traced, that is, under ``jit``.
         """
-        if any(is_traced(leaf) for leaf in jax.tree.leaves(self)):
+        if not is_concrete(self):
             raise TypeError(
                 "Quadrature.digest is host-only: build the rule on the host, "
                 "outside jit, and read its digest there"
@@ -1238,10 +1229,7 @@ class Reduction(eqx.Module):
                 "a hand-made quadrature has no piece layout; build it with "
                 "Quadrature.build"
             )
-        if any(
-            isinstance(x, jax.core.Tracer)
-            for x in (quadrature.nodes_nm, quadrature.weights_nm)
-        ):
+        if not is_concrete(quadrature.nodes_nm, quadrature.weights_nm):
             raise TypeError("build the operator on the host, outside any trace")
         degree = index(degree)
         if degree < 0:
@@ -1506,7 +1494,9 @@ class Resolution(eqx.Module):
         seen = {}
         for quadrature in quadratures:
             layout = quadrature.layout_digest
-            if layout is None or _is_traced(quadrature):
+            if layout is None or not is_concrete(
+                quadrature.nodes_nm, quadrature.weights_nm
+            ):
                 continue
             if seen.setdefault(layout, quadrature.digest) != quadrature.digest:
                 raise ValueError(
@@ -1540,12 +1530,12 @@ class Resolution(eqx.Module):
 
     def _check_nodes(self, quadrature, layout):
         """Refuse a concrete quadrature that is not the one the rule was built for."""
-        if _is_traced(quadrature):
+        if not is_concrete(quadrature.nodes_nm, quadrature.weights_nm):
             return
         for built in self.quadratures:
             if (
                 built.layout_digest == layout
-                and not _is_traced(built)
+                and is_concrete(built.nodes_nm, built.weights_nm)
                 and built.digest != quadrature.digest
             ):
                 raise LookupError(
