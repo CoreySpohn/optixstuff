@@ -11,7 +11,8 @@ from optixstuff.grids import Frame, Image, Measure, PixelGrid
 
 FRAME = Frame(500, 6, "circumscribed")
 #: (shape, pixel step in lambda/D, radius in lambda/D): a 3.5 pixel and a 7 pixel disk.
-GEOMETRIES = [((13, 13), 0.2, 0.7), ((21, 17), 0.1, 0.7)]
+#: The last grid is larger than the source window, so sources move the window origin.
+GEOMETRIES = [((13, 13), 0.2, 0.7), ((21, 17), 0.1, 0.7), ((61, 61), 0.2, 0.7)]
 #: Bound as a fraction of the peak weight, the same form in both dtypes.
 BOUND = {np.dtype(np.float64): 1e-12, np.dtype(np.float32): 2e-4}
 
@@ -92,7 +93,7 @@ def test_sources_of_one_grid_share_one_program():
     per-source path before compiling the body cost dozens. A second set of
     offsets, including ones that move the window origin, costs none.
     """
-    shape, step, radius = GEOMETRIES[0]
+    shape, step, radius = GEOMETRIES[-1]
     rule = Circular(radius)
     image = _image(shape, step, jnp.zeros(()).dtype)
     compiles.install()
