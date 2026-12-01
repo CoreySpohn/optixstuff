@@ -40,9 +40,13 @@ def _offsets(step, n=24):
     ]
 
 
-@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def _lane_dtypes():
+    """The dtypes this precision lane can run: float32 always, float64 under x64."""
+    return (np.float32, np.float64) if jax.config.jax_enable_x64 else (np.float32,)
+
+
 @pytest.mark.parametrize(("shape", "step", "radius"), GEOMETRIES)
-def test_compiled_weights_match_the_op_by_op_body(shape, step, radius, dtype):
+def test_compiled_weights_match_the_op_by_op_body(shape, step, radius):
     """Fails if compiling the source-centred body changes the weights.
 
     Disabling jit runs the same body one operation at a time, which is the
@@ -51,33 +55,33 @@ def test_compiled_weights_match_the_op_by_op_body(shape, step, radius, dtype):
     weight. The float32 bound is 2e-4 (observed 5e-5): the primitive differences
     cancel near the circle edge, so the float32 weights themselves are only that
     close to the float64 ones, and the compiled body is no further from them than the
-    op-by-op body (checked below against float64).
+    op-by-op body (checked below against float64). Each lane runs the dtypes it
+    supports, so no lane skips.
     """
-    if np.dtype(dtype) == np.float64 and not jax.config.jax_enable_x64:
-        pytest.skip("float64 needs x64")
     rule = Circular(radius)
-    image = _image(shape, step, dtype)
-    truth = _image(shape, step, np.float64 if jax.config.jax_enable_x64 else dtype)
-    bound = BOUND[np.dtype(dtype)]
-    worst = worst_truth_compiled = worst_truth_eager = 0.0
-    for position in _offsets(step):
-        compiled = np.asarray(rule.weights(image, position))
-        with jax.disable_jit():
-            eager = np.asarray(rule.weights(image, position))
-        reference = np.asarray(rule.weights(truth, position), dtype=np.float64)
-        scale = max(float(np.max(np.abs(eager))), 1e-300)
-        worst = max(worst, float(np.max(np.abs(compiled - eager))) / scale)
-        worst_truth_compiled = max(
-            worst_truth_compiled, float(np.max(np.abs(compiled - reference)))
-        )
-        worst_truth_eager = max(
-            worst_truth_eager, float(np.max(np.abs(eager - reference)))
-        )
-        assert compiled.dtype == np.dtype(dtype)
-        assert compiled.shape == shape
-    print(f"observed max |compiled - op-by-op| / peak = {worst:.3e}")
-    assert worst <= bound
-    assert worst_truth_compiled <= 2 * worst_truth_eager + bound
+    for dtype in _lane_dtypes():
+        image = _image(shape, step, dtype)
+        truth = _image(shape, step, np.float64 if jax.config.jax_enable_x64 else dtype)
+        bound = BOUND[np.dtype(dtype)]
+        worst = worst_truth_compiled = worst_truth_eager = 0.0
+        for position in _offsets(step):
+            compiled = np.asarray(rule.weights(image, position))
+            with jax.disable_jit():
+                eager = np.asarray(rule.weights(image, position))
+            reference = np.asarray(rule.weights(truth, position), dtype=np.float64)
+            scale = max(float(np.max(np.abs(eager))), 1e-300)
+            worst = max(worst, float(np.max(np.abs(compiled - eager))) / scale)
+            worst_truth_compiled = max(
+                worst_truth_compiled, float(np.max(np.abs(compiled - reference)))
+            )
+            worst_truth_eager = max(
+                worst_truth_eager, float(np.max(np.abs(eager - reference)))
+            )
+            assert compiled.dtype == np.dtype(dtype)
+            assert compiled.shape == shape
+        print(f"{np.dtype(dtype)}: max |compiled - op-by-op| / peak = {worst:.3e}")
+        assert worst <= bound
+        assert worst_truth_compiled <= 1.5 * worst_truth_eager + bound / 20
 
 
 def test_sources_of_one_grid_share_one_program():
