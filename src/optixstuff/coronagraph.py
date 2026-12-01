@@ -469,6 +469,13 @@ class AbstractSceneCoronagraph(AbstractImagingCoronagraph):
     ) -> SceneRender:
         """Redistribute per-pixel flux; only illuminated sources require support.
 
+        The map is linear in the flux: ``render(a + b)`` equals ``render(a)``
+        plus ``render(b)``, and a scalar multiple of the scene scales the
+        result. A band-averaged product whose operator ignores the wavelength
+        lets a caller sum the scenes of several wavelengths before one render.
+        An operator that clips, saturates or normalizes by the total flux must
+        not declare that product band averaged.
+
         Args:
             scene: Per-pixel flux Image of the scene.
             wavelength_nm: Wavelength in nm.
