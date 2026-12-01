@@ -406,6 +406,44 @@ def test_scene_operator_is_chromatic_unless_declared():
     assert not _InstanceDependentScene().scene_operator_achromatic
 
 
+def test_overriding_render_scene_resets_the_achromatic_declaration():
+    """Fails if a new operator silently inherits its parent's achromatic claim.
+
+    A subclass that defines ``render_scene`` and does not set the attribute in
+    its own body is False; one that sets it keeps its value, as does a property;
+    a subclass that leaves ``render_scene`` alone inherits the parent's value.
+    """
+
+    class Overrides(_AchromaticTableScene):
+        def render_scene(self, scene, wavelength_nm, *, grid, shift_pix=None):
+            raise NotImplementedError
+
+    class Redeclares(_AchromaticTableScene):
+        scene_operator_achromatic = True
+
+        def render_scene(self, scene, wavelength_nm, *, grid, shift_pix=None):
+            raise NotImplementedError
+
+    class AsProperty(_AchromaticTableScene):
+        @property
+        def scene_operator_achromatic(self):
+            return self.band_averaged
+
+        def render_scene(self, scene, wavelength_nm, *, grid, shift_pix=None):
+            raise NotImplementedError
+
+    class Inherits(_AchromaticTableScene):
+        pass
+
+    assert _AchromaticTableScene.scene_operator_achromatic is True
+    assert Overrides.scene_operator_achromatic is False
+    assert Overrides().scene_operator_achromatic is False
+    assert Redeclares().scene_operator_achromatic is True
+    assert AsProperty(band_averaged=True).scene_operator_achromatic
+    assert not AsProperty().scene_operator_achromatic
+    assert Inherits().scene_operator_achromatic is True
+
+
 def test_scene_operator_declaration_is_not_a_leaf():
     """Fails if the declaration becomes a pytree leaf or a constructor field."""
     model = _AchromaticTableScene()

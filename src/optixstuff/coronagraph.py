@@ -459,10 +459,23 @@ class AbstractSceneCoronagraph(AbstractImagingCoronagraph):
             before one render. False for an operator that does not declare it,
             which is always correct and only slower for such a caller. A class
             attribute; a model whose answer depends on its construction
-            overrides it with a property.
+            overrides it with a property. A subclass that overrides
+            ``render_scene`` without setting the attribute in its own body is
+            reset to False, so the declaration of a parent never describes a
+            new operator.
     """
 
     scene_operator_achromatic: ClassVar[bool] = False
+
+    def __init_subclass__(cls, **kwargs):
+        """Reset the declaration on a class that defines its own operator.
+
+        Args:
+            **kwargs: Passed to the parent hook (class keywords of the metaclass).
+        """
+        super().__init_subclass__(**kwargs)
+        if "render_scene" in vars(cls) and "scene_operator_achromatic" not in vars(cls):
+            cls.scene_operator_achromatic = False
 
     @property
     @abc.abstractmethod
