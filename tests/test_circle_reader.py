@@ -198,23 +198,36 @@ def test_unknown_interpolation_rejected():
         )
 
 
+def _gaussian_image():
+    y, x = np.indices((16, 20))
+    return np.exp(-((x - 10) ** 2 + (y - 6) ** 2) / 20)
+
+
 @pytest.mark.float64_only(reason="finite-difference gradient reference")
-def test_quintic_coordinate_gradients():
-    """Radius and center derivatives agree with finite differences off tangencies."""
+@pytest.mark.parametrize("interpolation", ["keys", "quintic"])
+@pytest.mark.parametrize("radii", [[2.3, 4.1], [8.5, 9.4]])
+def test_coordinate_gradients(interpolation, radii):
+    """Radius and center derivatives agree with finite differences off tangencies.
+
+    Tolerance basis. The central difference at step 1e-4 has truncation error
+    of order step**2 times the third derivative of the smooth map (about
+    1e-8 to 1e-7); the angular sum adds float64 rounding near 1e-12 / step.
+    atol and rtol of 1e-4 leave three orders of margin. The second radius pair
+    crosses the image edges, so the clipped edge angles are in play.
+    """
     from jax.test_util import check_grads
 
-    y, x = np.indices((16, 20))
-    image = np.exp(-((x - 10) ** 2 + (y - 6) ** 2) / 20)
+    image = _gaussian_image()
 
     def read(parameters):
         return azimuthal_mean_profile(
             image,
             (parameters[0], parameters[1]),
             parameters[2:],
-            interpolation="quintic",
+            interpolation=interpolation,
         ).sum()
 
-    parameters = jnp.array([7.3, 9.2, 2.3, 4.1])
+    parameters = jnp.array([7.3, 9.2, *radii])
     gradient = np.asarray(eqx.filter_jit(jax.grad(read))(parameters))
     assert np.all(np.isfinite(gradient))
     check_grads(
@@ -226,6 +239,30 @@ def test_quintic_coordinate_gradients():
         atol=1e-4,
         rtol=1e-4,
     )
+
+
+@pytest.mark.parametrize("interpolation", ["keys", "quintic"])
+@pytest.mark.parametrize("offset", [0.0, 1e-3, -1e-3, 3.0, -3.0])
+def test_gradients_finite_at_clip_edges(interpolation, offset):
+    """Center and radius gradients stay finite where a circle meets an edge.
+
+    The circles are placed so the row edge ratios (0 - cy) / r and
+    (ny - 1 - cy) / r are exactly -1 and 1 (offset 0) or within 1e-3 of them
+    on either side, and the column ratio is exactly -1; offsets of 3 pixels
+    put circles well outside. Finiteness alone is the claim here; the
+    agreement with finite differences is tested above.
+    """
+    image = jnp.asarray(_gaussian_image(), dtype=float)
+    radii = jnp.array([6.0, 6.0 + offset, 9.0 + offset, 7.5 + offset])
+
+    def read(center, radii):
+        return azimuthal_mean_profile(
+            image, center, radii, interpolation=interpolation
+        ).sum()
+
+    for center in (jnp.array([6.0, 9.0]), jnp.array([7.5, 9.0])):
+        grads = eqx.filter_jit(jax.grad(read, argnums=(0, 1)))(center, radii)
+        assert all(np.all(np.isfinite(np.asarray(g))) for g in grads)
 
 
 def test_quintic_nearest_sample_extension():

@@ -821,25 +821,23 @@ def azimuthal_mean_profile(
     # or outside arcs. Sampling arc length cannot miss a short corner arc.
     y_edges = (jnp.array([0, ny - 1]) - center[0]) / safe_radii
     x_edges = (jnp.array([0, nx - 1]) - center[1]) / safe_radii
-    if interpolation == "keys":
-        y_angles = jnp.arcsin(jnp.clip(y_edges, -1, 1))
-        x_angles = jnp.arccos(jnp.clip(x_edges, -1, 1))
-    else:
-        # Clipped inverse trig has 0 * inf derivatives outside [-1, 1].
-        # Sanitize the unused branch before evaluation. Preserve the Keys
-        # path exactly; quintic has finite coordinate gradients off tangency.
-        y_crosses = jnp.abs(y_edges) < 1
-        x_crosses = jnp.abs(x_edges) < 1
-        y_angles = jnp.where(
-            y_crosses,
-            jnp.arcsin(jnp.where(y_crosses, y_edges, 0.0)),
-            jnp.sign(y_edges) * (jnp.pi / 2),
-        )
-        x_angles = jnp.where(
-            x_crosses,
-            jnp.arccos(jnp.where(x_crosses, x_edges, 0.0)),
-            jnp.where(x_edges < 0, jnp.pi, 0.0),
-        )
+    # Clipped inverse trig has 0 * inf derivatives outside [-1, 1] and an
+    # infinite one at the clip edge. Sanitize the unused branch before
+    # evaluation. Outside the open interval the angle is the inverse trig of
+    # the clip bound itself (stop_gradient keeps its infinite slope out of the
+    # backward pass), so the forward values equal the clipped form bit for bit.
+    y_crosses = jnp.abs(y_edges) < 1
+    x_crosses = jnp.abs(x_edges) < 1
+    y_angles = jnp.where(
+        y_crosses,
+        jnp.arcsin(jnp.where(y_crosses, y_edges, 0.0)),
+        jnp.arcsin(jax.lax.stop_gradient(jnp.sign(y_edges))),
+    )
+    x_angles = jnp.where(
+        x_crosses,
+        jnp.arccos(jnp.where(x_crosses, x_edges, 0.0)),
+        jnp.arccos(jax.lax.stop_gradient(jnp.sign(x_edges))),
+    )
     crossings = jnp.mod(
         jnp.concatenate([y_angles, jnp.pi - y_angles, x_angles, -x_angles], axis=1),
         2 * jnp.pi,
