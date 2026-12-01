@@ -5,10 +5,9 @@ from __future__ import annotations
 import math
 
 import equinox as eqx
-import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import as_float_leaf
+from hwoutils.leaves import as_float_leaf, is_traced, require_range
 from hwoutils.planck import planck_photon_radiance
 from jaxtyping import Array
 
@@ -47,20 +46,9 @@ class WarmEmission(eqx.Module):
     effective_emissivity: Array = eqx.field(converter=as_float_leaf)
 
     def __check_init__(self):
-        """Reject a non-positive temperature or an emissivity outside [0, 1].
-
-        Returns:
-            None.
-        """
-        temperature, emissivity = self.temperature_K, self.effective_emissivity
-        if isinstance(temperature, jax.core.Tracer) or isinstance(
-            emissivity, jax.core.Tracer
-        ):
-            return
-        if not bool(jnp.all(jnp.isfinite(temperature) & (temperature > 0))):
-            raise ValueError("temperature_K must be finite and positive")
-        if not bool(jnp.all((emissivity >= 0) & (emissivity <= 1))):
-            raise ValueError("effective_emissivity must lie in [0, 1]")
+        """Reject a non-positive temperature or an emissivity outside [0, 1]."""
+        require_range("temperature_K", self.temperature_K, 0.0, open_low=True)
+        require_range("effective_emissivity", self.effective_emissivity, 0.0, 1.0)
 
     def photon_radiance(self, wavelength_nm):
         """Return the emitted radiance in photons/s/m^2/nm/sr, emissivity applied.
@@ -163,11 +151,7 @@ class Instrument(eqx.Module):
         """
         check_name(self.name, "instrument configuration")
         check_element_names(self.attenuating_elements)
-        scale = self.flux_scale
-        if not isinstance(scale, jax.core.Tracer) and not bool(
-            jnp.all(jnp.isfinite(scale) & (scale > 0))
-        ):
-            raise ValueError("flux_scale must be finite and positive")
+        require_range("flux_scale", self.flux_scale, 0.0, open_low=True)
 
     def check_bands(self, bands, *, selected, allow_wide_bands=False) -> None:
         """Check the observing bands against the installed coronagraph product.
@@ -334,8 +318,6 @@ class Instrument(eqx.Module):
             lines.append(indent("speckle: " + repr(self.speckle)))
         if self.warm_emission is not None:
             lines.append(indent("warm_emission: " + repr(self.warm_emission)))
-        if not isinstance(self.flux_scale, jax.core.Tracer) and bool(
-            jnp.any(self.flux_scale != 1.0)
-        ):
+        if not is_traced(self.flux_scale) and bool(jnp.any(self.flux_scale != 1.0)):
             lines.append(indent(f"flux_scale: {self.flux_scale}"))
         return "\n".join(lines)
