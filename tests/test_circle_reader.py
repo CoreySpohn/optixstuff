@@ -5,6 +5,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.map_coordinates import map_coordinates
 from hwoutils.testing import ulps
 from scipy.special import i0, j1
 
@@ -325,3 +326,94 @@ def test_quintic_interpolates_small_images(shape):
     np.testing.assert_allclose(
         actual, image.ravel(), rtol=0, atol=float(ulps(128, np.max(np.abs(image))))
     )
+
+
+def _keys_reference(image, center, radii_pix, n_theta):
+    """Forward-only keys reader with the clipped inverse-trig edge angles.
+
+    Kept in the test as the reference for the sanitized angles in the reader:
+    only the two edge-angle lines differ from it.
+    """
+    image = jnp.asarray(image, dtype=jnp.result_type(image, 1.0))
+    ny, nx = image.shape
+    radii = jnp.asarray(radii_pix, dtype=image.dtype)[:, None]
+    safe_radii = jnp.where(radii > 0, radii, 1.0)
+    y_edges = (jnp.array([0, ny - 1]) - center[0]) / safe_radii
+    x_edges = (jnp.array([0, nx - 1]) - center[1]) / safe_radii
+    y_angles = jnp.arcsin(jnp.clip(y_edges, -1, 1))
+    x_angles = jnp.arccos(jnp.clip(x_edges, -1, 1))
+    crossings = jnp.mod(
+        jnp.concatenate([y_angles, jnp.pi - y_angles, x_angles, -x_angles], axis=1),
+        2 * jnp.pi,
+    )
+    ends = jnp.broadcast_to(jnp.array([0.0, 2 * jnp.pi]), (radii.shape[0], 2))
+    edges = jnp.sort(jnp.concatenate([ends, crossings], axis=1), axis=1)
+
+    def coordinates(theta):
+        return center[0] + radii * jnp.sin(theta), center[1] + radii * jnp.cos(theta)
+
+    def in_image(rows, cols, tolerance=0.0):
+        return (
+            (rows >= -tolerance)
+            & (rows <= ny - 1 + tolerance)
+            & (cols >= -tolerance)
+            & (cols <= nx - 1 + tolerance)
+        )
+
+    mid = (edges[:, :-1] + edges[:, 1:]) / 2
+    lengths = jnp.where(in_image(*coordinates(mid)), jnp.diff(edges, axis=1), 0.0)
+    cumulative = jnp.concatenate(
+        [jnp.zeros_like(radii), jnp.cumsum(lengths, axis=1)], axis=1
+    )
+    total_length = cumulative[:, -1:]
+    positions = total_length * ((jnp.arange(n_theta) + 0.5) / n_theta)
+    index = (
+        jax.vmap(lambda c, t: jnp.searchsorted(c, t, side="right"))(
+            cumulative, positions
+        )
+        - 1
+    )
+    index = jnp.clip(index, 0, lengths.shape[1] - 1)
+    theta = (
+        jnp.take_along_axis(edges, index, axis=1)
+        + positions
+        - jnp.take_along_axis(cumulative, index, axis=1)
+    )
+    values = map_coordinates(image, coordinates(theta), order=3, mode="nearest")
+    rows, cols = coordinates(edges)
+    inside = in_image(rows, cols, 8 * jnp.finfo(image.dtype).eps * max(ny, nx))
+    endpoints = map_coordinates(image, [rows, cols], order=3, mode="nearest")
+    count = jnp.sum(inside, axis=1)
+    tangent_mean = jnp.sum(jnp.where(inside, endpoints, 0.0), axis=1) / jnp.maximum(
+        count, 1
+    )
+    return jnp.where(total_length[:, 0] > 0, jnp.mean(values, axis=1), tangent_mean)
+
+
+def test_keys_forward_matches_the_clipped_reference_bitwise():
+    """Fails if the sanitized edge angles change a forward keys value by one bit.
+
+    The 16 by 20 image has row edges at 0 and 15 and column edges at 0 and 19.
+    The centers put circles exactly on the clip edge, inside it and beyond it
+    on each side, and the radii run from a point to past every corner.
+    """
+    image = jnp.asarray(_gaussian_image())
+    centers = [
+        (6.0, 9.0),
+        (7.5, 9.0),
+        (7.5, 9.5),
+        (0.0, 0.0),
+        (15.0, 19.0),
+        (-3.0, 22.0),
+        (20.0, -4.0),
+        (7.3, 9.2),
+    ]
+    radii = jnp.asarray(
+        [0.0, 0.3, 2.0, 6.0, 7.5, 8.5, 9.0, 9.5, 12.0, 15.0, 19.0, 30.0]
+    )
+    n_theta = 2 * max(image.shape)
+    for center in centers:
+        center = jnp.asarray(center, dtype=image.dtype)
+        got = _circle_mean(image, center, radii)
+        want = jax.jit(_keys_reference, static_argnums=3)(image, center, radii, n_theta)
+        assert np.asarray(got).tobytes() == np.asarray(want).tobytes(), center
