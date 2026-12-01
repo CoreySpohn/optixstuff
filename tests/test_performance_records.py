@@ -1112,13 +1112,13 @@ def test_aperture_window_origin_uses_host_binary64(
     assert abs(nominal_row - row) < 1e-12
     assert np.float32(nominal_row) == np.float32(30.5)
     starts = []
-    original = performance._native_coverage
+    original = performance._source_disk_weights
 
-    def record(weights, factor, shape, start_y, start_x, dtype):
-        starts.append((start_y, start_x))
-        return original(weights, factor, shape, start_y, start_x, dtype)
+    def record(nominal, start, radius, **static):
+        starts.append(tuple(int(i) for i in start))
+        return original(nominal, start, radius, **static)
 
-    monkeypatch.setattr(performance, "_native_coverage", record)
+    monkeypatch.setattr(performance, "_source_disk_weights", record)
     Circular(0.7).weights(psf, position)
     assert psf.data.dtype == precision
     assert starts[0][0] == int(np.rint(np.float64(nominal_row))) - 10 == 21

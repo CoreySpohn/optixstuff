@@ -1076,6 +1076,44 @@ def _aperture_weights(rule, psf, source_position, oversample):
     )
 
 
+@functools.partial(jax.jit, static_argnames=("shape", "window", "oversample", "dtype"))
+def _source_disk_weights(nominal, start, radius, *, shape, window, oversample, dtype):
+    """Native coverage of a disk centred on a source, from one compiled program.
+
+    The window size is static; its origin, the source position and the radius
+    are traced, so every source of a grid shares one program instead of
+    dispatching each operation eagerly.
+
+    Args:
+        nominal: Source (row, column) in native pixels, cast to ``dtype`` on
+            the host from binary64.
+        start: Window origin (row, column) in native pixels.
+        radius: Disk radius in subpixels.
+        shape: Native grid shape.
+        window: Window size (rows, columns) in native pixels.
+        oversample: Subpixel sampling factor per axis.
+        dtype: Dtype of the weights.
+
+    Returns:
+        Coverage on the native grid, shape ``shape``.
+    """
+    n_y, n_x = window
+    rows = (
+        start[0]
+        + (jnp.arange(n_y * oversample, dtype=dtype)[:, None] + 0.5) / oversample
+        - 0.5
+        - jnp.asarray(nominal[0], dtype=dtype)
+    ) * oversample
+    cols = (
+        start[1]
+        + (jnp.arange(n_x * oversample, dtype=dtype)[None, :] + 0.5) / oversample
+        - 0.5
+        - jnp.asarray(nominal[1], dtype=dtype)
+    ) * oversample
+    circle = _circle_square_weights(rows, cols, jnp.asarray(radius, dtype=dtype))
+    return _native_coverage(circle, oversample, shape, start[0], start[1], dtype)
+
+
 def _aperture_weights_on(rule, data, grid, nominal, oversample):
     """Traceable body of :func:`_aperture_weights`; ``nominal`` is host binary64."""
     dtype = data.dtype
@@ -1098,22 +1136,14 @@ def _aperture_weights_on(rule, data, grid, nominal, oversample):
             )
         else:
             sy, sx, n_y, n_x = _source_window(nominal, grid.shape, half_width)
-            rows = (
-                sy
-                + (jnp.arange(n_y * oversample, dtype=dtype)[:, None] + 0.5)
-                / oversample
-                - 0.5
-                - jnp.asarray(nominal[0], dtype=dtype)
-            ) * oversample
-            cols = (
-                sx
-                + (jnp.arange(n_x * oversample, dtype=dtype)[None, :] + 0.5)
-                / oversample
-                - 0.5
-                - jnp.asarray(nominal[1], dtype=dtype)
-            ) * oversample
-            circle = _circle_square_weights(
-                rows, cols, jnp.asarray(radius_pix * oversample, dtype=dtype)
+            return _source_disk_weights(
+                np.asarray(nominal, dtype=dtype),
+                np.asarray((sy, sx), dtype=np.int32),
+                np.asarray(radius_pix * oversample, dtype=dtype),
+                shape=grid.shape,
+                window=(n_y, n_x),
+                oversample=oversample,
+                dtype=np.dtype(dtype),
             )
     else:
         half_width = core_window_half_width_pix(grid.step)
