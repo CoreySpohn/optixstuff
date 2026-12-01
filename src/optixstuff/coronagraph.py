@@ -450,7 +450,19 @@ class AbstractImagingCoronagraph(AbstractCoronagraph):
 
 
 class AbstractSceneCoronagraph(AbstractImagingCoronagraph):
-    """Imaging model with a calibrated extended-scene redistribution operator."""
+    """Imaging model with a calibrated extended-scene redistribution operator.
+
+    Attributes:
+        scene_operator_achromatic: True when ``render_scene`` never reads its
+            wavelength, so the operator is one fixed linear map at every
+            wavelength. A caller may then sum the scenes of several wavelengths
+            before one render. False for an operator that does not declare it,
+            which is always correct and only slower for such a caller. A class
+            attribute; a model whose answer depends on its construction
+            overrides it with a property.
+    """
+
+    scene_operator_achromatic: ClassVar[bool] = False
 
     @property
     @abc.abstractmethod
@@ -472,9 +484,10 @@ class AbstractSceneCoronagraph(AbstractImagingCoronagraph):
         The map is linear in the flux: ``render(a + b)`` equals ``render(a)``
         plus ``render(b)``, and a scalar multiple of the scene scales the
         result. A band-averaged product whose operator ignores the wavelength
-        lets a caller sum the scenes of several wavelengths before one render.
-        An operator that clips, saturates or normalizes by the total flux must
-        not declare that product band averaged.
+        lets a caller sum the scenes of several wavelengths before one render;
+        ``scene_operator_achromatic`` declares that it does. An operator that
+        clips, saturates or normalizes by the total flux must not declare that
+        product band averaged.
 
         Args:
             scene: Per-pixel flux Image of the scene.

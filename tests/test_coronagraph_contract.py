@@ -1,5 +1,7 @@
 """Grid, fold, aperture-record and JAX contracts on synthetic optics."""
 
+import dataclasses
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -372,3 +374,43 @@ def test_for_telescope_returns_the_same_product_or_refuses():
     )
     with pytest.raises(StampMismatchError, match=r"old.*new"):
         Declared().for_telescope(other)
+
+
+class _TableScene(GaussianTableCoronagraph, ox.AbstractSceneCoronagraph):
+    """A table product that also claims a scene operator, for the declaration."""
+
+    @property
+    def scene_grid(self):
+        return self.grid
+
+    def render_scene(self, scene, wavelength_nm, *, grid, shift_pix=None):
+        raise NotImplementedError
+
+
+class _AchromaticTableScene(_TableScene):
+    scene_operator_achromatic = True
+
+
+class _InstanceDependentScene(_TableScene):
+    @property
+    def scene_operator_achromatic(self):
+        return self.band_averaged
+
+
+def test_scene_operator_is_chromatic_unless_declared():
+    """Fails if an undeclared scene operator is assumed achromatic."""
+    assert _TableScene().scene_operator_achromatic is False
+    assert _AchromaticTableScene().scene_operator_achromatic is True
+    assert ox.AbstractSceneCoronagraph.scene_operator_achromatic is False
+    assert _InstanceDependentScene(band_averaged=True).scene_operator_achromatic
+    assert not _InstanceDependentScene().scene_operator_achromatic
+
+
+def test_scene_operator_declaration_is_not_a_leaf():
+    """Fails if the declaration becomes a pytree leaf or a constructor field."""
+    model = _AchromaticTableScene()
+    leaves = jax.tree_util.tree_leaves(model)
+    assert all(not isinstance(leaf, bool) for leaf in leaves)
+    assert "scene_operator_achromatic" not in {
+        f.name for f in dataclasses.fields(model)
+    }
