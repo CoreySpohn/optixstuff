@@ -7,8 +7,9 @@ is not modelled here. Its native weights report coverage. Photometry integrates
 the reconstructed planet and stellar intensities over the geometric region.
 """
 
-import math
 from dataclasses import dataclass
+
+from hwoutils.leaves import require_range
 
 
 @dataclass(frozen=True)
@@ -32,8 +33,7 @@ class Circular:
 
     def __post_init__(self):
         """Validate the static rule parameter."""
-        if not math.isfinite(self.radius_lod) or self.radius_lod <= 0:
-            raise ValueError("radius_lod must be finite and positive")
+        require_range("radius_lod", self.radius_lod, 0.0, open_low=True)
         if not isinstance(self.centre, str) or self.centre not in ("source", "peak"):
             raise ValueError('centre must be "source" or "peak"')
 
@@ -75,8 +75,9 @@ class HalfMaximum:
 
     def __post_init__(self):
         """Validate the static rule parameter."""
-        if not math.isfinite(self.fraction) or not 0 < self.fraction < 1:
-            raise ValueError("fraction must be between zero and one")
+        require_range(
+            "fraction", self.fraction, 0.0, 1.0, open_low=True, open_high=True
+        )
 
     def weights(self, psf, source_position, *, oversample=10):
         """Fractional native-pixel coverage from the band-limited level set.
