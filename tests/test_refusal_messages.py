@@ -31,17 +31,17 @@ DETECTOR_CASES = [
     ),
     (
         {"dark_current_e_per_pixel_s": -1.0},
-        "dark_current_e_per_pixel_s must be finite and in [0.0, inf]",
+        "dark_current_e_per_pixel_s must be finite and in [0.0, inf)",
     ),
     (
         {"clock_induced_charge_e_per_pixel_frame": np.inf},
-        "clock_induced_charge_e_per_pixel_frame must be finite and in [0.0, inf]",
+        "clock_induced_charge_e_per_pixel_frame must be finite and in [0.0, inf)",
     ),
-    ({"read_noise_e_rms": -0.1}, "read_noise_e_rms must be finite and in [0.0, inf]"),
-    ({"read_time_s": -0.1}, "read_time_s must be finite and in [0.0, inf]"),
+    ({"read_noise_e_rms": -0.1}, "read_noise_e_rms must be finite and in [0.0, inf)"),
+    ({"read_time_s": -0.1}, "read_time_s must be finite and in [0.0, inf)"),
     (
         {"excess_noise_factor_sq": 0.5},
-        "excess_noise_factor_sq must be finite and in [1.0, inf]",
+        "excess_noise_factor_sq must be finite and in [1.0, inf)",
     ),
     (
         {"photon_counting": True, "read_noise_e_rms": 0.5},
@@ -84,14 +84,14 @@ RESIDUAL_MESSAGES = {
 def test_background_variance_factor_refusal_message():
     """Fails if the variance-factor refusal changes wording."""
     message = _refusal(ox.PostProcessing, background_variance_factor=0.5)
-    assert message == "background_variance_factor must be finite and in [1.0, inf]"
+    assert message == "background_variance_factor must be finite and in [1.0, inf)"
 
 
 @pytest.mark.parametrize(
     ("args", "message"),
     [
-        ((0.0, 0.5), "temperature_K must be finite and in (0.0, inf]"),
-        ((np.nan, 0.5), "temperature_K must be finite and in (0.0, inf]"),
+        ((0.0, 0.5), "temperature_K must be finite and in (0.0, inf)"),
+        ((np.nan, 0.5), "temperature_K must be finite and in (0.0, inf)"),
         ((290.0, 1.2), "effective_emissivity must be finite and in [0.0, 1.0]"),
         ((290.0, -0.1), "effective_emissivity must be finite and in [0.0, 1.0]"),
     ],
@@ -108,14 +108,14 @@ def test_warm_emission_refusal_messages(args, message):
 def test_flux_scale_refusal_message(bad):
     """Fails if the flux-scale refusal changes wording."""
     message = _refusal(ox.Instrument, "imager", detector=_detector(), flux_scale=bad)
-    assert message == "flux_scale must be finite and in (0.0, inf]"
+    assert message == "flux_scale must be finite and in (0.0, inf)"
 
 
 @pytest.mark.parametrize("bad", [-1, 0, np.inf])
 def test_frame_time_refusal_message(bad):
     """Fails if the frame-time refusal changes wording."""
     message = _refusal(ox.FramePlan, bad, 1)
-    assert message == "frame_time_s must be finite and in (0.0, inf]"
+    assert message == "frame_time_s must be finite and in (0.0, inf)"
 
 
 def test_n_frames_refusal_message():
@@ -130,4 +130,4 @@ def test_input_energy_refusal_message(linear_speckle, bad):
     response = linear_speckle.response
     with pytest.raises(ValueError) as err:
         replace(response, input_energy=jnp.asarray(bad))
-    assert str(err.value) == "input_energy must be finite and in (0.0, inf]"
+    assert str(err.value) == "input_energy must be finite and in (0.0, inf)"
