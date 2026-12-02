@@ -392,7 +392,9 @@ class SpectralSampling(eqx.Module):
         radius are recomputed from the view and compared; with ``scene`` the
         scene layout is. With ``selected`` a commanded band with no overlap with a
         passband declared by an element of the view is refused. Unknown on
-        either side is unverified; two known and different values raise. A
+        either side is unverified; two known and different values raise. An
+        explicit ``field_lod`` is a choice of the build with no derived value to
+        compare, so it is neither compared nor reported. A
         label whose inputs are traced is unverified. A hand-built sampling is
         admitted with every label unverified.
 
@@ -423,7 +425,8 @@ class SpectralSampling(eqx.Module):
             facts |= dict(hardware_facts(selected)) | dict(
                 _view_facts(selected, self.bands)
             )
-        if recorded.get("field_lod_source") == stamp_value("explicit"):
+        explicit = recorded.get("field_lod_source") == stamp_value("explicit")
+        if explicit:
             facts.pop("field_lod", None)
         facts["instrument"] = stamp_value(exposure.instrument)
         if scene is not None:
@@ -438,6 +441,8 @@ class SpectralSampling(eqx.Module):
         unverified |= {
             label
             for label in recorded
-            if label.split(".")[-1] in _CHECKABLE and label not in compared
+            if label.split(".")[-1] in _CHECKABLE
+            and label not in compared
+            and not (explicit and label == "field_lod")
         }
         return tuple(sorted(unverified))
