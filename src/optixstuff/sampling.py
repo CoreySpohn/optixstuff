@@ -3,7 +3,9 @@
 import re
 
 import equinox as eqx
+import jax
 import numpy as np
+from hwoutils.leaves import is_concrete
 from hwoutils.provenance import (
     ABSENT,
     UNKNOWN,
@@ -33,6 +35,23 @@ def _host(read):
         return read()
     except (TypeError, AttributeError):
         return None
+
+
+def _at_float32(pupil):
+    """The pupil with its floating leaves rounded to float32, when concrete.
+
+    A digest of the leaves would change with the working precision, which a
+    record already stamps on its own; rounding to the narrowest lane makes the
+    same pupil digest alike in every lane.
+    """
+    if not is_concrete(pupil):
+        return pupil
+
+    def narrow(leaf):
+        array = np.asarray(leaf)
+        return array.astype(np.float32) if array.dtype.kind == "f" else leaf
+
+    return jax.tree.map(narrow, pupil)
 
 
 def _declared(pupil_id):
@@ -96,7 +115,7 @@ def hardware_facts(selected: SelectedInstrument) -> Stamps:
         )
     stamps = build_stamps(**facts)
     if pupil_id is None:
-        digest = stamp_tree(selected.pupil, label="telescope.pupil")
+        digest = stamp_tree(_at_float32(selected.pupil), label="telescope.pupil")
         stamps = merge_stamps(stamps, (("telescope.pupil_id", digest),))
     return stamps
 
