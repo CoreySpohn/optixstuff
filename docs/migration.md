@@ -112,7 +112,7 @@ sampling = SpectralSampling(quadrature, resolution)
   checked against a single one raises.
 - A hand-built `Quadrature` (no `pieces`) has no layout, so `quadrature_facts` stamps
   `layout` as `absent`. Two hand-built rules agree on it, and a hand-built rule against
-  one made by `Quadrature.build` raises `StampMismatchError`.
+  one made by `Quadrature.build` raises `hwoutils.provenance.StampMismatchError`.
 - New public names: `require_selected`, `hardware_facts`, `quadrature_facts`,
   `build_facts` and `check_pupil_forms`, which compares pupil stamps and leaves only a declared
   id against a digest unverified (a view with no coronagraph is a known value).
