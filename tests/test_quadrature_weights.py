@@ -520,3 +520,32 @@ def test_invalid_rules_are_refused():
     for field_lod in (-1.0, np.nan, (1.0, 2.0)):
         with pytest.raises(ValueError, match="field_lod"):
             Quadrature.build((BAND,), field_lod=field_lod)
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize("position", [0, 1])
+def test_nonfinite_nodes_and_weights_are_refused_with_the_entry(bad, position):
+    """Fails if a NaN or infinite node or weight is accepted in either position.
+
+    The check reads every entry, so a bad value after a finite one cannot hide
+    (``min`` and ``max`` over nodes skip a NaN that is not first), and the
+    message names the table and the index.
+    """
+    nodes, weights = [450.0, 550.0], [100.0, 100.0]
+    nodes[position] = bad
+    with pytest.raises(
+        ValueError, match=rf"nodes_nm must be finite; nodes_nm\[0, {position}\]"
+    ):
+        Quadrature((BAND,), [nodes], [weights])
+    nodes, weights = [450.0, 550.0], [100.0, 100.0]
+    weights[position] = bad
+    with pytest.raises(
+        ValueError, match=rf"weights_nm must be finite; weights_nm\[0, {position}\]"
+    ):
+        Quadrature((BAND,), [nodes], [weights])
+
+
+def test_a_negative_weight_is_named():
+    """Fails if the message does not name the offending weight."""
+    with pytest.raises(ValueError, match=r"weights_nm\[1, 0\] is -1.0"):
+        Quadrature((BAND, BAND), [[450.0], [450.0]], [[1.0], [-1.0]])

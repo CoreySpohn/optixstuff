@@ -707,6 +707,12 @@ class Quadrature(eqx.Module):
             weights_nm: Weights in nm, shape (W, Q).
             pieces: Per band, the ``(low_nm, high_nm, order)`` of each piece, or
                 None for a rule constructed by hand.
+
+        Raises:
+            ValueError: If the tables are not rectangular, a concrete node or
+                weight is not finite, a weight is negative, or the pieces do
+                not span their bands. The message names the first offending
+                entry.
         """
         self.bands = tuple(bands)
         self.nodes_nm = jnp.asarray(nodes_nm)
@@ -729,8 +735,25 @@ class Quadrature(eqx.Module):
             )
         if self.weights_nm.shape != shape:
             raise ValueError("weights_nm must match nodes_nm, shape (W, Q)")
+        for name, table in (
+            ("nodes_nm", self.nodes_nm),
+            ("weights_nm", self.weights_nm),
+        ):
+            if is_traced(table):
+                continue
+            values = np.asarray(table)
+            if not np.all(np.isfinite(values)):
+                at = tuple(int(i) for i in np.argwhere(~np.isfinite(values))[0])
+                raise ValueError(
+                    f"{name} must be finite; {name}{list(at)} is {values[at].item()!r}"
+                )
         if not is_traced(self.weights_nm) and bool(jnp.any(self.weights_nm < 0)):
-            raise ValueError("weights must be nonnegative")
+            weights = np.asarray(self.weights_nm)
+            at = tuple(int(i) for i in np.argwhere(weights < 0)[0])
+            raise ValueError(
+                f"weights must be nonnegative; weights_nm{list(at)} is "
+                f"{weights[at].item()!r}"
+            )
         if self.pieces is not None and len(self.pieces) != len(self.bands):
             raise ValueError("pieces must hold one row per band")
         # A rule constructed by hand has no layout to check.
