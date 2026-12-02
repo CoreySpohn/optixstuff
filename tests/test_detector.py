@@ -9,7 +9,6 @@ import pytest
 from hwoutils.precision import PrecisionError
 
 from optixstuff import Band, Detector, FramePlan, Quadrature, Rates
-from optixstuff.detector import _floored
 
 
 @vv.case("detector-readout", "code-verification")
@@ -54,8 +53,25 @@ def test_floor_preserves_sampling(carrier):
     """
     quad = Quadrature.build((Band(500, 550), Band(550, 600)), order=2)
     rates = Rates(quad, carrier, variance=Rates(quad, carrier))
-    floored, _ = _floored(rates)
+    floored, _ = rates.floor()
     assert jax.tree.structure(floored) == jax.tree.structure(rates)
     for moment in (floored, floored.variance):
         assert moment.carrier == carrier and moment.spectral
         assert moment.quadrature is quad
+
+
+@vv.case("detector-readout", "code-verification")
+def test_floor_clips_small_negatives_and_flags_large_ones():
+    """Truth is the floor law: clip at zero, flag below -1e-4 of the frame peak.
+
+    A total within the tolerance is zero and unflagged; one beyond it is zero
+    and flagged; the variance record flags too.
+    """
+    bands = (Band(500, 550),)
+    planet = jnp.asarray([[100.0, -0.001, -0.5]])
+    rates = Rates(bands, "electron", planet=planet)
+    floored, bad = rates.floor()
+    np.testing.assert_array_equal(floored.planet, [[100.0, 0.0, 0.0]])
+    np.testing.assert_array_equal(bad, [[False, False, True]])
+    other = Rates(bands, "electron", planet=planet, variance=rates)
+    np.testing.assert_array_equal(other.floor()[1], bad)

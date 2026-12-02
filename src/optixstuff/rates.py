@@ -304,6 +304,39 @@ class Rates(eqx.Module):
             },
         )
 
+    def floor(self) -> tuple["Rates", Array]:
+        """Floor the total rate of each aperture moment.
+
+        The total is clipped at zero as ``floor_rate`` does, against the frame
+        peak of the summed absolute component rates over the spatial axes of
+        each band. The result keeps the sampling, carrier, ``n_pix`` and
+        support flags. The floored total is a single rate, so it sits in
+        ``planet`` and the other sources are absent.
+
+        Returns:
+            Rates holding the floored total in ``planet`` (with its variance
+            floored the same way), and a boolean that is True where a total is
+            below the allowed floor in either moment.
+
+        Raises:
+            ValueError: If source components have incompatible axes.
+        """
+        total, bad = _floored_total(self)
+        variance = self.variance
+        if variance is not None:
+            variance, bad_variance = variance.floor()
+            bad = bad | bad_variance
+        floored = Rates(
+            self.quadrature if self.spectral else self.bands,
+            self.carrier,
+            planet=total,
+            n_pix=self.n_pix,
+            variance=variance,
+            supported=self.supported,
+            static_supported=self.static_supported,
+        )
+        return floored, bad
+
     @classmethod
     def zeros(
         cls,
@@ -421,3 +454,19 @@ def floor_rate(rate: ArrayLike, scale: ArrayLike) -> tuple[Array, Array]:
     bad = rate_below_floor(rate, scale)
     # A where, not a maximum: the gradient at a rate of exactly zero is one.
     return jnp.where(rate < 0, jnp.zeros_like(rate), rate), bad
+
+
+def _floored_total(rates: Rates):
+    """Total rate floored at zero against its frame peak, and the flag beyond it.
+
+    The frame peak is the largest summed absolute component rate over the
+    spatial axes of each band; a read with no spatial axes is its own frame.
+    """
+    total = rates.total()
+    magnitude = jnp.broadcast_to(
+        sum(jnp.abs(getattr(rates, name)) for name in rates.component_names()),
+        total.shape,
+    )
+    spatial = tuple(range(1, total.ndim))
+    scale = jnp.max(magnitude, axis=spatial, keepdims=True) if spatial else magnitude
+    return floor_rate(total, scale)

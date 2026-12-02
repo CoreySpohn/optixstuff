@@ -9,7 +9,6 @@ from hwoutils.testing import ulps
 
 import optixstuff as ox
 from optixstuff import Detector, FramePlan, Rates
-from optixstuff.detector import _floored
 from optixstuff.spectral import Band, Quadrature
 
 
@@ -446,7 +445,7 @@ def test_unsupported_reads_are_nan_and_invalid_and_none_changes_nothing():
             np.testing.assert_array_equal(got.time_s, want_time.time_s)
             np.testing.assert_array_equal(got.valid, want_time.valid)
     electrons = detector.electrons(flagged)
-    for rates in (flagged, electrons, flagged.integrate(), _floored(electrons)[0]):
+    for rates in (flagged, electrons, flagged.integrate(), electrons.floor()[0]):
         for record in (rates, rates.variance):
             assert record.supported.tolist() == [True, False]
             assert record.static_supported.tolist() == [True, True]

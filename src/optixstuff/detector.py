@@ -18,7 +18,7 @@ from jaxtyping import Array
 from optixstuff._offset import as_offset_mas_leaf
 from optixstuff.exposure import FramePlan
 from optixstuff.grids import PixelGrid
-from optixstuff.rates import RATE_FLOOR_RTOL, Rates, _component_shape, floor_rate
+from optixstuff.rates import RATE_FLOOR_RTOL, Rates, _component_shape, _floored_total
 from optixstuff.spectral import Knots, as_knots
 
 
@@ -46,52 +46,6 @@ def _check_electrons(rates):
         raise ValueError(
             f"rates must be band-integrated and in electron/s, got {rates.unit}"
         )
-
-
-def _floored_total(rates):
-    """Total rate floored at zero against its frame peak, and the flag beyond it.
-
-    The frame peak is the largest summed absolute component rate over the
-    spatial axes of each band; a read with no spatial axes is its own frame.
-    """
-    total = rates.total()
-    magnitude = jnp.broadcast_to(
-        sum(jnp.abs(getattr(rates, name)) for name in rates.component_names()),
-        total.shape,
-    )
-    spatial = tuple(range(1, total.ndim))
-    scale = jnp.max(magnitude, axis=spatial, keepdims=True) if spatial else magnitude
-    return floor_rate(total, scale)
-
-
-def _floored(rates):
-    """Floor the total rate of each aperture moment.
-
-    Args:
-        rates: Source rates with optional variance rates.
-
-    Returns:
-        Rates with the input sampling and carrier, and a flag for totals below
-        the allowed floor.
-
-    Raises:
-        ValueError: If source components have incompatible axes.
-    """
-    total, bad = _floored_total(rates)
-    variance = rates.variance
-    if variance is not None:
-        variance, bad_variance = _floored(variance)
-        bad = bad | bad_variance
-    floored = Rates(
-        rates.quadrature if rates.spectral else rates.bands,
-        rates.carrier,
-        planet=total,
-        n_pix=rates.n_pix,
-        variance=variance,
-        supported=rates.supported,
-        static_supported=rates.static_supported,
-    )
-    return floored, bad
 
 
 def _per_pixel_rate(rates):
@@ -367,7 +321,7 @@ class AbstractDetector(eqx.Module):
         """
         _check_electrons(rates)
         require_float64("Detector log density")
-        floored, bad = _floored(rates)
+        floored, bad = rates.floor()
         mean, variance = self.mean_and_variance(floored, plan)
         # A forward model may supply float32 moments to a float64 likelihood.
         dtype = float_dtype()
