@@ -579,3 +579,15 @@ def test_a_nonpositive_node_is_named():
         ValueError, match=r"nodes_nm must be positive; nodes_nm\[0, 1\] is 0.0"
     ):
         Quadrature((BAND,), [[450.0, 0.0]], [[1.0, 1.0]])
+
+
+def test_a_sole_zero_width_band_is_refused_by_build_but_not_monochromatic():
+    """Fails if a lone zero-width band builds a zero-weight rule, or the
+    monochromatic constructor (unit weight) is refused.
+
+    Truth: the weight of a band is its width, so ``build`` names the
+    monochromatic constructor for a zero-width band, which carries a unit weight.
+    """
+    with pytest.raises(ValueError, match=r"Quadrature\.monochromatic"):
+        Quadrature.build((Band(550.0, 550.0),), order=3)
+    assert float(Quadrature.monochromatic(550.0).weights_nm.sum()) == 1.0
