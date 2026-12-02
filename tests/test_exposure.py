@@ -638,9 +638,9 @@ def test_quadrature_facts_stamp_full_digests_and_build_facts_stamps_the_layout()
     or a caller can override it.
 
     Exact. ``layout`` is the 64-hex ``layout_digest`` and ``quadrature`` the
-    64-hex ``digest`` only with ``values=True``; a hand-built rule has an unknown
-    layout; traced nodes give an unknown ``quadrature`` and a known ``layout``;
-    ``build_facts`` carries the same ``layout`` and refuses ``layout`` or
+    64-hex ``digest`` only with ``values=True``; a hand-built rule has an
+    ``absent`` layout; traced nodes give an unknown ``quadrature`` and a known
+    ``layout``; ``build_facts`` carries the same ``layout`` and refuses ``layout`` or
     ``quadrature`` in ``extra`` and a non-view ``selected``.
     """
     rule = ox.Quadrature.build(BANDS, order=3)
@@ -652,7 +652,7 @@ def test_quadrature_facts_stamp_full_digests_and_build_facts_stamps_the_layout()
         "quadrature": f"sha256:{rule.digest}",
     }
     hand = ox.Quadrature(BANDS, rule.nodes_nm, rule.weights())
-    assert dict(ox.quadrature_facts(hand, values=True))["layout"] == "unknown"
+    assert dict(ox.quadrature_facts(hand, values=True))["layout"] == "absent"
     moved = eqx.tree_at(lambda q: q.nodes_nm, rule, rule.nodes_nm + 0.001)
     assert (
         dict(ox.quadrature_facts(moved, values=True))["quadrature"]
@@ -805,7 +805,8 @@ def test_check_event_refuses_a_recorded_layout_of_another_rule():
 
     Exact. A sampling whose stamps record the ``layout`` of a different band
     layout raises ``StampMismatchError`` on ``layout``; one recorded from its own
-    rule passes; a hand-built rule's unknown layout is unverified.
+    rule passes; a hand-built rule has no layout, so two of them agree on
+    ``absent`` and a hand-built rule against a built one raises.
     """
     rule = ox.Quadrature.build(BANDS, order=3)
     other = ox.Quadrature.build(BANDS, order=3, breaks_nm=(550.0,))
@@ -815,7 +816,11 @@ def test_check_event_refuses_a_recorded_layout_of_another_rule():
         wrong.check_event(event())
     hand = ox.Quadrature(BANDS, rule.nodes_nm, rule.weights())
     blind = ox.SpectralSampling(hand, built_at=build_facts(hand, instrument="eac1"))
-    assert blind.check_event(event()) == ("layout",)
+    assert blind.check_event(event()) == ()
+    with pytest.raises(StampMismatchError, match="layout"):
+        ox.SpectralSampling(
+            rule, built_at=build_facts(hand, instrument="eac1")
+        ).check_event(event())
 
 
 def test_check_event_recomputes_the_hardware_and_scene_facts():

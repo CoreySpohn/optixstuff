@@ -133,7 +133,8 @@ def quadrature_facts(quadrature: Quadrature, *, values: bool = False) -> Stamps:
     """Stamp the identity of a quadrature.
 
     ``layout`` is ``Quadrature.layout_digest`` (bands and pieces), static and
-    readable under trace; it is unknown for a hand-built rule. With
+    readable under trace; it is ``ABSENT`` for a hand-built rule, which has no
+    layout to digest. With
     ``values=True`` the result also holds ``quadrature``, ``Quadrature.digest``
     (adds nodes and weights), which is unknown when the leaves are traced. A
     product that holds its quadrature stamps ``layout`` only.
@@ -146,7 +147,7 @@ def quadrature_facts(quadrature: Quadrature, *, values: bool = False) -> Stamps:
         Sorted build stamps with 64-hex SHA-256 digests.
     """
     layout = quadrature.layout_digest
-    facts = {"layout": None if layout is None else Digest(layout)}
+    facts = {"layout": ABSENT if layout is None else Digest(layout)}
     if values:
         value = _host(lambda: quadrature.digest)
         facts["quadrature"] = None if value is None else Digest(value)

@@ -110,6 +110,9 @@ sampling = SpectralSampling(quadrature, resolution)
 
   A new label `coronagraph.children` counts the child products, so a multiband product
   checked against a single one raises.
+- A hand-built `Quadrature` (no `pieces`) has no layout, so `quadrature_facts` stamps
+  `layout` as `absent`. Two hand-built rules agree on it, and a hand-built rule against
+  one made by `Quadrature.build` raises `StampMismatchError`.
 - New public names: `require_selected`, `hardware_facts`, `quadrature_facts` and
   `build_facts`.
 - `Telescope.spectral_breaks_nm` returns a sorted unique float64 array, not a tuple.
