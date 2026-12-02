@@ -550,6 +550,17 @@ def test_undeclared_telescope_pupil_is_unknown_only_under_a_trace():
     jax.make_jaxpr(lambda a: seen.append(read(a)) or a)(1.0)
     assert seen == ["unknown"]
     assert read(28.0) != read(27.0)
+    # The digest is the same in every precision lane: a leaf cast to float32
+    # reads like the float64 one it was cast from.
+    wide = ox.SimplePupil(circumscribed_diameter_m=6.0, collecting_area_m2=28.1)
+    narrow = jax.tree.map(lambda x: jnp.asarray(x, jnp.float32), wide)
+    both = [
+        dict(ox.hardware_facts(_View(ox.Telescope(p), view.instrument)))[
+            "telescope.pupil_id"
+        ]
+        for p in (wide, narrow)
+    ]
+    assert both[0] == both[1]
     assert read(28.0).startswith("tree:")
 
 
