@@ -18,12 +18,12 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.interpolation import interp_linear
 from hwoutils.leaves import HostGrid, as_float_leaf, is_concrete, is_traced
 from hwoutils.numerics import COARSEST, same, same_tolerance
 from hwoutils.precision import host_build
 from numpy.polynomial.legendre import leggauss
 
-from optixstuff._interpolation import _interp_zero
 from optixstuff.grids import Image
 
 __all__ = [
@@ -493,7 +493,9 @@ class Transmission:
             Dimensionless response, shaped like ``wavelength_nm``, zero outside the
             table.
         """
-        return _interp_zero(wavelength_nm, self.wavelength_nm.nm, self.transmission)
+        return interp_linear(
+            wavelength_nm, self.wavelength_nm, self.transmission, left=0, right=0
+        )
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """All breakpoints [nm], including support endpoints for zero extension.

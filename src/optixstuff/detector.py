@@ -9,12 +9,12 @@ import jax
 import jax.numpy as jnp
 import jax.scipy.special as jsp
 import numpy as np
+from hwoutils.interpolation import interp_linear
 from hwoutils.leaves import as_float_leaf, require_range
 from hwoutils.precision import float_dtype, require_float64
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
-from optixstuff._interpolation import _interp_zero
 from optixstuff._offset import as_offset_mas_leaf
 from optixstuff.exposure import FramePlan
 from optixstuff.grids import PixelGrid
@@ -702,7 +702,9 @@ class Detector(AbstractDetector):
         """
         if self._qe_knots is None:
             return jnp.broadcast_to(self._qe, jnp.asarray(wavelength_nm).shape)
-        return _interp_zero(wavelength_nm, self._qe_knots.nm, self._qe_values)
+        return interp_linear(
+            wavelength_nm, self._qe_knots, self._qe_values, left=0, right=0
+        )
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """Tabulated QE wavelengths [nm]; empty for a constant QE.

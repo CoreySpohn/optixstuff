@@ -17,7 +17,7 @@ import interpax
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.interpolation import interp_linear
+from hwoutils.interpolation import host_knot_coordinates, interp_linear
 from hwoutils.leaves import (
     HostGrid,
     as_float_leaf,
@@ -32,7 +32,6 @@ from scipy.interpolate import CubicSpline, PchipInterpolator
 from scipy.optimize import root_scalar
 from scipy.sparse import csr_array, vstack
 
-from optixstuff._interpolation import _host_knot_coordinates
 from optixstuff.grids import (
     Frame,
     Image,
@@ -1363,7 +1362,7 @@ def _evaluate_profile(x, values, fit, interpolation, q, *, exact_knots):
     """
     if fit is None:
         return jnp.full_like(q, values[0], dtype=values.dtype)
-    x, residual, lower, upper, exact = _host_knot_coordinates(x, np.dtype(values.dtype))
+    x, residual, lower, upper, exact = host_knot_coordinates(x, np.dtype(values.dtype))
     c, t = fit
     k = jnp.clip(jnp.searchsorted(lower, q, side="right") - 1, 0, len(x) - 1)
     i = jnp.minimum(k, len(x) - 2)
@@ -1670,7 +1669,7 @@ def _diameter_weights(diameters, basis, diameter, interval):
     ``diameters`` is the static host axis, read as working anchors and float64
     residuals; ``basis`` and ``diameter`` share the record's precision.
     """
-    anchor, residual, *_ = _host_knot_coordinates(
+    anchor, residual, *_ = host_knot_coordinates(
         diameters.values, np.dtype(diameter.dtype)
     )
     dx = ((diameter - anchor[interval]) - residual[interval])[..., None]
