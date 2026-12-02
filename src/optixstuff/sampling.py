@@ -5,11 +5,14 @@ import re
 import equinox as eqx
 import numpy as np
 from hwoutils.provenance import (
+    ABSENT,
+    UNKNOWN,
     Digest,
     Stamps,
     build_stamps,
     check_stamps,
     merge_stamps,
+    stamp_tree,
     stamp_value,
 )
 
@@ -32,6 +35,27 @@ def _host(read):
         return None
 
 
+def _declared(pupil_id):
+    """A declared identifier, or ``ABSENT`` for a product that declares none."""
+    return ABSENT if pupil_id is None else pupil_id
+
+
+def _pupil_forms_agree(built: Stamps, current: Stamps) -> tuple[Stamps, Stamps]:
+    """Leave a declared pupil id against an undeclared one unverified.
+
+    An undeclared id is ``ABSENT`` (a coronagraph) or a digest of the pupil's
+    value (the telescope). Against a declared id neither can say whether the
+    pupil is the same, so neither side may raise a mismatch.
+    """
+    a, b = dict(built), dict(current)
+    for label in a.keys() & b.keys():
+        if label.endswith("pupil_id") and (a[label].startswith("str:")) != (
+            b[label].startswith("str:")
+        ):
+            a[label] = b[label] = UNKNOWN
+    return tuple(sorted(a.items())), tuple(sorted(b.items()))
+
+
 def hardware_facts(selected: SelectedInstrument) -> Stamps:
     """Stamp the hardware identity a selected view determines.
 
@@ -39,8 +63,11 @@ def hardware_facts(selected: SelectedInstrument) -> Stamps:
     ``telescope.pupil_id``, ``coronagraph.children`` (the number of children of
     a multiband product, ``int:0`` for a single product or none) and, for a
     single product or none, ``coronagraph.pupil_id`` or, for a multiband
-    product, ``coronagraph.child{i}.pupil_id`` for every child. A pupil
-    identifier that is not declared is unknown. The stamps are computed from the
+    product, ``coronagraph.child{i}.pupil_id`` for every child. A coronagraph
+    that declares no pupil identifier, and a view with no coronagraph, is
+    ``ABSENT``. A telescope pupil that declares none is digested from its
+    concrete value (``stamp_tree``), and is unknown only when that value is
+    traced. The stamps are computed from the
     view in hand, never copied from another product.
 
     Args:
@@ -54,20 +81,24 @@ def hardware_facts(selected: SelectedInstrument) -> Stamps:
     """
     require_selected(selected)
     coronagraph = selected.coronagraph
-    facts = {
-        "instrument": selected.name,
-        "telescope.pupil_id": selected.pupil.pupil_id,
-    }
+    pupil_id = selected.pupil.pupil_id
+    facts = {"instrument": selected.name}
+    if pupil_id is not None:
+        facts["telescope.pupil_id"] = pupil_id
     if isinstance(coronagraph, MultiBandCoronagraph):
         facts["coronagraph.children"] = len(coronagraph.coronagraphs)
         for i, child in enumerate(coronagraph.coronagraphs):
-            facts[f"coronagraph.child{i}.pupil_id"] = child.pupil_id
+            facts[f"coronagraph.child{i}.pupil_id"] = _declared(child.pupil_id)
     else:
         facts["coronagraph.children"] = 0
-        facts["coronagraph.pupil_id"] = (
+        facts["coronagraph.pupil_id"] = _declared(
             None if coronagraph is None else coronagraph.pupil_id
         )
-    return build_stamps(**facts)
+    stamps = build_stamps(**facts)
+    if pupil_id is None:
+        digest = stamp_tree(selected.pupil, label="telescope.pupil")
+        stamps = merge_stamps(stamps, (("telescope.pupil_id", digest),))
+    return stamps
 
 
 def quadrature_facts(quadrature: Quadrature, *, values: bool = False) -> Stamps:
@@ -340,10 +371,9 @@ class SpectralSampling(eqx.Module):
             facts["scene_layout"] = stamp_value(_scene_layout(scene))
         current = tuple(sorted(facts.items()))
         compared = [label for label, _ in current]
+        built, current = _pupil_forms_agree(self.built_at, current)
         unverified = set(
-            check_stamps(
-                self.built_at, current, what="spectral sampling", labels=compared
-            )
+            check_stamps(built, current, what="spectral sampling", labels=compared)
         )
         unverified |= {
             label
