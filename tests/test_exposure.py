@@ -497,7 +497,8 @@ def test_hardware_facts_use_owner_path_labels_for_single_and_multiband_views():
     Exact. A single product writes exactly ``instrument``, ``telescope.pupil_id``,
     ``coronagraph.children`` (``int:0``) and ``coronagraph.pupil_id``; a two-child
     product writes ``int:2`` and one ``coronagraph.child{i}.pupil_id`` per child;
-    an undeclared identifier is ``unknown``; no label holds ``_pupil_id``. The
+    an undeclared coronagraph identifier is ``absent`` and an undeclared telescope
+    pupil is a ``tree:`` digest of its value; no label holds ``_pupil_id``. The
     instrument, the observatory and None are not views and raise ``TypeError``.
     """
     single = dict(ox.hardware_facts(_view()))
@@ -510,12 +511,15 @@ def test_hardware_facts_use_owner_path_labels_for_single_and_multiband_views():
     multi = dict(ox.hardware_facts(_view(pupil=None, child_pupils=("a", None))))
     assert multi == {
         "coronagraph.child0.pupil_id": "str:a",
-        "coronagraph.child1.pupil_id": "unknown",
+        "coronagraph.child1.pupil_id": "absent",
         "coronagraph.children": "int:2",
         "instrument": "str:eac1",
-        "telescope.pupil_id": "unknown",
+        "telescope.pupil_id": multi["telescope.pupil_id"],
     }
-    assert dict(ox.hardware_facts(_view(pupil=None)))["telescope.pupil_id"] == "unknown"
+    digest = multi["telescope.pupil_id"]
+    assert digest.startswith("tree:") and "unknown" not in multi.values()
+    assert dict(ox.hardware_facts(_view(pupil=None)))["telescope.pupil_id"] == digest
+    assert dict(ox.hardware_facts(_view(pupil="p1")))["telescope.pupil_id"] == "str:p1"
     for facts in (single, multi):
         assert not any("_pupil_id" in label for label in facts)
     observatory = make_instrument(table_coronagraph())
@@ -525,6 +529,28 @@ def test_hardware_facts_use_owner_path_labels_for_single_and_multiband_views():
         with pytest.raises(TypeError, match=r"Observatory\.select\(name\)"):
             ox.hardware_facts(wrong)
     ox.require_selected(observatory.select("imager"))
+
+
+def test_undeclared_telescope_pupil_is_unknown_only_under_a_trace():
+    """Fails if a traced pupil value is digested, or a concrete one left unknown.
+
+    Truth: the digest needs concrete bytes, so a pupil with a traced leaf cannot
+    be verified and its fact is ``unknown``; the concrete pupil of the same shape
+    has a digest that moves with its value.
+    """
+    view = _view(pupil=None)
+
+    def read(area):
+        pupil = ox.SimplePupil(circumscribed_diameter_m=6.0, collecting_area_m2=area)
+        telescope = ox.Telescope(pupil)
+        traced = _View(telescope, view.instrument, breaks=view.breaks, lod=view.lod)
+        return dict(ox.hardware_facts(traced))["telescope.pupil_id"]
+
+    seen = []
+    jax.make_jaxpr(lambda a: seen.append(read(a)) or a)(1.0)
+    assert seen == ["unknown"]
+    assert read(28.0) != read(27.0)
+    assert read(28.0).startswith("tree:")
 
 
 def test_quadrature_facts_stamp_full_digests_and_build_facts_stamps_the_layout():
@@ -780,7 +806,7 @@ def test_check_event_stamps_an_explicit_field_override_and_reads_a_multiband_vie
         "coronagraph.child1.pupil_id",
         "coronagraph.children",
     }
-    assert sampling.check_event(event(), selected=multi) == ("telescope.pupil_id",)
+    assert sampling.check_event(event(), selected=multi) == ()
     with pytest.raises(StampMismatchError, match=r"child1\.pupil_id"):
         sampling.check_event(
             event(), selected=_view(pupil=None, child_pupils=("a", "z"))
