@@ -65,6 +65,7 @@ from optixstuff.rates import Rates
 from optixstuff.sampling import (
     SpectralSampling,
     build_facts,
+    check_pupil_forms,
     hardware_facts,
     quadrature_facts,
     require_tiling,
@@ -130,6 +131,7 @@ __all__ = [  # noqa: RUF022
     "WarmEmission",
     "__version__",
     "build_facts",
+    "check_pupil_forms",
     "check_pupil_matches_frame",
     "exposure_time",
     "frames_for_time",

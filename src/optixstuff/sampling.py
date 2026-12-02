@@ -1,6 +1,7 @@
 """The spectral sampling: what a build produced for one commanded event."""
 
 import re
+from collections.abc import Iterable
 
 import equinox as eqx
 import jax
@@ -22,6 +23,7 @@ from optixstuff.exposure import Exposure
 from optixstuff.observatory import SelectedInstrument, require_selected
 from optixstuff.spectral import Band, Quadrature, Resolution
 
+_ABSENT_WORD = stamp_value(ABSENT)
 _CHECKABLE = frozenset(
     ("pupil_id", "children", "breaks_nm", "field_lod", "scene_layout", "layout")
 )
@@ -68,20 +70,48 @@ def _coronagraph_pupil(coronagraph):
     )
 
 
-def _pupil_forms_agree(built: Stamps, current: Stamps) -> tuple[Stamps, Stamps]:
-    """Leave a declared pupil id against an undeclared one unverified.
+def check_pupil_forms(
+    built: Stamps,
+    current: Stamps,
+    *,
+    what: str,
+    labels: Iterable[str] | None = None,
+) -> tuple[str, ...]:
+    """Compare build stamps, leaving a declared pupil id against a digest unverified.
 
     An undeclared id is a digest of the pupil's static definition. Against a
-    declared id neither can say whether the pupil is the same, so neither side
-    may raise a mismatch.
+    declared id neither can say whether the pupil is the same, so that pair is
+    reported unverified and never raises. Every other pair of pupil facts is a
+    known value, ``ABSENT`` (no pupil) included: it matches only itself.
+
+    Args:
+        built: Stamps recorded when the product was built.
+        current: Stamps of the owner in hand.
+        what: Product or operation being checked, for error messages.
+        labels: Optional selection, defaulting to the union of labels.
+
+    Returns:
+        Sorted labels missing or unknown on either side.
+
+    Raises:
+        hwoutils.provenance.StampMismatchError: If both sides know a fact and
+            its values differ.
     """
     a, b = dict(built), dict(current)
     for label in a.keys() & b.keys():
-        if label.endswith("pupil_id") and (a[label].startswith("str:")) != (
-            b[label].startswith("str:")
+        if (
+            label.endswith("pupil_id")
+            and a[label] != b[label]
+            and a[label].startswith("str:") != b[label].startswith("str:")
+            and _ABSENT_WORD not in (a[label], b[label])
         ):
             a[label] = b[label] = UNKNOWN
-    return tuple(sorted(a.items())), tuple(sorted(b.items()))
+    return check_stamps(
+        tuple(sorted(a.items())),
+        tuple(sorted(b.items())),
+        what=what,
+        labels=labels,
+    )
 
 
 def hardware_facts(selected: SelectedInstrument) -> Stamps:
@@ -400,9 +430,10 @@ class SpectralSampling(eqx.Module):
             facts["scene_layout"] = stamp_value(_scene_layout(scene))
         current = tuple(sorted(facts.items()))
         compared = [label for label, _ in current]
-        built, current = _pupil_forms_agree(self.built_at, current)
         unverified = set(
-            check_stamps(built, current, what="spectral sampling", labels=compared)
+            check_pupil_forms(
+                self.built_at, current, what="spectral sampling", labels=compared
+            )
         )
         unverified |= {
             label

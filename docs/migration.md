@@ -113,8 +113,9 @@ sampling = SpectralSampling(quadrature, resolution)
 - A hand-built `Quadrature` (no `pieces`) has no layout, so `quadrature_facts` stamps
   `layout` as `absent`. Two hand-built rules agree on it, and a hand-built rule against
   one made by `Quadrature.build` raises `StampMismatchError`.
-- New public names: `require_selected`, `hardware_facts`, `quadrature_facts` and
-  `build_facts`.
+- New public names: `require_selected`, `hardware_facts`, `quadrature_facts`,
+  `build_facts` and `check_pupil_forms`, which compares pupil stamps and leaves only a declared
+  id against a digest unverified (a view with no coronagraph is a known value).
 - `Telescope.spectral_breaks_nm` returns a sorted unique float64 array, not a tuple.
 - `observatory.__all__` no longer lists `check_pupil_matches_frame`. It is still
   exported from `optixstuff` and `optixstuff.pupil`.

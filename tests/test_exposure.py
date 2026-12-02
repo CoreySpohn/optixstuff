@@ -983,3 +983,57 @@ def test_hardware_clock_reads_the_event_on_the_field_epoch(precision):
     with pytest.raises(TypeError, match="Epoch"):
         type(field)(**fields, epoch=2460000.5)
     assert not any(leaf is field.epoch for leaf in jax.tree.leaves(field))
+
+
+def test_a_view_with_no_coronagraph_against_a_declared_one_raises_in_check_event():
+    """Fails if an absent coronagraph passes beside a declared id, in either order.
+
+    Truth: ``absent`` is a known value, so a coronagraph swapped in or out is a
+    known mismatch, not an unverified label.
+    """
+    bare = _view(pupil="p1", coronagraph=_NO_CORONAGRAPH)
+    declared = _view(pupil="p1")
+    for built, current in ((bare, declared), (declared, bare)):
+        sampling, _ = _built(built)
+        with pytest.raises(StampMismatchError, match=r"coronagraph\.pupil_id"):
+            sampling.check_event(event(), selected=current)
+
+
+_FORMS = {
+    "declared": "str:decl",
+    "other_declared": "str:other",
+    "digest": "tuple:aa",
+    "other_digest": "tuple:bb",
+    "absent": "absent",
+}
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "outcome"),
+    [
+        ("declared", "digest", "unverified"),
+        ("digest", "declared", "unverified"),
+        ("absent", "declared", "raises"),
+        ("digest", "absent", "raises"),
+        ("absent", "absent", "agrees"),
+        ("digest", "digest", "agrees"),
+        ("digest", "other_digest", "raises"),
+        ("declared", "other_declared", "raises"),
+    ],
+)
+def test_check_pupil_forms_leaves_only_declared_against_digest_unverified(
+    left, right, outcome
+):
+    """Fails if a pair of pupil facts is judged by a policy other than this one.
+
+    Truth: a declared id against a digest cannot be verified; every other pair,
+    absent included, is a known value that matches only an equal one.
+    """
+    a = (("coronagraph.pupil_id", _FORMS[left]),)
+    b = (("coronagraph.pupil_id", _FORMS[right]),)
+    if outcome == "raises":
+        with pytest.raises(StampMismatchError, match=r"coronagraph\.pupil_id"):
+            ox.check_pupil_forms(a, b, what="test")
+    else:
+        expected = () if outcome == "agrees" else ("coronagraph.pupil_id",)
+        assert ox.check_pupil_forms(a, b, what="test") == expected
