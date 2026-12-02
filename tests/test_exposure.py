@@ -872,7 +872,7 @@ def test_check_event_stamps_an_explicit_field_override_and_reads_a_multiband_vie
     multiband coronagraph shares one identifier or one child count.
 
     Exact. An explicit ``field_lod`` is stamped with its source and is not
-    compared to the view and is not reported as unverified); each child of a multiband
+    compared to the view and is not reported as unverified; each child of a multiband
     coronagraph is stamped under its own label and compared; a two-child
     sampling checked against a single-product view raises on
     ``coronagraph.children`` rather than returning unverified.

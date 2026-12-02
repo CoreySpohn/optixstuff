@@ -101,7 +101,6 @@ def check_pupil_forms(
     for label in a.keys() & b.keys():
         if (
             label.endswith("pupil_id")
-            and a[label] != b[label]
             and a[label].startswith("str:") != b[label].startswith("str:")
             and _ABSENT_WORD not in (a[label], b[label])
         ):
@@ -394,9 +393,9 @@ class SpectralSampling(eqx.Module):
         passband declared by an element of the view is refused. Unknown on
         either side is unverified; two known and different values raise. An
         explicit ``field_lod`` is a choice of the build with no derived value to
-        compare, so it is neither compared nor reported. A
-        label whose inputs are traced is unverified. A hand-built sampling is
-        admitted with every label unverified.
+        compare, so it is neither compared nor reported. A label whose inputs are
+        traced is unverified. A hand-built sampling is admitted with every label
+        unverified.
 
         Args:
             exposure: The commanded event.
