@@ -430,16 +430,31 @@ class _View(ox.SelectedInstrument):
 
 
 _SAME = object()
+_NO_CORONAGRAPH = object()
 
 
-def _view(pupil="p1", child_pupils=None, breaks=(540.0,), lod=9.0, coronagraph=_SAME):
+def _view(
+    pupil="p1",
+    child_pupils=None,
+    breaks=(540.0,),
+    lod=9.0,
+    coronagraph=_SAME,
+    diameter=6.0,
+    area=28.0,
+):
     """A selected view with declared pupil identifiers (None for unknown).
 
     A declared coronagraph identifier must match a declared telescope one, so
-    the product defaults to the telescope's.
+    the product defaults to the telescope's. ``coronagraph=_NO_CORONAGRAPH``
+    gives a view with no coronagraph; ``diameter`` sets the pupil and the
+    product frame together.
     """
-    if child_pupils is None:
-        product = _declared(pupil if coronagraph is _SAME else coronagraph)
+    if coronagraph is _NO_CORONAGRAPH:
+        product = None
+    elif child_pupils is None:
+        product = _declared(
+            pupil if coronagraph is _SAME else coronagraph, diameter_m=diameter
+        )
     else:
         product = ox.MultiBandCoronagraph(
             [
@@ -450,7 +465,9 @@ def _view(pupil="p1", child_pupils=None, breaks=(540.0,), lod=9.0, coronagraph=_
     observatory = ox.Observatory(
         ox.Telescope(
             ox.SimplePupil(
-                circumscribed_diameter_m=6.0, collecting_area_m2=28.0, pupil_id=pupil
+                circumscribed_diameter_m=diameter,
+                collecting_area_m2=area,
+                pupil_id=pupil,
             )
         ),
         (
@@ -497,8 +514,9 @@ def test_hardware_facts_use_owner_path_labels_for_single_and_multiband_views():
     Exact. A single product writes exactly ``instrument``, ``telescope.pupil_id``,
     ``coronagraph.children`` (``int:0``) and ``coronagraph.pupil_id``; a two-child
     product writes ``int:2`` and one ``coronagraph.child{i}.pupil_id`` per child;
-    an undeclared coronagraph identifier is ``absent`` and an undeclared telescope
-    pupil is a ``tree:`` digest of its value; no label holds ``_pupil_id``. The
+    an undeclared coronagraph identifier is a ``tuple:`` digest of its frame and an
+    undeclared telescope pupil is a ``tree:`` digest of its static definition; no
+    label holds ``_pupil_id``. The
     instrument, the observatory and None are not views and raise ``TypeError``.
     """
     single = dict(ox.hardware_facts(_view()))
@@ -511,11 +529,12 @@ def test_hardware_facts_use_owner_path_labels_for_single_and_multiband_views():
     multi = dict(ox.hardware_facts(_view(pupil=None, child_pupils=("a", None))))
     assert multi == {
         "coronagraph.child0.pupil_id": "str:a",
-        "coronagraph.child1.pupil_id": "absent",
+        "coronagraph.child1.pupil_id": multi["coronagraph.child1.pupil_id"],
         "coronagraph.children": "int:2",
         "instrument": "str:eac1",
         "telescope.pupil_id": multi["telescope.pupil_id"],
     }
+    assert multi["coronagraph.child1.pupil_id"].startswith("tuple:(")
     digest = multi["telescope.pupil_id"]
     assert digest.startswith("tree:") and "unknown" not in multi.values()
     assert dict(ox.hardware_facts(_view(pupil=None)))["telescope.pupil_id"] == digest
@@ -531,37 +550,87 @@ def test_hardware_facts_use_owner_path_labels_for_single_and_multiband_views():
     ox.require_selected(observatory.select("imager"))
 
 
-def test_undeclared_telescope_pupil_is_unknown_only_under_a_trace():
-    """Fails if a traced pupil value is digested, or a concrete one left unknown.
+def test_undeclared_telescope_pupil_digests_its_geometry_and_not_its_area():
+    """Fails if the area leaf enters the digest, a traced area makes it unknown,
+    or the geometry stops mattering.
 
-    Truth: the digest needs concrete bytes, so a pupil with a traced leaf cannot
-    be verified and its fact is ``unknown``; the concrete pupil of the same shape
-    has a digest that moves with its value.
+    Truth: a sampling depends on the pupil's static geometry (the diameters and
+    the segment layout), not on the collecting area a sweep or a fit moves. The
+    digest therefore ignores the area at any dtype, is known under a trace, and
+    changes with a diameter.
     """
+
     view = _view(pupil=None)
 
-    def read(area):
+    def read(area, diameter=6.0):
+        if diameter != 6.0:
+            other = _view(pupil=None, area=area, diameter=diameter)
+            return dict(ox.hardware_facts(other))["telescope.pupil_id"]
         pupil = ox.SimplePupil(circumscribed_diameter_m=6.0, collecting_area_m2=area)
-        telescope = ox.Telescope(pupil)
-        traced = _View(telescope, view.instrument, breaks=view.breaks, lod=view.lod)
+        traced = _View(ox.Telescope(pupil), view.instrument)
         return dict(ox.hardware_facts(traced))["telescope.pupil_id"]
 
     seen = []
     jax.make_jaxpr(lambda a: seen.append(read(a)) or a)(1.0)
-    assert seen == ["unknown"]
-    assert read(28.0) != read(27.0)
-    # The digest is the same in every precision lane: a leaf cast to float32
-    # reads like the float64 one it was cast from.
-    wide = ox.SimplePupil(circumscribed_diameter_m=6.0, collecting_area_m2=28.1)
-    narrow = jax.tree.map(lambda x: jnp.asarray(x, jnp.float32), wide)
-    both = [
-        dict(ox.hardware_facts(_View(ox.Telescope(p), view.instrument)))[
+    assert seen == [read(28.0)] and seen[0].startswith("tree:")
+    assert read(28.0) == read(27.0) == read(jnp.float32(28.1))
+    assert read(28.0) != read(28.0, diameter=7.0)
+    bare = _view(pupil=None, coronagraph=_NO_CORONAGRAPH)
+    segmented = ox.SegmentedPupil(
+        segment_point_to_point_m=1.5,
+        segment_gap_m=0.006,
+        n_rings=2,
+    )
+    other = ox.SegmentedPupil(
+        segment_point_to_point_m=1.5,
+        segment_gap_m=0.006,
+        n_rings=3,
+    )
+    digests = [
+        dict(ox.hardware_facts(_View(ox.Telescope(p), bare.instrument)))[
             "telescope.pupil_id"
         ]
-        for p in (wide, narrow)
+        for p in (segmented, other)
     ]
-    assert both[0] == both[1]
-    assert read(28.0).startswith("tree:")
+    assert digests[0] != digests[1]
+
+
+def test_an_eager_sweep_over_collecting_area_passes_check_event():
+    """Fails if a sampling refuses a telescope that differs only in its area.
+
+    Truth: the area is a leaf a sweep moves; the sampling does not depend on it,
+    so every value verifies, while another diameter is still refused.
+    """
+    sampling, _ = _built(_view(pupil=None))
+    for area in (26.0, 28.0, 30.0):
+        assert (
+            sampling.check_event(event(), selected=_view(pupil=None, area=area)) == ()
+        )
+    with pytest.raises(StampMismatchError, match=r"telescope\.pupil_id"):
+        sampling.check_event(event(), selected=_view(pupil=None, diameter=7.0))
+
+
+def test_an_undeclared_coronagraph_pupil_is_digested_and_none_is_absent():
+    """Fails if two unlike undeclared coronagraphs verify equal, one without an id
+    is left unverified, or a view with no coronagraph is not ``absent``.
+
+    Truth: a coronagraph that exists has a pupil even when it declares no id, so
+    it is digested from its frame; only a view with no coronagraph is absent,
+    and that is a known value that differs from a present one.
+    """
+    wide = _view(pupil="p1", coronagraph=None, diameter=6.0)
+    other = _view(pupil="p1", coronagraph=None, diameter=7.0)
+    sampling, _ = _built(wide)
+    assert sampling.check_event(event(), selected=wide) == ()
+    with pytest.raises(StampMismatchError, match=r"coronagraph\.pupil_id"):
+        sampling.check_event(event(), selected=other)
+    bare = _view(pupil="p1", coronagraph=_NO_CORONAGRAPH)
+    assert dict(ox.hardware_facts(bare))["coronagraph.pupil_id"] == "absent"
+    absent, _ = _built(bare)
+    assert absent.check_event(event(), selected=bare) == ()
+    for left, right in ((absent, wide), (sampling, bare)):
+        with pytest.raises(StampMismatchError, match=r"coronagraph\.pupil_id"):
+            left.check_event(event(), selected=right)
 
 
 def test_quadrature_facts_stamp_full_digests_and_build_facts_stamps_the_layout():

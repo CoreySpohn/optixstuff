@@ -5,7 +5,6 @@ import re
 import equinox as eqx
 import jax
 import numpy as np
-from hwoutils.leaves import is_concrete
 from hwoutils.provenance import (
     ABSENT,
     UNKNOWN,
@@ -37,34 +36,44 @@ def _host(read):
         return None
 
 
-def _at_float32(pupil):
-    """The pupil with its floating leaves rounded to float32, when concrete.
+def _pupil_geometry(pupil):
+    """The pupil with every leaf removed: its type and static definition only.
 
-    A digest of the leaves would change with the working precision, which a
-    record already stamps on its own; rounding to the narrowest lane makes the
-    same pupil digest alike in every lane.
+    A sampling depends on the pupil's geometry (the diameters and, for a
+    segmented pupil, the segment layout), all static fields. The collecting
+    area and any other leaf is a per-value quantity a batch, a gradient or a
+    sweep moves without changing the geometry, so it is left out. The result is
+    readable under a trace and the same in every precision lane.
     """
-    if not is_concrete(pupil):
-        return pupil
-
-    def narrow(leaf):
-        array = np.asarray(leaf)
-        return array.astype(np.float32) if array.dtype.kind == "f" else leaf
-
-    return jax.tree.map(narrow, pupil)
+    return jax.tree.map(lambda _: None, pupil)
 
 
-def _declared(pupil_id):
-    """A declared identifier, or ``ABSENT`` for a product that declares none."""
-    return ABSENT if pupil_id is None else pupil_id
+def _coronagraph_pupil(coronagraph):
+    """A coronagraph's pupil fact: its declared id, else its static frame.
+
+    A view with no coronagraph is ``ABSENT``. A coronagraph that declares no id
+    still has a pupil, known to the slot through its ``frame`` (reference
+    wavelength, diameter and its convention), which is digested as a value.
+    """
+    if coronagraph is None:
+        return ABSENT
+    if coronagraph.pupil_id is not None:
+        return coronagraph.pupil_id
+    frame = coronagraph.frame
+    return (
+        frame.reference_wavelength_nm,
+        frame.diameter_m,
+        frame.diameter_convention,
+        frame.coordinate_model,
+    )
 
 
 def _pupil_forms_agree(built: Stamps, current: Stamps) -> tuple[Stamps, Stamps]:
     """Leave a declared pupil id against an undeclared one unverified.
 
-    An undeclared id is ``ABSENT`` (a coronagraph) or a digest of the pupil's
-    value (the telescope). Against a declared id neither can say whether the
-    pupil is the same, so neither side may raise a mismatch.
+    An undeclared id is a digest of the pupil's static definition. Against a
+    declared id neither can say whether the pupil is the same, so neither side
+    may raise a mismatch.
     """
     a, b = dict(built), dict(current)
     for label in a.keys() & b.keys():
@@ -82,11 +91,13 @@ def hardware_facts(selected: SelectedInstrument) -> Stamps:
     ``telescope.pupil_id``, ``coronagraph.children`` (the number of children of
     a multiband product, ``int:0`` for a single product or none) and, for a
     single product or none, ``coronagraph.pupil_id`` or, for a multiband
-    product, ``coronagraph.child{i}.pupil_id`` for every child. A coronagraph
-    that declares no pupil identifier, and a view with no coronagraph, is
-    ``ABSENT``. A telescope pupil that declares none is digested from its
-    concrete value (``stamp_tree``), and is unknown only when that value is
-    traced. The stamps are computed from the
+    product, ``coronagraph.child{i}.pupil_id`` for every child. A view with no
+    coronagraph is ``ABSENT``. A telescope pupil that declares no identifier
+    is digested from its type and static fields (the diameters and segment
+    layout) with every leaf, the collecting area included, left out: the
+    digest is known under a trace and the same in every precision lane. A
+    coronagraph that declares none is digested from its ``frame``, the one
+    pupil-facing definition the slot carries. The stamps are computed from the
     view in hand, never copied from another product.
 
     Args:
@@ -107,15 +118,13 @@ def hardware_facts(selected: SelectedInstrument) -> Stamps:
     if isinstance(coronagraph, MultiBandCoronagraph):
         facts["coronagraph.children"] = len(coronagraph.coronagraphs)
         for i, child in enumerate(coronagraph.coronagraphs):
-            facts[f"coronagraph.child{i}.pupil_id"] = _declared(child.pupil_id)
+            facts[f"coronagraph.child{i}.pupil_id"] = _coronagraph_pupil(child)
     else:
         facts["coronagraph.children"] = 0
-        facts["coronagraph.pupil_id"] = _declared(
-            None if coronagraph is None else coronagraph.pupil_id
-        )
+        facts["coronagraph.pupil_id"] = _coronagraph_pupil(coronagraph)
     stamps = build_stamps(**facts)
     if pupil_id is None:
-        digest = stamp_tree(_at_float32(selected.pupil), label="telescope.pupil")
+        digest = stamp_tree(_pupil_geometry(selected.pupil), label="telescope.pupil")
         stamps = merge_stamps(stamps, (("telescope.pupil_id", digest),))
     return stamps
 
