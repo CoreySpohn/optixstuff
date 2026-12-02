@@ -549,3 +549,33 @@ def test_a_negative_weight_is_named():
     """Fails if the message does not name the offending weight."""
     with pytest.raises(ValueError, match=r"weights_nm\[1, 0\] is -1.0"):
         Quadrature((BAND, BAND), [[450.0], [450.0]], [[1.0], [-1.0]])
+
+
+def test_all_zero_weights_are_refused_naming_the_sum():
+    """Fails if all-zero weights pass and surface later as a divide."""
+    with pytest.raises(ValueError, match=r"positive sum; the sum is 0.0"):
+        Quadrature((BAND, BAND), [[450.0, 550.0]] * 2, np.zeros((2, 2)))
+
+
+def test_a_zero_weight_band_among_positive_ones_is_accepted():
+    """Fails if the sum check turns per band (a zero-width band weighs zero)."""
+    rule = Quadrature((BAND, BAND), [[450.0], [550.0]], [[1.0], [0.0]])
+    assert float(rule.weights_nm.sum()) == 1.0
+
+
+def test_a_traced_weight_sum_is_not_checked():
+    """Fails if the sum check reads traced weights."""
+
+    @jax.jit
+    def build(weights):
+        return Quadrature((BAND,), [[450.0]], weights).weights_nm.sum()
+
+    assert float(build(jnp.zeros((1, 1)))) == 0.0
+
+
+def test_a_nonpositive_node_is_named():
+    """Fails if a zero or negative wavelength node is accepted or unnamed."""
+    with pytest.raises(
+        ValueError, match=r"nodes_nm must be positive; nodes_nm\[0, 1\] is 0.0"
+    ):
+        Quadrature((BAND,), [[450.0, 0.0]], [[1.0, 1.0]])

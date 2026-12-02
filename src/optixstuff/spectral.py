@@ -710,9 +710,10 @@ class Quadrature(eqx.Module):
 
         Raises:
             ValueError: If the tables are not rectangular, a concrete node or
-                weight is not finite, a weight is negative, or the pieces do
-                not span their bands. The message names the first offending
-                entry.
+                weight is not finite, a node is not positive, a weight is
+                negative, the weights do not sum to a positive value, or the
+                pieces do not span their bands. The message names the first
+                offending entry.
         """
         self.bands = tuple(bands)
         self.nodes_nm = jnp.asarray(nodes_nm)
@@ -747,6 +748,12 @@ class Quadrature(eqx.Module):
                 raise ValueError(
                     f"{name} must be finite; {name}{list(at)} is {values[at].item()!r}"
                 )
+        if not is_traced(self.nodes_nm) and bool(jnp.any(self.nodes_nm <= 0)):
+            nodes = np.asarray(self.nodes_nm)
+            at = tuple(int(i) for i in np.argwhere(nodes <= 0)[0])
+            raise ValueError(
+                f"nodes_nm must be positive; nodes_nm{list(at)} is {nodes[at].item()!r}"
+            )
         if not is_traced(self.weights_nm) and bool(jnp.any(self.weights_nm < 0)):
             weights = np.asarray(self.weights_nm)
             at = tuple(int(i) for i in np.argwhere(weights < 0)[0])
@@ -754,6 +761,12 @@ class Quadrature(eqx.Module):
                 f"weights must be nonnegative; weights_nm{list(at)} is "
                 f"{weights[at].item()!r}"
             )
+        if not is_traced(self.weights_nm):
+            total = float(np.asarray(self.weights_nm).sum())
+            if not total > 0:
+                raise ValueError(
+                    f"weights_nm must have a positive sum; the sum is {total!r}"
+                )
         if self.pieces is not None and len(self.pieces) != len(self.bands):
             raise ValueError("pieces must hold one row per band")
         # A rule constructed by hand has no layout to check.
