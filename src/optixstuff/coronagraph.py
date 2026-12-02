@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 from equinox import AbstractVar
 from hwoutils.numerics import COARSEST
-from hwoutils.provenance import build_stamps, require_stamps
+from hwoutils.provenance import build_stamps, check_stamps
 
 from optixstuff.grids import (
     Frame,
@@ -225,12 +225,13 @@ class AbstractCoronagraph(eqx.Module):
 
         Raises:
             ValueError: If the frame diameter differs from the pupil diameter.
-            StampMismatchError: If both pupil identifiers are known and differ.
+            hwoutils.provenance.StampMismatchError: If both pupil identifiers are
+                known and differ.
         """
         check_pupil_matches_frame(
             telescope.pupil, self.frame, source=type(self).__name__
         )
-        require_stamps(
+        check_stamps(
             build_stamps(pupil_id=self.pupil_id),
             build_stamps(pupil_id=telescope.pupil.pupil_id),
             what="pupil prescription",

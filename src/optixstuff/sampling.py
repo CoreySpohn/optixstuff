@@ -8,8 +8,8 @@ from hwoutils.provenance import (
     Digest,
     Stamps,
     build_stamps,
+    check_stamps,
     merge_stamps,
-    require_stamps,
     stamp_value,
 )
 
@@ -321,7 +321,8 @@ class SpectralSampling(eqx.Module):
             ValueError: If the sampling bands do not tile the commanded bands (a gap,
                 an overlap or a band outside them), or a band misses a declared
                 passband.
-            StampMismatchError: If a recorded fact differs from the current one.
+            hwoutils.provenance.StampMismatchError: If a recorded fact differs
+                from the current one.
         """
         require_tiling(exposure.bands, self.bands)
         recorded = dict(self.built_at)
@@ -340,7 +341,7 @@ class SpectralSampling(eqx.Module):
         current = tuple(sorted(facts.items()))
         compared = [label for label, _ in current]
         unverified = set(
-            require_stamps(
+            check_stamps(
                 self.built_at, current, what="spectral sampling", labels=compared
             )
         )
