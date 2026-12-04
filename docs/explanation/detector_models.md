@@ -9,8 +9,231 @@ mystnb:
 
 # Detector models
 
-All detector calculations follow one chain:
+A planet reaches the detector as a handful of photons, and what the detector reports is a
+random number. Each photon becomes an electron or does not, a gain stage multiplies the
+electrons by a random factor, dark current and clock-induced charge add counts of their own, and
+the read adds more. The library keeps this chain in one place so that no step is applied twice:
+
 `Rates` (photon) `-> detector.electrons -> Rates` (electron) `-> moments or draw`.
+
+This page follows one planet through the chain, a step at a time, and ends with the shapes and
+conventions the code relies on.
+
+```{code-cell} ipython3
+:tags: [remove-cell]
+import matplotlib
+
+matplotlib.rcParams["font.sans-serif"] += ["DejaVu Sans"]
+```
+
+```{code-cell} ipython3
+import eyepiece as ep
+import hwostyle
+import jax
+import jax.numpy as jnp
+import matplotlib.pyplot as plt
+import numpy as np
+import optixstuff as ox
+from optixstuff.rates import RATE_FLOOR_RTOL, floor_rate
+from optixstuff.spectral import Band, Quadrature
+
+jax.config.update("jax_enable_x64", True)
+hwostyle.use("light")
+neutral = ep.style.neutral
+styles = ep.style.SourceStyles(
+    ["planet", "star leakage", "local zodi", "exozodi", "detector", "residual"]
+)
+```
+
+## Yield: photons become electrons before the band is summed
+
+The probability that a photon becomes an electron, the quantum efficiency, depends on
+wavelength. Let's take a sensor whose QE rises from 0.2 at 400 nm to 0.8 at 600 nm and falls to
+0.4 at 800 nm, and a planet whose rate per nanometre rises across the 500 to 600 nm band.
+
+```{code-cell} ipython3
+detector = ox.Detector(
+    pixel_scale_arcsec=0.01,
+    shape=(2, 2),
+    qe_curve=([400.0, 600.0, 800.0], [0.2, 0.8, 0.4]),
+    survival_fraction=0.9,
+    dark_current_e_per_pixel_s=1e-4,
+    clock_induced_charge_e_per_pixel_frame=1e-3,
+    read_noise_e_rms=3.0,
+    read_time_s=0.05,
+    overlaps_read=False,
+)
+band = Band(500.0, 600.0)
+quadrature = Quadrature.build((band,), detector, order=3)
+nodes = np.asarray(quadrature.nodes_nm)[0]
+weights = np.asarray(quadrature.weights_nm)[0]
+density = 0.1 * (nodes - 450.0) / 100.0
+planet = jnp.asarray(density)[None, :, None, None] * jnp.ones((1, 3, 2, 2))
+photons = ox.Rates(quadrature, "photon", planet=planet)
+electrons = detector.electrons(photons)
+photons_total = float((weights * density).sum())
+mean_qe = float(np.asarray(detector.quantum_efficiency(np.linspace(500.0, 600.0, 101))).mean())
+print(f"electrons per second, yield applied at each node: {float(electrons.planet[0, 0, 0]):.4f}")
+print(f"survival x band-mean QE x the band's photons:      {0.9 * mean_qe * photons_total:.4f}")
+```
+
+The two numbers differ, because the planet is brighter where the QE is higher and a band mean
+cannot know that. Yield is applied to the density at each node and the integral comes after,
+in `detector.electrons`, and nowhere else. Let's draw the pieces.
+
+```{code-cell} ipython3
+grid = np.linspace(500.0, 600.0, 200)
+qe_grid = np.asarray(detector.quantum_efficiency(grid))
+spectrum = (grid - 450.0) / 150.0
+fig, ax = plt.subplots(figsize=(5.2, 2.9), layout="constrained")
+ax.plot(grid, spectrum, color=styles["planet"]["color"], label="planet rate, scaled")
+ax.plot(grid, qe_grid, color=neutral(0.5), label="QE")
+ax.plot(grid, 0.9 * qe_grid * spectrum, color=neutral(1.0), label="electron density, scaled")
+ax.plot(nodes, np.zeros_like(nodes), "|", color=neutral(1.0), ms=10)
+ax.set_xlabel("Wavelength [nm]")
+ax.set_ylabel("Relative value")
+ax.legend(frameon=False, fontsize=8)
+plt.show()
+```
+
+The product of the three curves is the density the quadrature nodes, the marks on the axis,
+integrate. A concrete survival fraction or QE outside 0 to 1 raises at construction.
+
+## One pixel, drawn many times
+
+Now the count itself. The count in a pixel is random, and the detector describes it with two numbers, a mean and a
+variance, that a draw reproduces. Let's take one pixel that receives 0.05 electrons per second
+from a planet, with a dark current of 0.003 e/s, clock-induced charge of 0.05 e per frame and 2 e
+of read noise, over a single 100 s frame, once with no gain noise and once with an excess noise
+factor squared of two.
+
+```{code-cell} ipython3
+pixel_plan = ox.FramePlan(100.0, 1)
+results = {}
+for f2 in (1.0, 2.0):
+    pixel_detector = ox.Detector(
+        pixel_scale_arcsec=0.01,
+        shape=(100, 200),
+        qe=0.9,
+        dark_current_e_per_pixel_s=3e-3,
+        clock_induced_charge_e_per_pixel_frame=0.05,
+        read_noise_e_rms=2.0,
+        excess_noise_factor_sq=f2,
+    )
+    quadrature = Quadrature.build((Band(525.0, 575.0),), pixel_detector, order=2)
+    photons = ox.Rates(quadrature, "photon", planet=np.full((1, 2, 100, 200), 0.05 / 0.9 / 50.0))
+    pixel_electrons = pixel_detector.electrons(photons)
+    mean, variance = pixel_detector.mean_and_variance(pixel_electrons, pixel_plan)
+    draws = np.asarray(pixel_detector.draw(jax.random.key(0), pixel_electrons, pixel_plan)).ravel()
+    by_hand_mean = (0.05 + 3e-3) * 100.0 + 0.05
+    by_hand_variance = f2 * by_hand_mean + 2.0**2
+    results[f2] = (float(mean[0, 0, 0]), float(variance[0, 0, 0]), draws)
+    print(f"F2 = {f2:.0f}: mean {results[f2][0]:.3f} (by hand {by_hand_mean:.3f}), "
+          f"variance {results[f2][1]:.3f} (by hand {by_hand_variance:.3f}); "
+          f"20000 draws give mean {draws.mean():.3f}, variance {draws.var():.3f}")
+```
+
+The variance is $F_2$ times the Poisson mean plus the read variance, and the draws agree with
+it. Let's draw the two distributions with the mean and standard deviation of each marked.
+
+```{code-cell} ipython3
+fig, ax = plt.subplots(figsize=(5.2, 3.0), layout="constrained")
+bins = np.arange(-8.5, 30.5, 1.0)
+for f2, color in ((1.0, neutral(0.4)), (2.0, neutral(0.9))):
+    mean_value, variance_value, draws = results[f2]
+    ax.hist(draws, bins=bins, histtype="step", density=True, color=color, label=rf"$F_2 = {f2:.0f}$")
+    ax.axvline(mean_value, color=color, lw=0.8, linestyle=":")
+    sigma = np.sqrt(variance_value)
+    ax.annotate("", (mean_value + sigma, 0.005), (mean_value - sigma, 0.005), arrowprops={"arrowstyle": "<->", "color": color})
+ax.set_xlabel("Electrons counted in one pixel")
+ax.set_ylabel("Probability per bin")
+ax.legend(frameon=False)
+plt.show()
+```
+
+The dotted lines are the means, which the gain does not change, and the arrows span one standard
+deviation, which it widens.
+## A gain stage multiplies the variance by the excess noise factor
+
+The histogram above uses a gain stage with $F_2 = 2$. Each electron entering such a stage is
+multiplied by a random amount whose mean is one, so the mean count is untouched and the variance
+grows by the factor $F_2$. The library draws the gain as a gamma distribution for the electrons
+that entered it. Let's send four electrons through it many times and check the two moments.
+
+```{code-cell} ipython3
+rng = np.random.default_rng(0)
+entering = 4.0
+fig, ax = plt.subplots(figsize=(5.2, 2.8), layout="constrained")
+bins = np.linspace(0.0, 16.0, 49)
+for f2, shade in ((1.2, 0.3), (2.0, 0.6), (3.0, 0.9)):
+    theta = f2 - 1.0
+    out = rng.gamma(entering / theta, theta, size=40000)
+    ax.hist(out, bins=bins, histtype="step", density=True, color=neutral(shade), label=rf"$F_2={f2:g}$")
+    print(f"F2 = {f2}: mean {out.mean():.2f} (K = {entering:g}), variance {out.var():.2f} (K theta = {entering * theta:.2f})")
+ax.set_xlabel("Electrons out of the gain stage")
+ax.set_ylabel("Probability density")
+ax.legend(frameon=False, fontsize=8)
+plt.show()
+```
+
+Larger $F_2$ widens the distribution about the same mean. The model is an analog gain for
+independent electrons. It omits thresholding, saturation, the geometry of a gain register and
+correlated noise, and the read noise is added after it.
+
+## Frames and observatory time
+
+A live exposure is a whole number of frames, and the camera may not collect while it reads.
+Let's ask for 600 s at a frame time of 250 s. The plan rounds up to whole frames, and the
+occupied time adds one read per frame when the sensor cannot collect during readout.
+
+```{code-cell} ipython3
+plan = ox.frames_for_time(time_s=600.0, frame_time_s=250.0)
+serial = ox.Detector(pixel_scale_arcsec=0.01, shape=(2, 2), qe=0.9, read_time_s=20.0, overlaps_read=False)
+overlapped = ox.Detector(pixel_scale_arcsec=0.01, shape=(2, 2), qe=0.9, read_time_s=20.0, overlaps_read=True)
+n_frames = int(plan.n_frames)
+print(f"{n_frames} frames of {float(plan.frame_time_s):.0f} s: live time {float(plan.live_time_s):.0f} s")
+print(f"occupied time, reads in series:  {float(plan.occupied_time_s(serial)):.0f} s")
+print(f"occupied time, reads overlapped: {float(plan.occupied_time_s(overlapped)):.0f} s")
+fig, ax = plt.subplots(figsize=(5.4, 2.4), layout="constrained")
+for row, is_overlapped in enumerate((False, True)):
+    start = 0.0
+    for _ in range(n_frames):
+        ax.barh(row, 250.0, left=start, color=neutral(0.3), edgecolor="white")
+        start += 250.0
+        if not is_overlapped:
+            ax.barh(row, 20.0, left=start, color=neutral(0.8), edgecolor="white")
+            start += 20.0
+ax.set_yticks([0, 1], ["reads in series", "reads overlapped"])
+ax.invert_yaxis()
+ax.set_xlabel("Observatory time [s]")
+plt.show()
+```
+
+The grey bars are collecting time, the dark bars are reads, and the occupied time is the whole
+row. The rules of the plan are in the reference section below.
+
+## A tiny negative rate is integration error, a large one is a failure
+
+A band rate is a sum of node values, and a reconstruction can leave the total slightly below
+zero where the true rate is near zero. Let's see how `optixstuff.rates.floor_rate` treats three
+totals against a frame whose peak rate is 1 e/s.
+
+```{code-cell} ipython3
+totals = jnp.array([0.5, -0.5 * RATE_FLOOR_RTOL, -10.0 * RATE_FLOOR_RTOL])
+floored, flagged = floor_rate(totals, 1.0)
+for total, value, bad in zip(np.asarray(totals), np.asarray(floored), np.asarray(flagged)):
+    print(f"total {total:+.2e} -> {value:.2e}, flagged {bool(bad)}")
+```
+
+The first is ordinary and passes through. The second is within $10^{-4}$ of the peak and is
+drawn as zero. The third is beyond it, so `draw` raises, even under `jit`, `vmap` and `grad`,
+because a Poisson draw of a negative mean returns -1 without notice. The remedy is a break at
+the edge (`breaks_nm`) or a higher `order`.
+
+## Reference: the rates record, plans and moments
+
+### The rates record
+
 Readers supply the source terms in photons/s/nm at quadrature nodes,
 with shape `(W, Q)` for apertures or `(W, Q, ny, nx)` for images.
 Absent terms may be scalar zero. The terms are `planet`, `star_leakage`,
@@ -33,7 +256,7 @@ reduces the `quadrature` axis and renames the surviving `wavelength` axis to
 `total()` sums the six sources. A scalar applies to every sample. All other
 components must include every leading and spatial axis. Leading lengths must
 match the sampling exactly. Each spatial length must be one or the full
-length for that axis. To migrate a per-band component of an integrated image,
+length for that axis. To give a per-band component to an integrated image,
 reshape it from `(n_band,)` to `(n_band, 1, 1)` so it repeats across rows and
 columns. `Rates.zeros(quadrature, "photon", (ny, nx))` allocates six full-sized
 zero integrands.
@@ -43,81 +266,7 @@ the sum of its weights in detector pixels, and may carry a second record in
 `variance`, summed with the squared weights, whose own `n_pix` is the sum of
 squared weights.
 
-## One pixel, drawn many times
-
-The count in a pixel is random, and the detector describes it with two numbers, a mean and a
-variance, that a draw reproduces. Let's take one pixel that receives 0.05 electrons per second
-from a planet, with a dark current of 0.003 e/s, clock-induced charge of 0.05 e per frame and 2 e
-of read noise, over a single 100 s frame, once with no gain noise and once with an excess noise
-factor squared of two.
-
-```{code-cell} ipython3
-:tags: [remove-cell]
-import matplotlib
-
-matplotlib.rcParams["font.sans-serif"] += ["DejaVu Sans"]
-```
-
-```{code-cell} ipython3
-import eyepiece as ep
-import hwostyle
-import jax
-import matplotlib.pyplot as plt
-import numpy as np
-import optixstuff as ox
-from optixstuff.spectral import Band, Quadrature
-
-jax.config.update("jax_enable_x64", True)
-hwostyle.use("light")
-neutral = ep.style.neutral
-
-plan = ox.FramePlan(100.0, 1)
-results = {}
-for f2 in (1.0, 2.0):
-    detector = ox.Detector(
-        pixel_scale_arcsec=0.01,
-        shape=(100, 200),
-        qe=0.9,
-        dark_current_e_per_pixel_s=3e-3,
-        clock_induced_charge_e_per_pixel_frame=0.05,
-        read_noise_e_rms=2.0,
-        excess_noise_factor_sq=f2,
-    )
-    quadrature = Quadrature.build((Band(525.0, 575.0),), detector, order=2)
-    photons = ox.Rates(quadrature, "photon", planet=np.full((1, 2, 100, 200), 0.05 / 0.9 / 50.0))
-    electrons = detector.electrons(photons)
-    mean, variance = detector.mean_and_variance(electrons, plan)
-    draws = np.asarray(detector.draw(jax.random.key(0), electrons, plan)).ravel()
-    by_hand_mean = (0.05 + 3e-3) * 100.0 + 0.05
-    by_hand_variance = f2 * by_hand_mean + 2.0**2
-    results[f2] = (float(mean[0, 0, 0]), float(variance[0, 0, 0]), draws)
-    print(f"F2 = {f2:.0f}: mean {results[f2][0]:.3f} (by hand {by_hand_mean:.3f}), "
-          f"variance {results[f2][1]:.3f} (by hand {by_hand_variance:.3f}); "
-          f"20000 draws give mean {draws.mean():.3f}, variance {draws.var():.3f}")
-```
-
-The variance is $F_2$ times the Poisson mean plus the read variance, and the draws agree with
-it. Let's draw the two distributions with the mean and standard deviation of each marked.
-
-```{code-cell} ipython3
-fig, ax = plt.subplots(figsize=(5.2, 3.0), layout="constrained")
-bins = np.arange(-8.5, 30.5, 1.0)
-for f2, color in ((1.0, neutral(0.5)), (2.0, ep.style.SourceStyles(["detector"])["detector"]["color"])):
-    mean_value, variance_value, draws = results[f2]
-    ax.hist(draws, bins=bins, histtype="step", density=True, color=color, label=rf"$F_2 = {f2:.0f}$")
-    ax.axvline(mean_value, color=color, lw=0.8, linestyle=":")
-    sigma = np.sqrt(variance_value)
-    ax.annotate("", (mean_value + sigma, 0.005), (mean_value - sigma, 0.005), arrowprops={"arrowstyle": "<->", "color": color})
-ax.set_xlabel("Electrons counted in one pixel")
-ax.set_ylabel("Probability per bin")
-ax.legend(frameon=False)
-plt.show()
-```
-
-The dotted lines are the means, which the gain does not change, and the arrows span one standard
-deviation, which it widens. The next sections say how each term of the variance is defined.
-
-## Hardware and yield
+### Detector classes
 
 `IdealDetector` has QE one, zero dark current, zero clock-induced charge
 (CIC), zero read noise, and excess noise factor squared one. Its draw is
@@ -127,31 +276,7 @@ linearly and zero outside its wavelength range. Both constructors are
 keyword-only. `quantum_efficiency(wavelength_nm)` returns an array with
 the same shape as the input, including for constant QE.
 
-```python
-import jax
-import jax.numpy as jnp
-from optixstuff.spectral import Band, Quadrature
-from optixstuff import Detector, Rates, frames_for_time
-
-detector = Detector(
-    pixel_scale_arcsec=0.01,
-    shape=(2, 2),
-    qe_curve=([400.0, 600.0, 800.0], [0.2, 0.8, 0.4]),
-    survival_fraction=0.9,
-    dark_current_e_per_pixel_s=1e-4,
-    clock_induced_charge_e_per_pixel_frame=1e-3,
-    read_noise_e_rms=3.0,
-    excess_noise_factor_sq=1.0,
-    read_time_s=0.05,
-    overlaps_read=False,
-)
-quadrature = Quadrature.build([Band(500.0, 600.0)], detector, order=3)
-rates = Rates(quadrature, "photon", planet=jnp.ones((1, 3, 2, 2)))
-electrons = detector.electrons(rates)
-plan = frames_for_time(time_s=600.0, frame_time_s=300.0)
-mean, variance = detector.mean_and_variance(electrons, plan)
-image = detector.draw(jax.random.key(0), electrons, plan)
-```
+### The yield call
 
 `electrons` is the only place detector yield is applied: it integrates
 `survival_fraction * quantum_efficiency(nodes_nm) * rates` with the
@@ -161,7 +286,7 @@ shape `(W, *spatial)` in electrons/s. Survival is the fraction of
 photoelectrons that survive to be counted; its neutral value is one.
 Concrete survival or QE outside `[0, 1]` raises at construction.
 
-## Frames and observatory time
+### The frame plan
 
 Frame duration belongs to the observation's `FramePlan(frame_time_s, n_frames)`.
 Each field is scalar or a vector with one entry per band. Vectors align with
@@ -179,7 +304,7 @@ collects for its entire duration.
 `plan.occupied_time_s(detector)` additionally pays one `read_time_s` per
 frame unless `overlaps_read=True`, for a sensor that collects during readout.
 
-## Moments and sampling
+### Moments and sampling
 
 For total electron rate E, effective aperture size n_pix, live time t,
 frame count N, dark current d, CIC c, read RMS sigma_r, and excess noise F2:
@@ -220,7 +345,7 @@ raises, also under `jit`, `vmap` and `grad`, because a Poisson draw of a
 negative mean returns -1 without notice. The remedy is a break at the edge
 (`breaks_nm`) or a higher `order`.
 
-## Reference: likelihood and Fisher information
+### Likelihood and Fisher information
 
 `log_prob(observed, electrons, plan)` is the elementwise log density of an
 observed frame. It requires an x64-enabled process and raises

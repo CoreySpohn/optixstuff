@@ -36,7 +36,9 @@ from example_ledger import build
 jax.config.update("jax_enable_x64", True)
 hwostyle.use("light")
 neutral = ep.style.neutral
-styles = ep.style.SourceStyles(["planet", "residual"])
+styles = ep.style.SourceStyles(
+    ["planet", "star leakage", "local zodi", "exozodi", "detector", "residual"]
+)
 example = build()
 ```
 
@@ -48,29 +50,18 @@ The `thermal` field is the warm telescope's own emission. An `Instrument` built 
 
 ```mermaid
 flowchart TB
-    subgraph image["Image path: coronagraphoto"]
-        resp["aperture_response<br/>once per instrument and band set"]
-        rec["aperture_record<br/>once per target"]
-        read["aperture_rates<br/>once per planet and time"]
-        scene["scene_aperture_rates<br/>every planet and time of a scene"]
-        resp --> rec --> read
-        rec --> scene
-    end
-    subgraph analytic["Analytic path: jaxedith"]
-        rates["rates<br/>curves, scene, instrument, position"]
-        sceneRates["scene_rates<br/>every planet and time of a scene"]
-    end
-    read --> R["optixstuff Rates<br/>photons/s/nm, n_pix, variance"]
-    scene --> R
-    rates --> R
-    sceneRates --> R
+    img["Image path: coronagraphoto<br/>aperture sums of rendered images"]
+    ana["Analytic path: jaxedith<br/>curves times scalars"]
+    img --> R["optixstuff Rates<br/>photons/s/nm, n_pix, variance"]
+    ana --> R
     R --> det["detector.electrons<br/>QE and survival, once"]
     det --> calc["optixstuff.snr and exposure_time<br/>with PostProcessing"]
 ```
 
-The image path pays once to learn what the coronagraph does to a point source and to the backgrounds. `coronagraphoto.aperture_response` places point sources on rings and records the planet throughput against separation. `coronagraphoto.aperture_record` renders the star leakage, a uniform sky and the disk once and sums each in the aperture at every half-pixel position. `coronagraphoto.aperture_rates` reads one planet from those tables, and `coronagraphoto.scene_aperture_rates` reads every planet of a scene at every time. The aperture sums come from the same images the simulator draws, so the record agrees with an aperture sum of `coronagraphoto.expected`.
-
-The analytic path skips the images. `jaxedith.rates` takes a `PerformanceCurves` record, the scene, the instrument and a planet position, reads the curves at the planet's separation in lambda/D, and multiplies each source by the collecting area, the system throughput and the aperture. It is the scalar arithmetic of AYO and pyEDITH, evaluated per spectral node, and it returns the same `Rates` type. `jaxedith.scene_rates` is its counterpart of `coronagraphoto.scene_aperture_rates`: every planet of a scene at every time, with the same `(W, Q, K, T)` layout.
+The image path renders the scene and sums the images in an aperture; it is described in
+[coronagraphoto's exposure-time explanation](https://coronagraphoto.readthedocs.io/en/latest/explanation/exposure_time.html).
+The analytic path reads performance curves and multiplies scalars; it is described in
+[jaxedith's conventions](https://jaxedith.readthedocs.io/en/latest/explanation/conventions.html).
 
 Because the two records are the same type, everything after them is shared. Neither producer applies detector yield: the record is photons, and `detector.electrons(rates)` applies quantum efficiency and survival once, at the nodes, before integrating each band. The two roads can differ in their rates, since one measures the coronagraph on images and the other reads summary curves, but they cannot differ in how a rate becomes a time.
 
@@ -99,7 +90,17 @@ squared residual rate. Every symbol maps to one field of one object.
 | $m$ | background variance factor | `PostProcessing.background_variance_factor` |
 | $f_\mathrm{s}$, $f_\mathrm{e}$ | fractions of the star leakage and exozodi that survive subtraction | `PostProcessing.speckle_residual_fraction`, `exozodi_residual_fraction` |
 
-In those symbols,
+For a photon-counting detector ($F_2 = 1$) with no read noise ($\sigma_\mathrm{r} = 0$) and no exozodi residual
+($f_\mathrm{e} = 0$), the two rates are
+
+$$
+b = p + m\left[l + z + e + N_\mathrm{pix}(d + c/t_\mathrm{f})\right],
+\qquad
+f_2 = (f_\mathrm{s}\,l)^2 .
+$$
+
+Gain noise multiplies every source and dark term by $F_2$, read noise adds a term, and an exozodi
+residual adds to $f_2$, so in general
 $b = F_2\,p + m\left[F_2\left(l + z + e + N_\mathrm{pix}(d + c/t_\mathrm{f})\right) + N_\mathrm{pix}\,\sigma_\mathrm{r}^2/t_\mathrm{f}\right]$
 and $f_2 = (f_\mathrm{s}\,l)^2 + (f_\mathrm{e}\,e)^2$. The thermal term joins $l$, $z$ and $e$
 whenever a producer fills it. The detector supplies $b$ through `detector.mean_and_variance`,
@@ -117,7 +118,8 @@ leak = float(example.electrons.star_leakage[0])
 b_detector = float(variance[0]) / example.frame_time_s
 pp = example.post_processing
 m = float(pp.background_variance_factor)
-# the library counts the planet once, and every other variance m times
+# valid because this detector has F2 = 1: the planet is counted once and every
+# other variance m times
 b = p + m * (b_detector - p)
 f2 = (float(pp.speckle_residual_fraction) * leak) ** 2
 by_equation = 49.0 * b / (p**2 - 49.0 * f2)
@@ -127,83 +129,31 @@ print(f"equation {by_equation:.1f} s, exposure_time {by_library:.1f} s")
 ```
 
 The detector's variance of one frame, divided by the frame length, is the whole $b$ at
-$m = 1$, and the factor $m$ then multiplies everything except the planet.
-
-## When is an exposure
-
-An `Exposure` is the commanded event: `Exposure(time_d, pointing, plan=None, *, epoch, instrument, bands)`. It holds no scene, no observatory and no wavelength rule, so a scheduler can build one alone. `time_d` has one meaning: the start of photon collection, in days from `exposure.epoch`. It is never a midpoint and never days from a scene epoch. The epoch, the configuration name and the ordered commanded bands are static, so two events stack only when all three are equal.
-
-A frame plan collects on gates. Frame `k` (counting from zero) collects on `[k * (frame_time_s + r), k * (frame_time_s + r) + frame_time_s]`, where `r` is the read time when the read cannot overlap collection and zero when it can. Two 10 s frames with a 4 s read between them collect on `[0, 10]` and `[14, 24]`:
+$m = 1$, and the factor $m$ then multiplies everything except the planet. Here is $b$ for the
+example, split by source in the colors each source keeps on every page, with $f_2$ shown
+printed beside it.
 
 ```{code-cell} ipython3
-frame_s, read_s, n_frames = 10.0, 4.0, 2
-gates = [(k * (frame_s + read_s), frame_s) for k in range(n_frames)]
-reads = [(start + frame_s, read_s) for start, _ in gates]
-plan = ox.FramePlan(frame_s, n_frames)
-midpoint = float(plan.collection_midpoint_s(read_time_s=read_s, overlaps_read=False))
-occupied = n_frames * (frame_s + read_s)
-fig, ax = plt.subplots(figsize=(5.4, 1.9), layout="constrained")
-ax.broken_barh(gates, (0.1, 0.8), color=styles["planet"]["color"], label="collecting")
-ax.broken_barh(reads, (0.1, 0.8), color=neutral(0.3), label="reading")
-ax.axvline(midpoint, color=plt.rcParams["text.color"], lw=1.2)
-ax.text(midpoint + 0.4, 1.0, f"midpoint {midpoint:.0f} s", va="bottom", fontsize=8)
+leaks = {name: float(getattr(example.electrons, name)[0]) for name in ("star_leakage", "local_zodi", "exozodi")}
+detector_part = b - p - m * sum(leaks.values())
+pieces = [
+    ("planet", p),
+    ("star leakage", m * leaks["star_leakage"]),
+    ("local zodi", m * leaks["local_zodi"]),
+    ("exozodi", m * leaks["exozodi"]),
+    ("detector", detector_part),
+]
+fig, ax = plt.subplots(figsize=(5.2, 1.9), layout="constrained")
+left = 0.0
+for name, value in pieces:
+    ax.barh([0], [value], left=left, color=styles[name]["color"], label=name)
+    left += value
 ax.set_yticks([])
-ax.set_ylim(0.0, 1.35)
-ax.set_xlabel("Seconds after time_d")
-ax.legend(frameon=False, loc="upper right", fontsize=8, ncols=2)
+ax.set_xlabel(r"$b$ [e$^2$/s]")
+ax.legend(frameon=False, fontsize=7, ncols=5, loc="upper center", bbox_to_anchor=(0.5, -0.45))
 plt.show()
-print(f"occupied time {occupied:.0f} s; midpoint of collection {midpoint:.0f} s, not {occupied / 2:.0f} s")
+print(f"b = {left:.4f} e^2/s; planet is {p / left:.0%} of it; f2 = {f2:.2e} e^2/s^2")
 ```
-
-The midpoint of collection is 12 s after `time_d`. It is not half of `occupied_time_s`, which is 28 s here: the last read follows the last gate and collects nothing. `FramePlan.collection_span_s` and `FramePlan.collection_midpoint_s` take the gates as keywords, and `Exposure.collection_midpoint_s` does the same for an event:
-
-```python
-import optixstuff as ox
-
-plan = ox.FramePlan(10.0, 2)
-assert float(plan.collection_span_s(read_time_s=4.0, overlaps_read=False)) == 24.0
-assert float(plan.collection_midpoint_s(read_time_s=4.0, overlaps_read=False)) == 12.0
-assert float(plan.collection_midpoint_s(read_time_s=4.0, overlaps_read=True)) == 10.0
-```
-
-The result is an offset in seconds. Add it to an elapsed-seconds value, never to `time_d` in days, so that narrow execution keeps its resolution. An event with no plan is an instant, and its offset is zero. Zero frames have no midpoint and give NaN. The caller states the gates: a simulation may pass its detector's values, and archived data passes the values it recorded. A fitted `detector.read_time_s` is never the clock of archived data.
-
-A scene states times on its own epoch. `exposure.on_epoch(scene.epoch).time_d` restates the event on that epoch: the difference of the two epochs is formed on the host and added in binary64, or refused. A float32 `time_d` cannot carry a nonzero shift, so `on_epoch` raises `hwoutils.PrecisionError` for it, and the remedy is to build the event on the target epoch from the original host date. Hardware is not a scene. A speckle field has its own `epoch`, and a caller passes `exposure.on_epoch(field.epoch).time_d` to `field.elapsed_s`.
-
-One visit can serve two scenes on different epochs. The event is built once, on one epoch, and restated for each scene. Where the working precision is float32, the second restatement is refused and the event is rebuilt from the host date:
-
-```python
-import optixstuff as ox
-from hwoutils.epoch import Epoch
-from hwoutils.precision import PrecisionError
-
-plan = ox.FramePlan(10.0, 2)
-first_scene, second_scene = Epoch(2460000.5), Epoch(2461000.5)
-host_jd = 2460500.5
-visit = ox.Exposure(
-    first_scene.days(jd=host_jd),
-    ox.Pointing(0.0),
-    plan,
-    epoch=first_scene,
-    instrument="eac1",
-    bands=(ox.Band(500.0, 600.0),),
-)
-assert visit.on_epoch(first_scene) is visit
-try:
-    on_second = visit.on_epoch(second_scene)
-except PrecisionError:
-    on_second = ox.Exposure(
-        second_scene.days(jd=host_jd),
-        visit.pointing,
-        visit.plan,
-        epoch=second_scene,
-        instrument=visit.instrument,
-        bands=visit.bands,
-    )
-assert on_second.epoch == second_scene
-```
-
-Archived data states its own gates. The wavelength rule that serves an event is a separate object, the `SpectralSampling`, described in [grids and spectra](grids_and_spectra.md).
 
 ## What PostProcessing states
 
@@ -250,11 +200,15 @@ ax.set_xlabel("Hours to S/N = 7")
 plt.show()
 ```
 
-The jaxedith validation tests use the first convention. `tests/validation/test_pyedith.py`
-compares `jaxedith.rates` and `optixstuff.exposure_time` against a stored pyEDITH run, whose own
-multiplier is 2, and the science time agrees at float64 rounding. `tests/validation/test_ayo.py`
-compares the rates against the AYO calibration workbook, and its reference cases use $m = 2$
-for the time.
+The time scales with $b$, so the ratio of the two times is close to the ratio of the two
+values of $b$ at $m = 2$ and $m = 1$, which only the background terms change. Let's check the
+estimate.
+
+```{code-cell} ipython3
+ratio = hours["AYO, pyEDITH: m = 2"] / hours["no reference: m = 1"]
+estimate = (p + 2.0 * (b_detector - p)) / (p + 1.0 * (b_detector - p))
+print(f"time ratio {ratio:.3f}; b ratio {estimate:.3f}")
+```
 
 ## Where to go next
 

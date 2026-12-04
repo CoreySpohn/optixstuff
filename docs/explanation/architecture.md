@@ -32,6 +32,9 @@ from optixstuff.spectral import Band, Transmission
 jax.config.update("jax_enable_x64", True)
 hwostyle.use("light")
 neutral = ep.style.neutral
+styles = ep.style.SourceStyles(
+    ["planet", "star leakage", "local zodi", "exozodi", "detector", "residual"]
+)
 ```
 
 ## The role of optixstuff
@@ -60,11 +63,11 @@ An `Exposure` holds only the name of the configuration it observes with; the
 caller selects it. A `SelectedInstrument` is built on use and is never stored
 in a model, an `Exposure` or a record.
 
-It (generally) does **not** simulate. There is no "simulate this observation"
+It does **not** simulate. There is no "simulate this observation"
 entry point in optixstuff. Instead:
 
 1. **Analytic aperture rates** (jaxEDITH) ask "given this hardware,
-   these performance curves and this target, what's the per-aperture
+   these performance curves and this target, what is the per-aperture
    count rate?" The hardware attributes are inputs.
 2. **2D image simulation** (coronagraphoto) asks "given this hardware
    and this scene, what does the detector see?" The same hardware
@@ -213,12 +216,47 @@ position axis, as the next section describes.
 
 ## The three-axis design
 
-Optical elements and coronagraphs expose wavelength, position, and time
-where those axes affect their response. Detectors expose
-`quantum_efficiency(wavelength_nm)` for spectral yield. All detector
-subclasses share the same `electrons`, `mean_and_variance`, and `draw`
-contract. `IdealDetector` supplies QE one; `Detector` supplies constant
-or measured spectral QE. Frame duration belongs to `FramePlan`.
+A response can depend on wavelength, on where in the field it is read, and on when. The
+interfaces carry all three axes, with defaults, so a simple element ignores the axes it does
+not use and a richer one can use them without changing what downstream code calls. Let's look
+at one object per axis from the observatory above: the imager's effective area against
+wavelength, the planet's detector position against roll, and the frame plan's live and
+occupied time against the number of frames.
+
+```{code-cell} ipython3
+from optixstuff import Pointing
+
+imager_view = observatory.select("imager")
+wavelengths = np.linspace(470.0, 630.0, 200)
+rolls = np.linspace(0.0, 360.0, 181)
+planet_xy = np.array([[float(v) for v in Pointing(r).detector_offsets_arcsec(0.10, 0.05)] for r in rolls])
+read_detector = ox.Detector(pixel_scale_arcsec=0.01, shape=(8, 8), qe=0.9, read_time_s=20.0, overlaps_read=False)
+counts = np.arange(1, 7)
+plans = [ox.FramePlan(100.0, float(n)) for n in counts]
+fig, axes = plt.subplots(1, 3, figsize=(7.4, 2.6), layout="constrained")
+axes[0].plot(wavelengths, [float(imager_view.effective_area_m2(w)) for w in wavelengths], color=neutral(0.9))
+axes[0].set_xlabel("Wavelength [nm]")
+axes[0].set_ylabel(r"Effective area [m$^2$]")
+axes[0].set_title("Wavelength", fontsize=9)
+axes[1].plot(planet_xy[:, 0], planet_xy[:, 1], color=styles["planet"]["color"])
+axes[1].plot([0.0], [0.0], marker="*", color=styles["star leakage"]["color"], linestyle="")
+axes[1].set_aspect("equal")
+axes[1].set_xlabel("x [arcsec]")
+axes[1].set_ylabel("y [arcsec]")
+axes[1].set_title("Position, roll 0 to 360 deg", fontsize=9)
+axes[2].plot(counts, [float(p.live_time_s) for p in plans], color=neutral(0.5), label="live")
+axes[2].plot(counts, [float(p.occupied_time_s(read_detector)) for p in plans], color=neutral(0.9), label="occupied")
+axes[2].set_xlabel("Frames of 100 s")
+axes[2].set_ylabel("Time [s]")
+axes[2].set_title("Time", fontsize=9)
+axes[2].legend(frameon=False, fontsize=8)
+plt.show()
+```
+
+The detector exposes `quantum_efficiency(wavelength_nm)` for spectral yield, and every
+detector subclass shares the same `electrons`, `mean_and_variance` and `draw` contract.
+`IdealDetector` supplies QE one, and `Detector` supplies constant or measured spectral QE.
+Frame duration belongs to `FramePlan`.
 
 ## Observatory, configurations and the selected view
 
@@ -285,13 +323,30 @@ view in library code, so a later change to where a component lives touches no
 consumer.
 
 Edit an observatory with `eqx.tree_at`, then select. A raw assignment is not
-revalidated until the next `select`, which repeats the pupil checks.
-This example needs a built observatory.
+revalidated until the next `select`, which repeats the pupil checks. Let's give the telescope a
+larger collecting area and compare the two configurations before and after.
 
-```python notest
-bigger = eqx.tree_at(lambda o: o.telescope.pupil.collecting_area_m2, observatory, 30.0)
-selected = bigger.select("imager")  # checked here, before any trace
+```{code-cell} ipython3
+import equinox as eqx
+
+bigger = eqx.tree_at(lambda o: o.telescope.pupil.collecting_area_m2, observatory, 40.0)
+fig, ax = plt.subplots(figsize=(5.0, 2.4), layout="constrained")
+rows = []
+for name in observatory.names:
+    before = float(observatory.select(name).effective_area_m2(550.0))
+    after = float(bigger.select(name).effective_area_m2(550.0))
+    rows.append((name, before, after))
+    print(f"{name:13s} effective area at 550 nm: {before:.2f} -> {after:.2f} m^2")
+positions = np.arange(len(rows))
+ax.barh(positions - 0.18, [r[1] for r in rows], height=0.32, color=neutral(0.4), label="33.6 m$^2$ pupil")
+ax.barh(positions + 0.18, [r[2] for r in rows], height=0.32, color=neutral(0.9), label="40 m$^2$ pupil")
+ax.set_yticks(positions, [r[0] for r in rows])
+ax.set_xlabel(r"Effective area at 550 nm [m$^2$]")
+ax.legend(frameon=False, fontsize=8, loc="upper right")
+plt.show()
 ```
+
+Both configurations changed, because the one pupil is held once by the telescope.
 
 The observatory also holds the observer, the trajectory of the telescope
 (an `orbix.observatory.AbstractObserver`), in its `observer` field. Field
@@ -340,7 +395,7 @@ The observer chooses a frame duration and calls
 Poisson counts, optional excess gain noise, and Gaussian read noise.
 Combine sources before drawing so detector noise is counted once.
 
-See [detector models](detector_models) for units, shapes, timing, and the
+See [detector models](detector_models.md) for units, shapes, timing, and the
 explicit excess-noise distribution.
 
 ## S/N and exposure time
@@ -363,6 +418,82 @@ target has `valid` False and a time of NaN; round a reachable time with `frames_
 
 The sections below are the details a maintainer or an integrator needs: file formats, the
 meaning of every field of a record, and the conventions that keep two precisions consistent.
+
+### When an exposure collects
+
+An `Exposure` is the commanded event: `Exposure(time_d, pointing, plan=None, *, epoch, instrument, bands)`. It holds no scene, no observatory and no wavelength rule, so a scheduler can build one alone. `time_d` has one meaning: the start of photon collection, in days from `exposure.epoch`. It is never a midpoint and never days from a scene epoch. The epoch, the configuration name and the ordered commanded bands are static, so two events stack only when all three are equal.
+
+A frame plan collects on gates. Frame `k` (counting from zero) collects on `[k * (frame_time_s + r), k * (frame_time_s + r) + frame_time_s]`, where `r` is the read time when the read cannot overlap collection and zero when it can. Two 10 s frames with a 4 s read between them collect on `[0, 10]` and `[14, 24]`:
+
+```{code-cell} ipython3
+frame_s, read_s, n_frames = 10.0, 4.0, 2
+gates = [(k * (frame_s + read_s), frame_s) for k in range(n_frames)]
+reads = [(start + frame_s, read_s) for start, _ in gates]
+gate_plan = ox.FramePlan(frame_s, n_frames)
+midpoint = float(gate_plan.collection_midpoint_s(read_time_s=read_s, overlaps_read=False))
+occupied = n_frames * (frame_s + read_s)
+fig, ax = plt.subplots(figsize=(5.4, 1.9), layout="constrained")
+ax.broken_barh(gates, (0.1, 0.8), color=neutral(0.8), label="collecting")
+ax.broken_barh(reads, (0.1, 0.8), color=neutral(0.3), label="reading")
+ax.axvline(midpoint, color=plt.rcParams["text.color"], lw=1.2)
+ax.text(midpoint + 0.4, 1.0, f"midpoint {midpoint:.0f} s", va="bottom", fontsize=8)
+ax.set_yticks([])
+ax.set_ylim(0.0, 1.35)
+ax.set_xlabel("Seconds after time_d")
+ax.legend(frameon=False, loc="upper right", fontsize=8, ncols=2)
+plt.show()
+print(f"occupied time {occupied:.0f} s; midpoint of collection {midpoint:.0f} s, not {occupied / 2:.0f} s")
+```
+
+The midpoint of collection is 12 s after `time_d`. It is not half of `occupied_time_s`, which is 28 s here: the last read follows the last gate and collects nothing. `FramePlan.collection_span_s` and `FramePlan.collection_midpoint_s` take the gates as keywords, and `Exposure.collection_midpoint_s` does the same for an event:
+
+```python
+import optixstuff as ox
+
+plan = ox.FramePlan(10.0, 2)
+assert float(plan.collection_span_s(read_time_s=4.0, overlaps_read=False)) == 24.0
+assert float(plan.collection_midpoint_s(read_time_s=4.0, overlaps_read=False)) == 12.0
+assert float(plan.collection_midpoint_s(read_time_s=4.0, overlaps_read=True)) == 10.0
+```
+
+The result is an offset in seconds. Add it to an elapsed-seconds value, never to `time_d` in days, so that narrow execution keeps its resolution. An event with no plan is an instant, and its offset is zero. Zero frames have no midpoint and give NaN. The caller states the gates: a simulation may pass its detector's values, and archived data passes the values it recorded. A fitted `detector.read_time_s` is never the clock of archived data.
+
+A scene states times on its own epoch. `exposure.on_epoch(scene.epoch).time_d` restates the event on that epoch: the difference of the two epochs is formed on the host and added in binary64, or refused. A float32 `time_d` cannot carry a nonzero shift, so `on_epoch` raises `hwoutils.PrecisionError` for it, and the remedy is to build the event on the target epoch from the original host date. Hardware is not a scene. A speckle field has its own `epoch`, and a caller passes `exposure.on_epoch(field.epoch).time_d` to `field.elapsed_s`.
+
+One visit can serve two scenes on different epochs. The event is built once, on one epoch, and restated for each scene. Where the working precision is float32, the second restatement is refused and the event is rebuilt from the host date:
+
+```python
+import optixstuff as ox
+from hwoutils.epoch import Epoch
+from hwoutils.precision import PrecisionError
+
+plan = ox.FramePlan(10.0, 2)
+first_scene, second_scene = Epoch(2460000.5), Epoch(2461000.5)
+host_jd = 2460500.5
+visit = ox.Exposure(
+    first_scene.days(jd=host_jd),
+    ox.Pointing(0.0),
+    plan,
+    epoch=first_scene,
+    instrument="eac1",
+    bands=(ox.Band(500.0, 600.0),),
+)
+assert visit.on_epoch(first_scene) is visit
+try:
+    on_second = visit.on_epoch(second_scene)
+except PrecisionError:
+    on_second = ox.Exposure(
+        second_scene.days(jd=host_jd),
+        visit.pointing,
+        visit.plan,
+        epoch=second_scene,
+        instrument=visit.instrument,
+        bands=visit.bands,
+    )
+assert on_second.epoch == second_scene
+```
+
+Archived data states its own gates. The wavelength rule that serves an event is a separate object, the `SpectralSampling`, described in [grids and spectra](grids_and_spectra.md).
 
 ### PSFlet template packs
 
@@ -451,7 +582,7 @@ print(f"circumscribed {segmented.circumscribed_diameter_m:.2f} m, inscribed {seg
 Select the model for a wavelength with `coronagraph_at(wavelength_nm)`. An imaging model's
 `at_wavelength(wavelength_nm)` returns its `source_grid`, `stellar_grid` and
 `sky_grid`. Source offsets and stellar diameters use their respective native
-frames. The target grid defines the output units, frame and pixel centres.
+frames. The target grid defines the output units, frame and pixel centers.
 
 `source_psfs` returns an image and a validity flag for each source.
 `stellar_map` returns the finite-star image, and `uniform_sky_map` describes

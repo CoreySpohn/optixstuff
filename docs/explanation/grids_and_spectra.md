@@ -21,14 +21,23 @@ matplotlib.rcParams["font.sans-serif"] += ["DejaVu Sans"]
 ```
 
 ```{code-cell} ipython3
+import math
+
 import eyepiece as ep
 import hwostyle
+import jax
+import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
+from optixstuff.grids import Image, Measure, PixelGrid, footprint_overlap, integrate_footprints
 from optixstuff.spectral import Band, Quadrature, Transmission
 
+jax.config.update("jax_enable_x64", True)
 hwostyle.use("light")
 neutral = ep.style.neutral
+styles = ep.style.SourceStyles(
+    ["planet", "star leakage", "local zodi", "exozodi", "detector", "residual"]
+)
 
 edge = Transmission([500.0, 539.999, 540.001, 600.0], [1.0, 1.0, 0.5, 0.5])
 band = Band(525.0, 575.0)
@@ -52,7 +61,7 @@ for label, rule in (("model passed (breaks used)", with_breaks), ("model not pas
 
 grid = np.linspace(520.0, 580.0, 600)
 fig, axes = plt.subplots(1, 2, figsize=(7.0, 2.8), sharey=True, layout="constrained")
-for ax, (label, rule), color in zip(axes, (("Model passed", with_breaks), ("Model not passed", without)), (ep.style.SourceStyles(["quadrature"])["quadrature"]["color"], neutral(0.5))):
+for ax, (label, rule), color in zip(axes, (("Model passed", with_breaks), ("Model not passed", without)), (neutral(1.0), neutral(0.5))):
     ax.plot(grid, edge(grid), color=neutral(0.3), lw=1.0)
     ax.axvspan(525.0, 575.0, color=neutral(0.08), alpha=0.5, zorder=0)
     ax.vlines(rule.nodes_nm, 0.0, edge(rule.nodes_nm), color=color, lw=0.8)
@@ -63,15 +72,124 @@ axes[0].set_ylabel("Transmission")
 plt.show()
 ```
 
-The nodes are the dots and the grey strip is the band. With the edge declared, each piece of the
-band is smooth and the rule is exact. Without it, the jump sits inside one piece, and a
+The nodes are the dots and the grey strip is the band. With the edge declared, the band is split at the two knots that bracket the edge, so the three
+nodes that sit on the 0.002 nm ramp carry almost no weight and every other piece is flat and the
+rule is exact. Without it, the jump sits inside one piece, and a
 polynomial rule cannot follow a step. This is why every model carries a method that lists its own
 breaks, and why the quadrature is built from the models it will be used with.
 
-## Spectral integration
+## A larger field needs more nodes
 
-The rest of this page states the rules behind that example, then the grids and measures the
-images use.
+The quadrature above is built for a response read at one separation. A coronagraph image is
+read out to the corner of the detector, and a diffraction pattern slides across a band by a
+number of cycles that grows with the separation. Let's count that growth for a 540 to 660 nm
+band, building the rule for fields of increasing radius in units of $\lambda/D$ at the band
+center.
+
+```{code-cell} ipython3
+band_wide = Band(540.0, 660.0)
+fields = np.linspace(0.0, 45.0, 46)
+node_counts = []
+for field in fields:
+    rule = Quadrature.build((band_wide,), order=4, field_lod=float(field))
+    node_counts.append(rule.pieces[0][0][2])
+center = 600.0
+cycles = fields * center * (1.0 / band_wide.low_nm - 1.0 / band_wide.high_nm)
+corner = 16.0 * math.sqrt(2.0)
+corner_nodes = Quadrature.build((band_wide,), order=4, field_lod=corner).pieces[0][0][2]
+print(f"cycles across the band at {corner:.1f} lambda/D: {corner * center * (1.0 / 540.0 - 1.0 / 660.0):.2f}")
+print(f"nodes for order 4: {node_counts[0]} on axis, {corner_nodes} at the corner of a 128 by 128 pixel image of 0.25 lambda/D pixels")
+fig, ax = plt.subplots(figsize=(5.2, 2.9), layout="constrained")
+ax.step(fields, node_counts, where="post", color=neutral(0.9))
+ax.axvline(corner, color=neutral(0.5), lw=1.0, linestyle="--")
+ax.set_xlabel(r"Field radius [$\lambda/D$ at 600 nm]")
+ax.set_ylabel("Nodes in the band")
+plt.show()
+```
+
+A piece that holds no cycles keeps the order, four nodes. Otherwise it gets
+`max(order, 2 * ceil((order + 3 * cycles) / 2))` nodes, which is the staircase. The dashed line
+marks the corner of a 128 by 128 image at 0.25 $\lambda/D$ per pixel, 22.6 $\lambda/D$, where
+the rule needs 18 nodes.
+
+## Where sky lands on the detector
+
+The sky is drawn with north up and east to the left. A detector is drawn with columns to the
+right and rows up, and the roll is the position angle of detector +y, measured north through
+east. Let's put a planet 0.10 arcseconds east and 0.05 arcseconds north of its star and look
+at it at two rolls.
+
+```{code-cell} ipython3
+from optixstuff import Pointing
+
+east, north = 0.10, 0.05
+fig, axes = plt.subplots(1, 3, figsize=(7.2, 2.6), layout="constrained")
+panels = [("Sky", None)] + [(f"Detector, roll {roll:.0f} deg", roll) for roll in (0.0, 40.0)]
+for ax, (title, roll) in zip(axes, panels):
+    if roll is None:
+        x, y = -east, north
+        ax.annotate("N", (0.0, 0.14), ha="center", fontsize=8, color=neutral(0.8))
+        ax.annotate("E", (-0.14, 0.0), va="center", fontsize=8, color=neutral(0.8))
+    else:
+        x, y = (float(v) for v in Pointing(roll).detector_offsets_arcsec(east, north))
+        print(f"roll {roll:.0f} deg: planet at x = {x:+.3f}, y = {y:+.3f} arcsec")
+    ax.plot(0.0, 0.0, marker="*", color=styles["star leakage"]["color"], ms=9, linestyle="")
+    ax.plot(x, y, "o", color=styles["planet"]["color"])
+    ax.set_xlim(-0.16, 0.16)
+    ax.set_ylim(-0.16, 0.16)
+    ax.set_aspect("equal")
+    ax.set_title(title, fontsize=9)
+axes[0].set_xlabel("East is left [arcsec]")
+axes[0].set_ylabel("North is up [arcsec]")
+axes[1].set_xlabel("x, columns [arcsec]")
+axes[2].set_xlabel("x, columns [arcsec]")
+axes[1].set_ylabel("y, rows [arcsec]")
+plt.show()
+```
+
+At zero roll the planet sits at negative $x$ and positive $y$, which is east to the left and
+north up. A roll turns the sky in the detector frame without moving the star. A pointing offset,
+a displacement of the target from the optical axis in milliarcseconds, adds to the planet and
+star alike and ignores the roll.
+
+## A pixel collects an integral, not a sample
+
+A table of intensity at cell centers is a set of point samples, and a pixel measures the
+integral of the intensity over its footprint. Let's see the difference on a compact PSF drawn
+on a fine grid and read onto pixels four times larger, once by the footprint integral and once by
+taking the center sample times the pixel area.
+
+```{code-cell} ipython3
+n_fine = 40
+axis = np.arange(n_fine) - (n_fine - 1) / 2
+yy, xx = np.meshgrid(axis, axis, indexing="ij")
+psf = np.exp(-(xx**2 + yy**2) / (2 * 2.2**2))
+psf /= psf.sum()
+source = PixelGrid.regular((n_fine, n_fine), 1.0, "arcsec")
+target = PixelGrid.regular((10, 10), 4.0, "arcsec")
+fine_image = Image(jnp.asarray(psf), source, (), Measure.integral(), "ph/s")
+integrated = np.asarray(integrate_footprints(fine_image, footprint_overlap(source, target)).data)
+sampled = psf[1::4, 1::4] * 16.0
+print(f"fine grid total {psf.sum():.4f}; footprint integral total {integrated.sum():.4f}; center sample total {sampled.sum():.4f}")
+fig, axes = plt.subplots(1, 3, figsize=(7.2, 2.5), layout="constrained")
+for ax, image, title in zip(axes, (psf, integrated, sampled), ("Fine PSF", "Footprint integral", "Center sample")):
+    ax.imshow(image, origin="lower", cmap=hwostyle.cmaps.pupil)
+    ax.set_title(title, fontsize=9)
+    ax.set_xticks([])
+    ax.set_yticks([])
+plt.show()
+```
+
+The footprint integral conserves the flux to rounding, and the center sample total differs
+by an amount that depends on where the pixel edges fall, which is why every density is read
+by the integral.
+
+## Reference
+
+The rest of this page is the contract that the examples above rely on, in the order the code
+meets it.
+
+### Spectral integration
 
 Supply wavelength intervals by their endpoints in nm. Use `Band.split` to
 partition a band into contiguous intervals with linear or logarithmic spacing. Build the quadrature
@@ -142,7 +260,7 @@ band, or `None` for the largest value that a model declares through
 flux-form term, such as thermal emission on the Wien side, needs order 6 to 8
 in bands 20 percent or wider.
 
-### Rough tabulated sources
+#### Rough tabulated sources
 
 On a piece with nodes `lambda_k`, weights `w_k` and Lagrange polynomials
 `l_k`, a source `phi` has the node-effective value
@@ -259,7 +377,7 @@ of about 2e6 to 4e6.
 rate at one wavelength. Its single node has unit weight. A mean density
 is undefined for this zero-width channel.
 
-## Pointing and detector coordinates
+### Pointing and detector coordinates
 
 `Pointing.detector_offsets_arcsec(east_arcsec, north_arcsec, parity=-1)`
 rotates a target-relative sky position into detector coordinates, then adds
@@ -275,7 +393,7 @@ higher columns independently of roll. `PixelGrid.unit_to_pixel` converts the
 transformed coordinates on an arcsecond grid to pixel coordinates using
 the optical axis at `(center_x, center_y)`.
 
-## The event and its sampling
+### The event and its sampling
 
 An `Exposure` is the commanded event and holds no wavelength rule. The rule that serves it is a `SpectralSampling(quadrature, resolution)`, passed beside the event. `resolution` holds the operators that read the tabulated sources of a scene at the quadrature nodes, and is empty when there are none. The quadrature's nodes and weights stay JAX leaves, so a rule built by hand, even from tracers inside `jit` or `scan`, is a legal sampling and node gradients keep working; `SpectralSampling(quadrature)` is that hand-built form. The guard that a resolution was built for the same layout as its quadrature lives on the sampling.
 
@@ -283,7 +401,7 @@ A builder records what it did. `reads` lists, as owner-qualified paths such as `
 
 `Quadrature.digest` is the 64-hex SHA-256 identity of the bands, nodes, weights and piece layout, and every exact comparison uses it. A hand-built rule and a built rule with equal numbers differ, and so do two layouts with equal numbers. `Quadrature.key` is its first 16 characters, for messages only. `layout_digest` stays a static layout index that can be read under trace, so equal layouts with different digests are the normal state after a node edit.
 
-## An image with its exposure
+### An image with its exposure
 
 An `ExposureData` holds an `Image`, its `Exposure`, and quality arrays on
 the image's pixel grid. A boolean `valid` mask can cover the whole image or
@@ -348,7 +466,7 @@ assert not selected.valid[0, 0, 0]
 assert selected.sky_to_pixel(0.0, 0.125) == (1.0, 2.0)
 ```
 
-## Measures and conservative integration
+### Measures and conservative integration
 
 An `Image` has a numerator unit and a spatial measure. For example, photon
 radiance on an arcsec grid has quantity `"ph s^-1 m^-2 nm^-1"` and measure
@@ -388,7 +506,7 @@ weights once on the host and reuse them with traced image values. To
 collect several grids, pass a sequence of target grids. The result has a
 final cell axis in grid order, with each grid flattened in row-major order.
 
-## Reconstructions and the pixel read
+### Reconstructions and the pixel read
 
 An `Image` names the reconstruction that fills the space between its sample
 centers. The table lists each name, its margin in source cells (the value of
@@ -427,7 +545,7 @@ measure to `coverage`: the integral measure of the `on_grid` output gives the
 deposit rule for `nearest`, `linear` and `cubic`, which is never too small and
 may be one ring too wide.
 
-### The pixel read of a density
+#### The pixel read of a density
 
 A table that holds the intensity at each cell center, times the cell area, is a
 set of point samples. A detector pixel measures the integral of the intensity
@@ -448,7 +566,7 @@ The read of a `linear` density smooths it: at the native pitch a pixel collects
 1/8, 3/4 and 1/8 of three neighboring samples along each axis. A product that is
 band-limited at its table pitch is read more accurately as `cubic_spline`.
 
-### The cubic spline
+#### The cubic spline
 
 The spline interpolates the samples, with coefficients that are a linear map of
 the table alone: the not-a-knot end condition makes the third derivative
