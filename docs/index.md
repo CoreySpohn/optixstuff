@@ -1,50 +1,25 @@
 # optixstuff
 
-Shared hardware objects, with standard values, for the HWO
-direct-imaging simulation suite.
+A coronagraph survey asks one question of the hardware: how long must the telescope stare for a
+planet that sends 0.04 photons per second through a 33.6 square metre aperture to reach a
+signal-to-noise ratio of 7? The answer depends on the pupil, every mirror and filter the light
+crosses, the detector, the band, and how the leftover starlight is subtracted. `optixstuff` holds
+those objects as composable JAX modules, with standard values, and the arithmetic that turns them
+into an exposure time.
 
-`optixstuff` is a **thin shared dependency** that defines the
-observatory's hardware as composable JAX modules: pupil,
-throughput-affecting elements, coronagraph backend, detector. It does
-not simulate, retrieve, or analyze anything in its own right; its job
-is to be the single source of truth for the hardware configuration
-that downstream tools consume.
-
-Both {mod}`coronagraphoto` (2D image simulation) and
-[jaxEDITH](https://github.com/CoreySpohn/jaxedith) (analytic aperture
-rates) import the same {class}`~optixstuff.Observatory` class and the
-same detector / throughput / pupil types from optixstuff; jaxEDITH
-reads coronagraph performance as {class}`~optixstuff.PerformanceCurves`
-data. Change a value here and both downstream tools pick it up on the
-next import. Both end at an {class}`~optixstuff.Rates` record, which
-{func}`optixstuff.snr` and {func}`optixstuff.exposure_time` reduce to
-S/N or exposure time; [how an exposure time is computed](explanation/exposure_time.md)
-follows both roads.
-
-## What optixstuff is NOT
-
-- **Not a wavefront tool.** Diffraction and E-field propagation belong
-  to [dLux](https://github.com/LouisDesdoigts/dLux) and
-  [HCIPy](https://github.com/ehpor/hcipy).
-- **Not a PSF interpolator.** Image providers implement
-  {class}`~optixstuff.AbstractCoronagraph`; optixstuff owns the contract
-  and scalar performance models.
-- **Not a scene model.** Stars, planets, disks, and zodi live in
-  {mod}`skyscapes`.
-- **Not a simulator.** Downstream tools ({mod}`coronagraphoto`,
-  [jaxEDITH](https://github.com/CoreySpohn/jaxedith)) consume an
-  {class}`~optixstuff.SelectedInstrument` (from
-  {meth}`~optixstuff.Observatory.select`) to produce images / count rates.
-
-## Ecosystem position
+[coronagraphoto](https://coronagraphoto.readthedocs.io/en/latest/) (2D image simulation) and
+[jaxedith](https://jaxedith.readthedocs.io/en/latest/) (analytic aperture rates) import the same
+{class}`~optixstuff.Observatory` and the same detector, throughput and pupil types. Both end at a
+{class}`~optixstuff.Rates` record, which {func}`optixstuff.snr` and
+{func}`optixstuff.exposure_time` reduce to S/N or time. Change a value here and both pick it up.
 
 ```mermaid
 flowchart TB
-    physopt["<b>Physical optics</b><br/>dLux / HCIPy / PROPER<br/>E-fields -> PSFs"]
+    physopt["<b>Physical optics</b><br/>E-fields to PSFs"]
     provider["<b>Image provider</b><br/>PSF interpolation"]
-    optix["<b>optixstuff</b><br/>Telescope / Coronagraph / Detector / Observatory<br/>Throughput chains / QE / Noise rates"]
-    jaxedith["<b>jaxEDITH</b><br/>Analytic aperture rates"]
-    corono["<b>coronagraphoto</b><br/>2D image simulation<br/>Multi-epoch scenes"]
+    optix["<b>optixstuff</b><br/>Pupil, elements, detector<br/>Band and quadrature, S/N equation"]
+    jaxedith["<b>jaxedith</b><br/>Analytic aperture rates"]
+    corono["<b>coronagraphoto</b><br/>2D image simulation"]
 
     physopt -- PSF tables --> provider
     provider -- AbstractCoronagraph --> optix
@@ -52,78 +27,55 @@ flowchart TB
     optix --> corono
 ```
 
-## Quick start
+## Where to start
 
-This example builds an observatory around a coronagraph. The coronagraph
-comes from a provider such as a yippy `Coronagraph`; its lambda/D frame must
-describe the same telescope as the pupil.
-
-```python notest
-from optixstuff import (
-    Instrument,
-    Observatory,
-    SimplePupil,
-    Telescope,
-    IdealDetector,
-    ConstantThroughput,
-)
-
-pupil = SimplePupil(circumscribed_diameter_m=6.0, collecting_area_m2=28.0)
-detector = IdealDetector(pixel_scale_arcsec=0.01, shape=(512, 512))
-throughput = ConstantThroughput(throughput=0.85)
-
-observatory = Observatory(
-    Telescope(pupil),
-    (
-        Instrument(
-            "imager",
-            attenuating_elements=(throughput,),
-            coronagraph=coronagraph,  # any AbstractCoronagraph
-            detector=detector,
-        ),
-    ),
-)
-selected = observatory.select("imager")
-
-# Throughput at a wavelength
-print(selected.system_throughput(550.0))  # scalar throughput
-print(selected.detector.quantum_efficiency(550.0))  # QE at 550 nm
-```
-
-## Installation
+- To build the objects one at a time, follow the
+  [optical path tutorial](tutorials/optical_path.md), then
+  [the exposure time by hand](tutorials/exposure_time.md).
+- For a specific task, the how-to pages cover choosing a detector, setting post-processing,
+  planning frames, building a band and quadrature, and swapping an instrument element.
+- For the reasons behind the design, the explanation pages cover the
+  [architecture](explanation/architecture.md), the
+  [S/N equation](explanation/exposure_time.md), the
+  [detector statistics](explanation/detector_models.md) and the
+  [grids and spectral quadrature](explanation/grids_and_spectra.md).
 
 ```bash
 pip install optixstuff
 ```
 
-## Architecture
+## What optixstuff does not do
 
-Built on [JAX](https://github.com/google/jax) and
-[Equinox](https://github.com/patrick-kidger/equinox), optixstuff
-provides:
+- Wavefront propagation belongs to [dLux](https://github.com/LouisDesdoigts/dLux) and
+  [HCIPy](https://github.com/ehpor/hcipy), or to
+  [physicaloptix](https://physicaloptix.readthedocs.io/en/latest/).
+- Image providers implement {class}`~optixstuff.AbstractCoronagraph`; optixstuff owns the contract
+  and the scalar performance models, not the PSF interpolation.
+- Stars, planets, disks and zodiacal light live in
+  [skyscapes](https://skyscapes.readthedocs.io/en/latest/).
+- Images and count rates come from coronagraphoto, and exposure-time variants and conventions from
+  jaxedith, each consuming an {class}`~optixstuff.SelectedInstrument`.
 
-- **Abstract interfaces**: `AbstractPupil`,
-  `AbstractOpticalElement`, `AbstractCoronagraph`, `AbstractDetector`
-- **Concrete implementations**: `SimplePupil`, `ConstantThroughput`,
-  `TransmissiveElement`, `IdealDetector`, `Detector`, `MultiBandCoronagraph`
-- **Containers**: `Telescope` (the pupil and the shared throughput),
-  `Instrument` (one named configuration, with an optional `WarmEmission`
-  for the warm telescope's thermal emission) and `Observatory`, whose
-  `select(name)` returns the `SelectedInstrument` view passed to all
-  downstream simulators
+```{toctree}
+:maxdepth: 1
+:caption: Tutorials
+:hidden:
 
-Optical elements and coronagraphs accept fidelity axes (**wavelength**,
-**position**, and **time**) with defaults so simple implementations
-can ignore unused axes while future high-fidelity models
-(wavelength-dependent coatings, position-dependent vignetting,
-time-dependent detector degradation) can use them without breaking
-the interface.
+tutorials/optical_path
+tutorials/exposure_time
+```
 
-See [architecture](explanation/architecture) for the full abstraction
-hierarchy, and [detector models](explanation/detector_models) for an
-overview of photon rates, electron statistics, and detector draws, and
-[how an exposure time is computed](explanation/exposure_time.md) for the path from
-a `Rates` record to S/N and time.
+```{toctree}
+:maxdepth: 1
+:caption: How-to guides
+:hidden:
+
+how-to/choose_a_detector
+how-to/set_post_processing
+how-to/plan_frames
+how-to/build_a_band_and_quadrature
+how-to/swap_an_element
+```
 
 ```{toctree}
 :maxdepth: 1
@@ -135,9 +87,6 @@ explanation/exposure_time
 explanation/detector_models
 explanation/grids_and_spectra
 ```
-
-<!-- TODO(post-1.0): write tutorials/01_building_an_optical_path and re-add a "Get started" toctree. -->
-
 
 ```{toctree}
 :maxdepth: 2

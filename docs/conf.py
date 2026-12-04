@@ -1,6 +1,14 @@
 """Sphinx configuration file."""
 
+import os
+
 import optixstuff
+
+_docs = os.path.dirname(os.path.abspath(__file__))
+# Executed pages import example_ledger from the docs folder.
+os.environ["PYTHONPATH"] = os.pathsep.join(
+    filter(None, [_docs, os.environ.get("PYTHONPATH")])
+)
 
 project = "optixstuff"
 copyright = "2026, Corey Spohn"
