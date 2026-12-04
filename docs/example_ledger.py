@@ -9,11 +9,11 @@ from optixstuff.spectral import Band, Quadrature
 
 PHOTONS_PER_S = {
     "planet": 0.0411,
-    "star_leakage": 0.0229,
-    "local_zodi": 0.0203,
-    "exozodi": 0.0629,
+    "star_leakage": 0.022893,
+    "local_zodi": 0.020274,
+    "exozodi": 0.062907,
 }
-N_PIX = 3.82
+N_PIX = 3.8217
 
 
 def build():

@@ -46,10 +46,14 @@ styles = ep.style.SourceStyles(
 
 The system is the shared example: a Sun-like star at 10 pc, an Earth-like planet at 1 AU, a
 7.2 m telescope with an effective area of 13.44 m$^2$ behind it, and the 525 to 575 nm band.
-The [previous tutorial](optical_path.md) counted the planet's rate by hand. The other
-sources come from the ledger that [jaxedith](https://jaxedith.readthedocs.io/en/latest/tutorials/count_rates.html)
-builds for the same system, which sums each source over an aperture of about four pixels
-around the planet. We take its values here as inputs, in photons per second.
+The [previous tutorial](optical_path.md) counted the planet's rate by hand with round
+inputs, 0.0372 e/s. This page takes instead the whole ledger that
+[jaxedith](https://jaxedith.readthedocs.io/en/latest/tutorials/count_rates.html) builds for
+the same system, so that the two libraries print the same exposure time. The ledger sums each
+source over an aperture of 3.82 pixels around the planet, and the values below are its
+electron rates divided by the quantum efficiency, carried to the six digits it prints. The
+planet's 0.0411 photons per second is jaxedith's value for it, half a percent below the
+hand count of the previous tutorial, which used rounded inputs.
 
 ```{code-cell} ipython3
 detector = ox.Detector(
@@ -64,11 +68,11 @@ width_nm = band.high_nm - band.low_nm
 quadrature = Quadrature.build((band,), detector, order=2)
 photons_per_s = {
     "planet": 0.0411,
-    "star_leakage": 0.0229,
-    "local_zodi": 0.0203,
-    "exozodi": 0.0629,
+    "star_leakage": 0.022893,
+    "local_zodi": 0.020274,
+    "exozodi": 0.062907,
 }
-n_pix = 3.82
+n_pix = 3.8217
 photon_rates = ox.Rates(
     quadrature,
     "photon",
@@ -125,6 +129,21 @@ and, for a Poisson process, a variance equal to its mean, $x t$. Independent noi
 sources add their variances. The planet therefore contributes $p t$, and leakage, zodi and
 exozodi contribute $l t$, $z t$ and $e t$.
 
+Let's check the rule on the planet. Draw the electrons counted in one hour many times and
+compare the spread with the square root of the mean.
+
+```{code-cell} ipython3
+rng = np.random.default_rng(1)
+counts = rng.poisson(p * 3600.0, size=20000)
+print(f"mean {counts.mean():.1f} (p t = {p * 3600.0:.1f}); standard deviation {counts.std():.2f} (sqrt(p t) = {np.sqrt(p * 3600.0):.2f})")
+fig, ax = plt.subplots(figsize=(5.0, 2.6), layout="constrained")
+ax.hist(counts, bins=np.arange(counts.min() - 0.5, counts.max() + 1.5), color=styles["planet"]["color"], alpha=0.8)
+ax.axvline(p * 3600.0, color=neutral(0.3), lw=1.0)
+ax.set_xlabel("Planet electrons counted in one hour")
+ax.set_ylabel("Draws out of 20000")
+plt.show()
+```
+
 The detector adds more terms, and each is paid once per pixel of the aperture. Dark
 current $d$ is an electron rate, $3\times10^{-5}$ e/s per pixel here. Clock-induced charge
 $c$ is a count per pixel per frame, $10^{-3}$ e, and a frame lasts $t_\mathrm{f}$, so it
@@ -143,6 +162,21 @@ r_pixel = (p + lk + zodi + exo) / n_pix
 frame_time_s = 1.0 / (6.73 * r_pixel)
 print(f"r = {r_pixel:.4f} e/s per pixel, frame time {frame_time_s:.2f} s")
 print(f"electrons per pixel per frame: {r_pixel * frame_time_s:.3f} (1/6.73 = {1 / 6.73:.3f})")
+```
+
+Faint sources need long frames and bright ones short frames. Let's draw the rule and mark the
+rate of this system.
+
+```{code-cell} ipython3
+rates_grid = np.logspace(-3, 1, 100)
+fig, ax = plt.subplots(figsize=(5.0, 2.8), layout="constrained")
+ax.plot(rates_grid, 1.0 / (6.73 * rates_grid), color=neutral(0.4))
+ax.plot([r_pixel], [frame_time_s], "o", color=neutral(1.0))
+ax.set_xscale("log")
+ax.set_yscale("log")
+ax.set_xlabel(r"Electron rate per aperture pixel [e$^-$/s]")
+ax.set_ylabel("Frame time [s]")
+plt.show()
 ```
 
 The how-to page on [planning frames](../how-to/plan_frames.md) shows other choices.
@@ -167,33 +201,55 @@ post_processing = ox.PostProcessing(1 / 30, 0.0, background_variance_factor=2.0)
 print(post_processing)
 ```
 
+The two costs grow differently with time. Let's draw the planet's signal, the standard
+deviation of the background after subtraction, and the residual, which is a signal-like term
+and is compared with the others in electrons.
+
+```{code-cell} ipython3
+r_background = lk + zodi + exo
+t_grid = np.logspace(2.0, 6.0, 100)
+fig, ax = plt.subplots(figsize=(5.2, 3.0), layout="constrained")
+ax.plot(t_grid, p * t_grid, color=styles["planet"]["color"], label="planet signal")
+ax.plot(t_grid, np.sqrt(1.0 * r_background * t_grid), color=neutral(0.6), linestyle="--", label=r"background noise, $m=1$")
+ax.plot(t_grid, np.sqrt(2.0 * r_background * t_grid), color=neutral(0.3), label=r"background noise, $m=2$")
+ax.plot(t_grid, lk / 30.0 * t_grid, color=styles["residual"]["color"], label=r"residual $f_\mathrm{s}\,l\,t$")
+ax.set_xscale("log")
+ax.set_yscale("log")
+ax.set_xlabel("Live time [s]")
+ax.set_ylabel(r"Electrons")
+ax.legend(frameon=False, fontsize=8)
+plt.show()
+```
+
+The noise rises as $\sqrt{t}$ and the residual as $t$, the same slope as the signal, which is
+why it sets a ceiling and not a longer wait.
+
 ## The signal-to-noise equation
 
-We have every term. After $t$ live seconds the signal is $p\,t$ electrons and, with the
-detector's excess noise factor squared $F_2$ (one for a photon-counting sensor), the
-variance is
+We have every term for this system. After $t$ live seconds the signal is $p\,t$ electrons,
+and the variance is the planet's shot noise, the background terms multiplied by $m$, and the
+residual:
 
 $$
-\sigma^2 = F_2\,p\,t
-+ m\left[F_2\Big(l + z + e + N_\mathrm{pix}\big(d + c/t_\mathrm{f}\big)\Big) + N_\mathrm{pix}\,\sigma_\mathrm{r}^2/t_\mathrm{f}\right] t
-+ \big[(f_\mathrm{s}\,l)^2 + (f_\mathrm{e}\,e)^2\big]\,t^2 .
+\sigma^2 = p\,t
++ m\left[l + z + e + N_\mathrm{pix}\big(d + c/t_\mathrm{f}\big)\right] t
++ (f_\mathrm{s}\,l)^2\,t^2 .
 $$
 
 Collect the terms linear in $t$ into one rate $b$, the whole per-second variance with the
-planet's included, and the terms in $t^2$ into $f_2$. The signal-to-noise ratio is then
+planet's included, and the term in $t^2$ into $f_2$. The signal-to-noise ratio is then
 
 $$
 \frac{S}{N}(t) = \frac{p\,t}{\sqrt{b\,t + f_2\,t^2}},
 \qquad
-b = F_2\,p + m\left[F_2\Big(l + z + e + N_\mathrm{pix}\big(d + c/t_\mathrm{f}\big)\Big) + N_\mathrm{pix}\,\sigma_\mathrm{r}^2/t_\mathrm{f}\right],
+b = p + m\left[l + z + e + N_\mathrm{pix}\big(d + c/t_\mathrm{f}\big)\right],
 \qquad
-f_2 = (f_\mathrm{s}\,l)^2 + (f_\mathrm{e}\,e)^2 .
+f_2 = (f_\mathrm{s}\,l)^2 .
 $$
 
-The lower-case $f_2$ is the residual and the capital $F_2$ is the detector's gain noise;
-they are unrelated. For our system $F_2 = 1$, $\sigma_\mathrm{r} = 0$ and $f_\mathrm{e} = 0$, so
-$b = p + m\,(l + z + e + N_\mathrm{pix}(d + c/t_\mathrm{f}))$ and $f_2 = (f_\mathrm{s}\,l)^2$.
-Let's evaluate both, and the ratio after one hour.
+This form assumes a photon-counting detector with no read noise and an exozodi that is
+modelled away. The last section of this page adds the three terms that relax those
+assumptions. Let's evaluate both, and the ratio after one hour.
 
 ```{code-cell} ipython3
 m, dark, cic = 2.0, 3e-5, 1e-3
@@ -259,6 +315,7 @@ ax.plot(grid / 3600, snr_by_hand(grid), color=styles["planet"]["color"], label="
 ax.axhline(ceiling, color=styles["residual"]["color"], linestyle="--", lw=1.0)
 ax.text(0.02, ceiling * 1.08, r"ceiling $p/\sqrt{f_2}$", color=styles["residual"]["color"], fontsize=8, transform=ax.get_yaxis_transform())
 ax.axhline(7.0, color=neutral(0.4), lw=1.0)
+ax.text(grid[0] / 3600, 7.0 * 1.08, "target 7", fontsize=8, color=neutral(0.6))
 ax.set_xscale("log")
 ax.set_yscale("log")
 ax.set_xlabel("Exposure time [h]")
@@ -287,7 +344,7 @@ print(f"without the residual: {no_residual:.0f} s; the residual adds {time_hand 
 
 The estimate beside it is $\mathrm{S/N}_\mathrm{target}^2\,b/p^2$, the time with no residual, and
 the residual lengthens it by $1/(1-(\mathrm{S/N}_\mathrm{target}/\mathrm{ceiling})^2)$, close to one when the target
-sits far below the ceiling, as it does here. The time is for a made-up planet-and-sky ledger and is
+sits far below the ceiling, as it does here. The time is for the shared example's ledger and is
 not a yield estimate. What carries over is the arithmetic.
 
 ## The library gives the same time
@@ -327,11 +384,59 @@ print(f"ceiling now {p / (0.3 * lk):.1f}; valid {bool(fail.valid[0])}; time {flo
 
 ## Read noise, excess noise and an exozodi residual
 
-The general form has three terms our system left at zero, and a detector with a read
-noise and a gain stage uses all of them. Let's take a sensor with $\sigma_\mathrm{r} = 1$ e
-per pixel per frame and an excess noise factor squared $F_2 = 2$, at a fixed frame time
-of 100 s, and let 5 percent of the exozodi survive the subtraction. The detector and
-post-processing change, and the rates do not.
+A detector with a read noise and a gain stage, and a post-processing that leaves some exozodi
+behind, needs three more terms. Let's introduce them one at a time and then write the whole
+equation.
+
+Read noise $\sigma_\mathrm{r}$ is a variance per pixel per frame, paid whether or not light
+arrives, so over a live second it contributes $N_\mathrm{pix}\sigma_\mathrm{r}^2/t_\mathrm{f}$
+and is cut by longer frames. Let's draw that cost against the frame time.
+
+```{code-cell} ipython3
+frames_s = np.logspace(0, 3, 100)
+fig, ax = plt.subplots(figsize=(5.0, 2.8), layout="constrained")
+for read_noise, shade in ((0.0, 0.3), (1.0, 0.6), (3.0, 0.9)):
+    cost = n_pix * (dark + cic / frames_s + read_noise**2 / frames_s)
+    ax.plot(frames_s, cost, color=neutral(shade), label=rf"$\sigma_\mathrm{{r}}={read_noise:g}$ e")
+ax.set_xscale("log")
+ax.set_yscale("log")
+ax.set_xlabel("Frame time [s]")
+ax.set_ylabel(r"Detector variance [e$^2$/s]")
+ax.legend(frameon=False, fontsize=8)
+plt.show()
+```
+
+The excess noise factor squared $F_2$ multiplies the variance of every electron the gain
+stage amplifies, which is every source and the dark and clock-induced terms but not the read
+noise, because that is added after the gain. The exozodi residual $f_\mathrm{e}$ is the
+fraction of the exozodi left after subtraction. It joins the star's in $f_2$, so it lowers the
+ceiling. Let's draw the ceiling against $f_\mathrm{e}$.
+
+```{code-cell} ipython3
+f_e_grid = np.linspace(0.0, 0.3, 100)
+ceiling_e = p / np.sqrt((lk / 30.0) ** 2 + (f_e_grid * exo) ** 2)
+fig, ax = plt.subplots(figsize=(5.0, 2.8), layout="constrained")
+ax.plot(f_e_grid, ceiling_e, color=styles["residual"]["color"])
+ax.axhline(7.0, color=neutral(0.4), lw=1.0)
+ax.text(0.15, 7.0 + 1.5, "target S/N 7", fontsize=8, color=neutral(0.8))
+ax.set_xlabel(r"Exozodi residual $f_\mathrm{e}$")
+ax.set_ylabel(r"Ceiling $p/\sqrt{f_2}$")
+plt.show()
+```
+
+With all three, the equation reads
+
+$$
+b = F_2\,p + m\left[F_2\Big(l + z + e + N_\mathrm{pix}\big(d + c/t_\mathrm{f}\big)\Big) + N_\mathrm{pix}\,\sigma_\mathrm{r}^2/t_\mathrm{f}\right],
+\qquad
+f_2 = (f_\mathrm{s}\,l)^2 + (f_\mathrm{e}\,e)^2 ,
+$$
+
+with the same $S/N = p\,t / \sqrt{b\,t + f_2 t^2}$ and the same solution for $t$. The
+lower-case $f_2$ is the residual and the capital $F_2$ is the detector's gain noise; they are
+unrelated. Let's take a sensor with $\sigma_\mathrm{r} = 1$ e, an excess noise factor squared
+$F_2 = 2$, a fixed frame time of 100 s, and 5 percent of the exozodi surviving the
+subtraction. The detector and post-processing change, and the rates do not.
 
 ```{code-cell} ipython3
 gain_detector = ox.Detector(
@@ -358,8 +463,11 @@ print(f"by hand {time_general:.1f} s, library {float(library_general.time_s[0]):
 print(f"{time_general / time_hand:.2f} times the photon-counting time")
 ```
 
-Here is the per-second variance of each configuration by term, so that the three new terms
-can be seen where they enter.
+Here is the per-second variance of each configuration by term. The photon-counting bar uses
+the frame time set by the light, and the second bar uses a fixed 100 s frame time, so
+the detector slice also changes with the frame. The gain and read-noise
+terms can be seen where they enter; the exozodi residual does not appear here because it
+enters $f_2$ and not $b$.
 
 ```{code-cell} ipython3
 def per_second(f_gain, rn, t_f):
@@ -397,7 +505,7 @@ each term of its variance, and solve it for an exposure time that the library re
 rounding. You know why a residual sets a ceiling and what the library returns when the
 target lies above it.
 
-The how-to pages change one part at a time: the
+The rates themselves come from [coronagraphoto](https://coronagraphoto.readthedocs.io/en/latest/tutorials/count_rates_and_exposure_time.html) for images and from jaxedith for the analytic path. The how-to pages change one part at a time: the
 [detector](../how-to/choose_a_detector.md), the [post-processing](../how-to/set_post_processing.md)
 and the [frame plan](../how-to/plan_frames.md). The
 [explanation of the equation](../explanation/exposure_time.md) says where the rates of the two

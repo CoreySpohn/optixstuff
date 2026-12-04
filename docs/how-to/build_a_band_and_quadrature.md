@@ -43,7 +43,7 @@ band of the shared example runs from 525 to 575 nm.
 ```{code-cell} ipython3
 band = Band(525.0, 575.0)
 print(band)
-print(f"width {band.high_nm - band.low_nm:.0f} nm, centre {(band.low_nm + band.high_nm) / 2:.0f} nm")
+print(f"width {band.high_nm - band.low_nm:.0f} nm, center {(band.low_nm + band.high_nm) / 2:.0f} nm")
 ```
 
 ## Split it into channels
@@ -62,7 +62,7 @@ for channel in channels:
 
 `Quadrature.build(bands, order=...)` puts `order` Gauss-Legendre nodes in each piece. A smooth
 integrand needs few, and a count that is too low shows as an error. Let's integrate a function
-with a known answer, a Gaussian line with a standard deviation of 10 nm centred on the band, and
+with a known answer, a Gaussian line with a standard deviation of 10 nm centered on the band, and
 draw the error against the order.
 
 ```{code-cell} ipython3
@@ -76,7 +76,8 @@ errors = []
 for order in orders:
     rule = Quadrature.build((band,), order=int(order))
     errors.append(abs(float(rule.integrate(line(np.asarray(rule.nodes_nm)))[0]) - exact) / exact)
-    print(f"order {order}: relative error {errors[-1]:.2e}")
+    shrink = f", {errors[-2] / errors[-1]:.1f} times smaller" if order > 1 and errors[-1] > 0 else ""
+    print(f"order {order}: relative error {errors[-1]:.2e}{shrink}")
 fig, ax = plt.subplots(figsize=(4.6, 2.8), layout="constrained")
 ax.semilogy(orders, np.maximum(errors, 1e-17), "o-", color=neutral(0.5))
 ax.set_xlabel("Nodes per piece")
@@ -84,8 +85,8 @@ ax.set_ylabel("Relative error")
 plt.show()
 ```
 
-The error falls by roughly a factor of ten for every node added, until it reaches rounding
-error. The default of four nodes gives about a percent for a feature this narrow and far
+Each added node shrinks the error by a larger factor than the one before, printed above, until
+the error reaches rounding. The default of four nodes gives about a percent for a feature this narrow and far
 better for the smooth rates of a broadband observation, and a feature narrower than that needs
 more nodes or a declared break. A steep response, such as thermal emission on the Wien side of
 a wide band, needs six to eight.
@@ -116,15 +117,19 @@ print("band widths:", np.round(np.asarray(rule.weights_nm).sum(axis=1), 3))
 integral per band. `mean(values)` divides by the band width. A transmission curve integrates to
 its equivalent width, and its mean is the band-averaged throughput.
 
+Passing a model such as this transmission to `Quadrature.build` lets the rule split the band
+at the places where the model bends, which `spectral_breaks_nm()` of any model, element,
+detector or selected instrument declares.
+
 ```{code-cell} ipython3
 transmission = ox.spectral.Transmission([500.0, 550.0, 600.0], [0.5, 0.9, 0.5])
 rule = Quadrature.build((band,), transmission, order=4)
 samples = transmission(rule.nodes_nm)
 print(f"equivalent width {float(rule.integrate(samples)[0]):.2f} nm, mean {float(rule.mean(samples)[0]):.3f}")
-print(f"at the centre the curve is {float(transmission(550.0)):.2f}; at the edges {float(transmission(525.0)):.2f}")
+print(f"at the center the curve is {float(transmission(550.0)):.2f}; at the edges {float(transmission(525.0)):.2f}")
 ```
 
-The mean lies between the edge value and the centre value, as a mean over a peaked curve should.
+The mean lies between the edge value and the center value, as a mean over a peaked curve should.
 
 ## Where to go next
 

@@ -34,7 +34,9 @@ from example_ledger import build
 jax.config.update("jax_enable_x64", True)
 hwostyle.use("light")
 neutral = ep.style.neutral
-styles = ep.style.SourceStyles(["planet", "detector"])
+styles = ep.style.SourceStyles(
+    ["planet", "star leakage", "local zodi", "exozodi", "detector", "residual"]
+)
 
 example = build()
 ```

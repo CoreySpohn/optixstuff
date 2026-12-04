@@ -164,37 +164,6 @@ print(detector)
 print(f"QE at 550 nm: {float(detector.quantum_efficiency(550.0)):.2f}")
 ```
 
-Even with no light at all, the detector delivers counts. Let's ask it what an aperture of
-four pixels, with no sources, would read over one hour at 100 s per frame. The answer comes
-from `detector.mean_and_variance`, the same call the exposure-time arithmetic uses later.
-The band and the quadrature that the record needs are the subject of a section below. For
-now, `Rates` with zero sources and four pixels is all it takes.
-
-```{code-cell} ipython3
-quad_dark = Quadrature.build((Band(525.0, 575.0),), detector, order=2)
-dark_only = ox.Rates(quad_dark, "photon", n_pix=4.0)
-electrons_dark = detector.electrons(dark_only)
-times = np.arange(1, 37) * 100.0
-means, variances = [], []
-for t in times:
-    mean, var = detector.mean_and_variance(electrons_dark, ox.frames_for_time(t, 100.0))
-    means.append(float(mean[0]))
-    variances.append(float(var[0]))
-print(f"one hour: mean {means[-1]:.4f} e, variance {variances[-1]:.4f} e^2")
-print(f"by hand: 4 pixels x (3e-5 x 3600 + 1e-3 x 36) = {4 * (3e-5 * 3600 + 1e-3 * 36):.4f}")
-fig, ax = plt.subplots(figsize=(4.8, 2.8), layout="constrained")
-ax.step(times / 3600.0, means, where="post", color=ep.style.SourceStyles(["detector"])["detector"]["color"])
-ax.set_xlabel("Exposure time [h]")
-ax.set_ylabel("Dark electrons")
-plt.show()
-```
-
-The staircase is the clock-induced charge, which arrives once per frame, riding on the
-straight line of the dark current. The variance equals the mean because both processes are
-Poisson, and the excess noise factor of one leaves it unchanged. The page on
-[detector models](../explanation/detector_models.md) covers the noise that depends on
-the gain and the read.
-
 ## A telescope and an instrument hold the pieces, and an observatory pairs them
 
 The pieces now exist. Three containers group them by who shares what. A
@@ -259,7 +228,7 @@ share its one pupil, so a change of the collecting area appears in every mode at
 
 Photon rates are densities per nanometre, and a detector counts over a band. A
 {class}`optixstuff.spectral.Band` is a wavelength interval, here 525 to 575 nm, 50 nm wide
-and centred on 550 nm. A {class}`optixstuff.spectral.Quadrature` is the rule that turns any
+and centered on 550 nm. A {class}`optixstuff.spectral.Quadrature` is the rule that turns any
 function of wavelength into a band integral: it holds a few nodes and a weight for each, and
 the integral is the sum of the weights times the function at the nodes.
 
@@ -289,7 +258,7 @@ plt.setp(markerline, color=plt.rcParams["text.color"])
 plt.setp(stems, color=plt.rcParams["text.color"])
 ax.set_xlabel("Wavelength [nm]")
 ax.set_ylabel("Throughput")
-ax.text(0.02, 0.62, "stem height: node weight", transform=ax.transAxes, color=neutral(0.4))
+ax.text(0.68, 0.75, "stem height:\nnode weight", transform=ax.transAxes, color=neutral(0.6), fontsize=8)
 plt.show()
 total = float(quadrature.integrate(selected.system_throughput(quadrature.nodes_nm))[0])
 print(f"integral of the throughput over the band: {total:.1f} nm (0.4 x 50 nm = {0.4 * 50:.1f})")
@@ -298,6 +267,74 @@ print(f"integral of the throughput over the band: {total:.1f} nm (0.4 x 50 nm = 
 A flat or gently sloped response is integrated exactly by a few nodes. The page on
 [grids, bands and quadrature](../explanation/grids_and_spectra.md) shows what changes when
 a band straddles the edge of the filter.
+
+## An aperture sums pixels, and its pixel count is a sum of squared weights
+
+A planet is not measured in one pixel. Its image, the point-spread function, spreads over
+several, and an aperture adds them with a weight per pixel. The signal is the sum of the
+weights times the planet's rate in each pixel. Noise that is independent from pixel to pixel,
+such as dark current, adds in quadrature, so its variance scales with the sum of the squared
+weights. That sum is the number of pixels $N_\mathrm{pix}$ the detector terms are multiplied
+by, and it is smaller than the count of pixels inside the aperture whenever the weights fall
+off toward the edge. Let's draw a Gaussian PSF sampled at the pixel scale and the weights that
+follow it, normalised to one at the peak.
+
+```{code-cell} ipython3
+axis = np.arange(-4, 5)
+yy, xx = np.meshgrid(axis, axis, indexing="ij")
+fwhm_px = 1.84
+psf = np.exp(-4.0 * np.log(2.0) * (xx**2 + yy**2) / fwhm_px**2)
+weights_px = psf / psf.max()
+n_pix_demo = float((weights_px**2).sum())
+fig, axes = plt.subplots(1, 2, figsize=(5.6, 2.6), layout="constrained")
+for ax_i, image, title in zip(axes, (psf / psf.sum(), weights_px**2), ("PSF, summing to one", "squared weights")):
+    ax_i.imshow(image, origin="lower", cmap=hwostyle.cmaps.pupil, extent=(-4.5, 4.5, -4.5, 4.5))
+    ax_i.set_title(title, fontsize=9)
+    ax_i.set_xlabel("Pixels")
+axes[0].set_ylabel("Pixels")
+plt.show()
+print(f"sum of squared weights: {n_pix_demo:.2f}; pixels with weight above 0.1: {int((weights_px > 0.1).sum())}")
+```
+
+The shared example's ledger uses the aperture that jaxedith builds for its own PSF, whose
+sum of squared weights is $N_\mathrm{pix} = 3.82$, and the rest of this page uses that value.
+
+```{code-cell} ipython3
+n_pix = 3.82
+```
+
+## The detector alone, with no light
+
+Even with no light at all, the detector delivers counts. Let's ask it what the aperture,
+with no sources, would read over one hour at 100 s per frame. The answer comes from
+`detector.mean_and_variance`, the same call the exposure-time arithmetic uses later. A
+frame plan, {func}`optixstuff.frames_for_time`, turns a live time and a frame length into a
+whole number of frames, and the record of rates needs the band and quadrature just built.
+
+```{code-cell} ipython3
+quad_dark = Quadrature.build((band,), detector, order=2)
+dark_only = ox.Rates(quad_dark, "photon", n_pix=n_pix)
+electrons_dark = detector.electrons(dark_only)
+times = np.arange(1, 37) * 100.0
+means, variances = [], []
+for t in times:
+    mean, var = detector.mean_and_variance(electrons_dark, ox.frames_for_time(t, 100.0))
+    means.append(float(mean[0]))
+    variances.append(float(var[0]))
+print(f"one hour: mean {means[-1]:.4f} e, variance {variances[-1]:.4f} e^2")
+print(f"by hand: {n_pix} pixels x (3e-5 x 3600 + 1e-3 x 36) = {n_pix * (3e-5 * 3600 + 1e-3 * 36):.4f}")
+fig, ax = plt.subplots(figsize=(4.8, 2.8), layout="constrained")
+ax.step(times / 3600.0, means, where="post", color=neutral(0.8))
+ax.set_xlabel("Exposure time [h]")
+ax.set_ylabel("Dark electrons")
+plt.show()
+```
+
+The staircase is the clock-induced charge, which arrives once per frame, riding on the
+straight line of the dark current. The variance equals the mean because both processes are
+Poisson, and the excess noise factor of one leaves it unchanged. The page on
+[detector models](../explanation/detector_models.md) covers the noise that depends on
+the gain and the read.
 
 ## Counting the planet's electrons
 
@@ -328,7 +365,7 @@ integrates it over the band.
 ```{code-cell} ipython3
 contrast, tau = 1.8e-10, 0.3
 node_density = flux * contrast * tau * selected.effective_area_m2(quadrature.nodes_nm)
-planet = ox.Rates(quadrature, "photon", planet=node_density, n_pix=3.8)
+planet = ox.Rates(quadrature, "photon", planet=node_density, n_pix=n_pix)
 photons_per_s = float(quadrature.integrate(node_density)[0])
 print(planet)
 print(f"planet photons per second in the band: {photons_per_s:.4f}")
@@ -358,13 +395,15 @@ chain = [
     (r"$\times$ QE [electrons/s]", float(electrons.planet[0])),
 ]
 fig, ax = plt.subplots(figsize=(5.4, 2.8), layout="constrained")
-styles = ep.style.SourceStyles(["planet"])
+styles = ep.style.SourceStyles(
+    ["planet", "star leakage", "local zodi", "exozodi", "detector", "residual"]
+)
 for k, (label, value) in enumerate(chain):
     ax.barh(k, np.log10(value) - (-6.0), left=-6.0, color=styles["planet"]["color"] if k == len(chain) - 1 else neutral(0.5))
     ax.text(np.log10(value), k, f" {value:.3g}", va="center", fontsize=8)
 ax.set_yticks(range(len(chain)), [label for label, _ in chain], fontsize=8)
 ax.invert_yaxis()
-ax.set_xlim(-6.0, 8.5)
+ax.set_xlim(-6.0, 7.0)
 ax.set_xlabel(r"$\log_{10}$ of the running product")
 plt.show()
 ```

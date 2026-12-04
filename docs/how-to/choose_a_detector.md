@@ -90,7 +90,7 @@ plt.show()
 
 The ideal detector is fastest because it also converts every photon. The gain stage
 multiplies the variance of every source by $F_2$. The CCD is slowest here: 3 e of read
-noise is 9 e$^2$ per pixel per frame, and the four pixels of the aperture pay it every
+noise is 9 e$^2$ per pixel per frame, and the 3.82 pixels of the aperture pay it every
 100 s, which is more than the sources and the other noise add together. Which sensor wins
 depends on the rates and the frame length, because read noise is paid per frame and the
 excess noise factor is paid on every electron.

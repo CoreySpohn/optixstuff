@@ -34,7 +34,9 @@ from example_ledger import build
 jax.config.update("jax_enable_x64", True)
 hwostyle.use("light")
 neutral = ep.style.neutral
-styles = ep.style.SourceStyles(["planet", "residual"])
+styles = ep.style.SourceStyles(
+    ["planet", "star leakage", "local zodi", "exozodi", "detector", "residual"]
+)
 
 example = build()
 planet_rate = float(example.electrons.planet[0])
@@ -67,9 +69,20 @@ t_one, _ = hours(single)
 print(f"m = 2: {t_two:.2f} h    m = 1: {t_one:.2f} h    ratio {t_two / t_one:.2f}")
 ```
 
-The estimate beside it is that the time scales with $m$ when the backgrounds dominate the
-variance. The planet's own shot noise, which $m$ leaves alone, is part of the variance
-too, so the ratio falls a little short of two.
+The time scales with the variance rate $b$, and $m$ multiplies every term of $b$ except the
+planet's own shot noise. Let's compute the ratio of $b$ at the two values.
+
+```{code-cell} ipython3
+_, one_frame_variance = example.detector.mean_and_variance(
+    example.electrons, ox.FramePlan(example.frame_time_s, 1.0)
+)
+b_one = float(one_frame_variance[0]) / example.frame_time_s
+background = b_one - planet_rate
+print(f"b ratio {(planet_rate + 2.0 * background) / (planet_rate + background):.2f}")
+```
+
+The two ratios agree, and both fall short of two because the planet's shot noise is part of
+$b$ and $m$ leaves it alone.
 
 ## See what the residual does
 
