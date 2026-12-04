@@ -1,3 +1,12 @@
+---
+file_format: mystnb
+kernelspec:
+  name: python3
+  display_name: Python 3
+mystnb:
+  execution_mode: force
+---
+
 # Detector models
 
 All detector calculations follow one chain:
@@ -33,6 +42,80 @@ Per-pixel records leave `n_pix` as None. A weighted aperture sets `n_pix` to
 the sum of its weights in detector pixels, and may carry a second record in
 `variance`, summed with the squared weights, whose own `n_pix` is the sum of
 squared weights.
+
+## One pixel, drawn many times
+
+The count in a pixel is random, and the detector describes it with two numbers, a mean and a
+variance, that a draw reproduces. Let's take one pixel that receives 0.05 electrons per second
+from a planet, with a dark current of 0.003 e/s, clock-induced charge of 0.05 e per frame and 2 e
+of read noise, over a single 100 s frame, once with no gain noise and once with an excess noise
+factor squared of two.
+
+```{code-cell} ipython3
+:tags: [remove-cell]
+import matplotlib
+
+matplotlib.rcParams["font.sans-serif"] += ["DejaVu Sans"]
+```
+
+```{code-cell} ipython3
+import eyepiece as ep
+import hwostyle
+import jax
+import matplotlib.pyplot as plt
+import numpy as np
+import optixstuff as ox
+from optixstuff.spectral import Band, Quadrature
+
+jax.config.update("jax_enable_x64", True)
+hwostyle.use("light")
+neutral = ep.style.neutral
+
+plan = ox.FramePlan(100.0, 1)
+results = {}
+for f2 in (1.0, 2.0):
+    detector = ox.Detector(
+        pixel_scale_arcsec=0.01,
+        shape=(100, 200),
+        qe=0.9,
+        dark_current_e_per_pixel_s=3e-3,
+        clock_induced_charge_e_per_pixel_frame=0.05,
+        read_noise_e_rms=2.0,
+        excess_noise_factor_sq=f2,
+    )
+    quadrature = Quadrature.build((Band(525.0, 575.0),), detector, order=2)
+    photons = ox.Rates(quadrature, "photon", planet=np.full((1, 2, 100, 200), 0.05 / 0.9 / 50.0))
+    electrons = detector.electrons(photons)
+    mean, variance = detector.mean_and_variance(electrons, plan)
+    draws = np.asarray(detector.draw(jax.random.key(0), electrons, plan)).ravel()
+    by_hand_mean = (0.05 + 3e-3) * 100.0 + 0.05
+    by_hand_variance = f2 * by_hand_mean + 2.0**2
+    results[f2] = (float(mean[0, 0, 0]), float(variance[0, 0, 0]), draws)
+    print(f"F2 = {f2:.0f}: mean {results[f2][0]:.3f} (by hand {by_hand_mean:.3f}), "
+          f"variance {results[f2][1]:.3f} (by hand {by_hand_variance:.3f}); "
+          f"20000 draws give mean {draws.mean():.3f}, variance {draws.var():.3f}")
+```
+
+The variance is $F_2$ times the Poisson mean plus the read variance, and the draws agree with
+it. Let's draw the two distributions with the mean and standard deviation of each marked.
+
+```{code-cell} ipython3
+fig, ax = plt.subplots(figsize=(5.2, 3.0), layout="constrained")
+bins = np.arange(-8.5, 30.5, 1.0)
+for f2, color in ((1.0, neutral(0.5)), (2.0, ep.style.SourceStyles(["detector"])["detector"]["color"])):
+    mean_value, variance_value, draws = results[f2]
+    ax.hist(draws, bins=bins, histtype="step", density=True, color=color, label=rf"$F_2 = {f2:.0f}$")
+    ax.axvline(mean_value, color=color, lw=0.8, linestyle=":")
+    sigma = np.sqrt(variance_value)
+    ax.annotate("", (mean_value + sigma, 0.005), (mean_value - sigma, 0.005), arrowprops={"arrowstyle": "<->", "color": color})
+ax.set_xlabel("Electrons counted in one pixel")
+ax.set_ylabel("Probability per bin")
+ax.legend(frameon=False)
+plt.show()
+```
+
+The dotted lines are the means, which the gain does not change, and the arrows span one standard
+deviation, which it widens. The next sections say how each term of the variance is defined.
 
 ## Hardware and yield
 
@@ -137,7 +220,7 @@ raises, also under `jit`, `vmap` and `grad`, because a Poisson draw of a
 negative mean returns -1 without notice. The remedy is a break at the edge
 (`breaks_nm`) or a higher `order`.
 
-## Likelihood and Fisher information
+## Reference: likelihood and Fisher information
 
 `log_prob(observed, electrons, plan)` is the elementwise log density of an
 observed frame. It requires an x64-enabled process and raises

@@ -1,6 +1,77 @@
+---
+file_format: mystnb
+kernelspec:
+  name: python3
+  display_name: Python 3
+mystnb:
+  execution_mode: force
+---
+
 # Grids, measures and spectral quadrature
 
+Every band-integrated quantity in the stack is a sum over a few wavelength nodes, and the whole
+accuracy of that sum depends on where the nodes sit. Let's see why with one case: a 525 to 575 nm
+band that straddles the edge of a filter, where the transmission is 1 below 540 nm and 0.5 above.
+
+```{code-cell} ipython3
+:tags: [remove-cell]
+import matplotlib
+
+matplotlib.rcParams["font.sans-serif"] += ["DejaVu Sans"]
+```
+
+```{code-cell} ipython3
+import eyepiece as ep
+import hwostyle
+import matplotlib.pyplot as plt
+import numpy as np
+from optixstuff.spectral import Band, Quadrature, Transmission
+
+hwostyle.use("light")
+neutral = ep.style.neutral
+
+edge = Transmission([500.0, 539.999, 540.001, 600.0], [1.0, 1.0, 0.5, 0.5])
+band = Band(525.0, 575.0)
+exact = 15.0 * 1.0 + 35.0 * 0.5
+print(f"exact integral of the transmission over the band: {exact:.3f} nm")
+print(f"breaks the model declares: {edge.spectral_breaks_nm()}")
+```
+
+A quadrature built without telling it about the model puts all its nodes across the jump. Built
+with the model, it splits the band at the declared breaks first.
+
+```{code-cell} ipython3
+with_breaks = Quadrature.build((band,), edge, order=3)
+without = Quadrature.build((band,), order=3)
+
+rows = []
+for label, rule in (("model passed (breaks used)", with_breaks), ("model not passed", without)):
+    value = float(rule.integrate(edge(rule.nodes_nm))[0])
+    rows.append((label, rule.nodes_nm.size, value, abs(value - exact) / exact))
+    print(f"{label:28s} nodes {rule.nodes_nm.size:2d}  integral {value:7.3f} nm  relative error {abs(value - exact) / exact:.2e}")
+
+grid = np.linspace(520.0, 580.0, 600)
+fig, axes = plt.subplots(1, 2, figsize=(7.0, 2.8), sharey=True, layout="constrained")
+for ax, (label, rule), color in zip(axes, (("Model passed", with_breaks), ("Model not passed", without)), (ep.style.SourceStyles(["quadrature"])["quadrature"]["color"], neutral(0.5))):
+    ax.plot(grid, edge(grid), color=neutral(0.3), lw=1.0)
+    ax.axvspan(525.0, 575.0, color=neutral(0.08), alpha=0.5, zorder=0)
+    ax.vlines(rule.nodes_nm, 0.0, edge(rule.nodes_nm), color=color, lw=0.8)
+    ax.plot(rule.nodes_nm, edge(rule.nodes_nm), "o", color=color, ms=4)
+    ax.set_title(label)
+    ax.set_xlabel("Wavelength (nm)")
+axes[0].set_ylabel("Transmission")
+plt.show()
+```
+
+The nodes are the dots and the grey strip is the band. With the edge declared, each piece of the
+band is smooth and the rule is exact. Without it, the jump sits inside one piece, and a
+polynomial rule cannot follow a step. This is why every model carries a method that lists its own
+breaks, and why the quadrature is built from the models it will be used with.
+
 ## Spectral integration
+
+The rest of this page states the rules behind that example, then the grids and measures the
+images use.
 
 Supply wavelength intervals by their endpoints in nm. Use `Band.split` to
 partition a band into contiguous intervals with linear or logarithmic spacing. Build the quadrature

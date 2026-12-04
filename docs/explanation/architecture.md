@@ -1,8 +1,38 @@
+---
+file_format: mystnb
+kernelspec:
+  name: python3
+  display_name: Python 3
+mystnb:
+  execution_mode: force
+---
+
 # Architecture
 
 optixstuff is the thin shared hardware dependency for the HWO
 simulation suite. This page covers the hardware objects it
 provides and the three-axis design (wavelength / position / time).
+
+```{code-cell} ipython3
+:tags: [remove-cell]
+import matplotlib
+
+matplotlib.rcParams["font.sans-serif"] += ["DejaVu Sans"]
+```
+
+```{code-cell} ipython3
+import eyepiece as ep
+import hwostyle
+import jax
+import matplotlib.pyplot as plt
+import numpy as np
+import optixstuff as ox
+from optixstuff.spectral import Band, Transmission
+
+jax.config.update("jax_enable_x64", True)
+hwostyle.use("light")
+neutral = ep.style.neutral
+```
 
 ## The role of optixstuff
 
@@ -121,31 +151,58 @@ shares (mirror coatings) and each `Instrument` holds the one of its own
 which addresses it in a model path; an unnamed element is addressed by
 position, and explicit names must be unique within a train:
 
-This example requires measured throughput curves and a configured coronagraph and detector.
+Here a telescope with two mirror coatings is shared by two configurations, an imager with a
+bandpass filter and a spectrograph with a lossier relay. Each configuration's train multiplies
+the telescope's, and the telescope's factor is paid once however many modes use it.
 
-```python notest
-from optixstuff.spectral import Transmission
-
-telescope = Telescope(
-    SimplePupil(circumscribed_diameter_m=6.0, collecting_area_m2=28.0),
+```{code-cell} ipython3
+detector = ox.Detector(pixel_scale_arcsec=0.01, shape=(64, 64), qe=0.9)
+telescope = ox.Telescope(
+    ox.SimplePupil(circumscribed_diameter_m=7.2, collecting_area_m2=33.6),
     attenuating_elements=(
-        ConstantThroughput(throughput=0.95),  # primary coating
-        ConstantThroughput(throughput=0.95),  # secondary mirror
+        ox.ConstantThroughput(throughput=0.95, name="primary"),
+        ox.ConstantThroughput(throughput=0.95, name="secondary"),
     ),
 )
-imager = Instrument(
+imager = ox.Instrument(
     "imager",
     attenuating_elements=(
-        ConstantThroughput(throughput=0.97),  # fold mirror
-        TransmissiveElement(Transmission(wavelengths_nm, filter_T)),  # bandpass filter
+        ox.ConstantThroughput(throughput=0.97, name="fold"),
+        ox.TransmissiveElement(
+            Transmission([480.0, 500.0, 600.0, 620.0], [0.0, 0.9, 0.9, 0.0]), name="filter"
+        ),
     ),
-    coronagraph=...,
-    detector=...,
+    detector=detector,
 )
-observatory = Observatory(telescope, (imager,))
-selected = observatory.select("imager")
+spectrograph = ox.Instrument(
+    "spectrograph",
+    attenuating_elements=(ox.ConstantThroughput(throughput=0.6, name="relay"),),
+    detector=detector,
+)
+observatory = ox.Observatory(telescope, (imager, spectrograph))
+for name in observatory.names:
+    selected = observatory.select(name)
+    print(f"{name:13s} system throughput at 550 nm {float(selected.system_throughput(550.0)):.3f}")
+print(f"telescope train alone: {float(telescope.throughput(550.0)):.4f} = 0.95 x 0.95")
+```
 
-print(selected.system_throughput(550.0))  # telescope train times the mode's train
+Each element multiplies the light by its throughput, so the running product falls element by
+element. The two configurations share the first two steps, which belong to the telescope, and
+part ways afterwards.
+
+```{code-cell} ipython3
+fig, ax = plt.subplots(figsize=(5.2, 2.8), layout="constrained")
+for name, style in (("imager", {"color": neutral(0.5), "linestyle": "-"}), ("spectrograph", {"color": plt.rcParams["text.color"], "linestyle": "--"})):
+    selected = observatory.select(name)
+    elements = (*telescope.attenuating_elements, *selected.instrument.attenuating_elements)
+    running = np.cumprod([1.0] + [float(e.get_throughput(550.0)) for e in elements])
+    ax.plot(range(len(running)), running, marker="o", label=name, **style)
+    ax.annotate(f"{running[-1]:.3f}", (len(running) - 1, running[-1]), xytext=(5, 0), textcoords="offset points", va="center", fontsize=8)
+ax.set_xticks(range(5), ["start", "primary", "secondary", "fold or relay", "filter"], fontsize=8)
+ax.set_xlim(-0.3, 4.7)
+ax.set_ylabel("Running throughput")
+ax.legend(frameon=False, fontsize=8)
+plt.show()
 ```
 
 The abstraction lets you swap real-instrument throughput curves in
@@ -269,37 +326,6 @@ QE, and produce rates. `snr` and `exposure_time` reduce those rates to
 science-level outputs. [How an exposure time is computed](exposure_time.md)
 follows both producers to that reduction.
 
-## PSFlet template packs
-
-`LensletDisperser.psflet_pack_path` points to a version 2 `.npz` file. At each
-field anchor and wavelength, the template is centered on the PSFlet centroid.
-The optional `centroids` entry gives the `(dx, dy)` offset in detector pixels
-from the dispersion-model centroid to that template origin. If a tilt
-displaces a PSFlet by 0.3 pixel in positive x, its `centroids` entry is
-`(0.3, 0)` and its template is centered on zero. Regenerate version 1 packs
-before loading them with `load_psflet_pack`. Offset coordinates must form a
-finite, strictly ascending, uniform axis both on input and after rounding to
-float32. This lets either precision lane write a pack that both lanes can read.
-
-External writers must declare `template_origin = "centroid"` as a string in
-the format 2 archive. `load_psflet_pack` refuses packs from earlier format 2
-writers that omitted this field. Regenerate those packs before loading.
-
-## Exposure pointing
-
-An `Exposure` is the commanded event. It holds `Pointing(roll_deg, offset_mas=None)`
-alongside its start time, an optional frame plan, and three static facts: the
-`epoch` that `time_d` counts from, the `instrument` configuration name and the
-commanded `bands`. The wavelength rule is a separate `SpectralSampling` passed
-beside it. A consumer that needs days from a scene epoch calls
-`exposure.on_epoch(scene.epoch).time_d` on the host. Construct an
-exposure with `pointing=Pointing(roll_deg)` for an on-axis target. The roll and
-any supplied offset are floating-point leaves, so a fit can address them at
-`exposure.pointing.roll_deg` and `exposure.pointing.offset_mas`.
-
-See [pointing and detector coordinates](grids_and_spectra.md#pointing-and-detector-coordinates)
-for the frame, sign, and units of the offset.
-
 ## Photon rates, electrons, and detector noise
 
 Scene readers supply photon `Rates` at `optixstuff.spectral.Quadrature` nodes.
@@ -321,26 +347,55 @@ explicit excess-noise distribution.
 
 `snr(rates, detector, time_s, frame_time_s=..., post_processing=...)` and
 `exposure_time(rates, detector, target_snr, ...)`, which take `frame_time_s` and
-`post_processing` as required keywords, reduce one aperture's `Rates`
-to S/N or to the continuous live time that reaches a target. They read
-`detector.mean_and_variance`, so the analytic reduction and a drawn image share
-one statistical model. With planet electrons `p`, the detector variance of one
-frame per live second `b` and the squared residual rate `f2`,
-`S/N = p t / sqrt(b t + f2 t**2)` and `t = snr**2 b / (p**2 - snr**2 f2)`.
+`post_processing` as required keywords, reduce one aperture's `Rates` to S/N or to the
+continuous live time that reaches a target. They read `detector.mean_and_variance`, so the
+analytic reduction and a drawn image share one statistical model. The equation, each of its
+terms and the convention of each published code are in
+[how an exposure time is computed](exposure_time.md), and the
+[tutorial](../tutorials/exposure_time.md) builds it by hand.
 
-`PostProcessing` holds the assumptions of the subtraction. The two residual
-fractions in [0, 1] set `f2` from the star-leakage and exozodi rates, and
-`background_variance_factor` `m >= 1` multiplies the variance of every source
-except the planet's own shot noise. It has no default, and neither calculator accepts a
-missing `PostProcessing`: the caller states whether a reference image is subtracted. `m = 2` is differential imaging, the
-reference image carrying the same background variance as the science image;
-the AYO and pyEDITH convention is
-`PostProcessing(1 / ppf, 1 / ez_ppf, background_variance_factor=2.0)`. `m = 1`
-counts each background once, with no reference subtraction. An
-unreachable target has `valid` False and a time of NaN; round a reachable
-time with `frames_for_time`.
+`PostProcessing` holds the assumptions of the subtraction: two residual fractions and the
+background variance factor `m`. It has no default, and neither calculator accepts a missing
+one, because the caller states whether a reference image is subtracted. An unreachable
+target has `valid` False and a time of NaN; round a reachable time with `frames_for_time`.
 
-## Aperture frames, images, and performance records
+## Reference
+
+The sections below are the details a maintainer or an integrator needs: file formats, the
+meaning of every field of a record, and the conventions that keep two precisions consistent.
+
+### PSFlet template packs
+
+`LensletDisperser.psflet_pack_path` points to a version 2 `.npz` file. At each
+field anchor and wavelength, the template is centered on the PSFlet centroid.
+The optional `centroids` entry gives the `(dx, dy)` offset in detector pixels
+from the dispersion-model centroid to that template origin. If a tilt
+displaces a PSFlet by 0.3 pixel in positive x, its `centroids` entry is
+`(0.3, 0)` and its template is centered on zero. Regenerate version 1 packs
+before loading them with `load_psflet_pack`. Offset coordinates must form a
+finite, strictly ascending, uniform axis both on input and after rounding to
+float32. This lets either precision lane write a pack that both lanes can read.
+
+External writers must declare `template_origin = "centroid"` as a string in
+the format 2 archive. `load_psflet_pack` refuses packs from earlier format 2
+writers that omitted this field. Regenerate those packs before loading.
+
+### Exposure pointing
+
+An `Exposure` is the commanded event. It holds `Pointing(roll_deg, offset_mas=None)`
+alongside its start time, an optional frame plan, and three static facts: the
+`epoch` that `time_d` counts from, the `instrument` configuration name and the
+commanded `bands`. The wavelength rule is a separate `SpectralSampling` passed
+beside it. A consumer that needs days from a scene epoch calls
+`exposure.on_epoch(scene.epoch).time_d` on the host. Construct an
+exposure with `pointing=Pointing(roll_deg)` for an on-axis target. The roll and
+any supplied offset are floating-point leaves, so a fit can address them at
+`exposure.pointing.roll_deg` and `exposure.pointing.offset_mas`.
+
+See [pointing and detector coordinates](grids_and_spectra.md#pointing-and-detector-coordinates)
+for the frame, sign, and units of the offset.
+
+### Aperture frames, images, and performance records
 
 A pupil stores collecting area independently of its two diameter conventions.
 The diameters, and a segmented pupil's segment size and gap, are structural:
@@ -376,6 +431,22 @@ shared `Frame` without asking the consumer to repeat a diameter conversion.
 For segmented apertures the inscribed circle follows the scalloped outer outline,
 bridging perimeter gaps; the internal segment gaps reduce collecting area only
 through the declared segment sizes, and do not define the aperture diameter.
+
+```{code-cell} ipython3
+segmented = ox.SegmentedPupil(n_rings=2, segment_point_to_point_m=1.2, segment_gap_m=0.01)
+grid = ox.PixelGrid.regular((240, 240), 1.2 * 1.3 / 240, "pupil_diameter")
+half = 120 * grid.step
+fig, ax = plt.subplots(figsize=(3.4, 3.4), layout="constrained")
+ax.imshow(np.asarray(segmented.amplitude(grid)), cmap=hwostyle.cmaps.pupil, extent=(-half, half, -half, half), origin="lower")
+for convention, style in (("circumscribed", "--"), ("inscribed", ":")):
+    radius = segmented.diameter(convention) / 2 / segmented.circumscribed_diameter_m
+    ax.add_patch(plt.Circle((0, 0), radius, fill=False, color=neutral(0.4), linestyle=style, label=f"{convention} diameter"))
+ax.legend(frameon=False, fontsize=7, loc="lower center")
+ax.set_xlabel(r"$x$ [$D_\mathrm{circ}$]")
+ax.set_ylabel(r"$y$ [$D_\mathrm{circ}$]")
+plt.show()
+print(f"circumscribed {segmented.circumscribed_diameter_m:.2f} m, inscribed {segmented.inscribed_diameter_m:.2f} m")
+```
 
 Select the model for a wavelength with `coronagraph_at(wavelength_nm)`. An imaging model's
 `at_wavelength(wavelength_nm)` returns its `source_grid`, `stellar_grid` and
@@ -443,7 +514,7 @@ of the two rounded observing-band edges. For a band-averaged product whose
 original edges satisfy the merge rule, no positive-width tile fits. A point
 observation is allowed, as is an explicit wide-band override.
 
-## Speckle excess
+### Speckle excess
 
 `AbstractSpeckleField` owns a native `lod` `grid` with its `Frame`, a static
 `epoch` and an `epoch_d` clock origin. It remains the interface for nonlinear implementations,
