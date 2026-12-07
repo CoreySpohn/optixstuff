@@ -1,15 +1,12 @@
 """Shared fixtures and subclass checks for detector likelihoods."""
 
-import inspect
-
 import equinox as eqx
-import jax
 import jax.numpy as jnp
-import numpy as np
 from hwoutils.epoch import Epoch
 from scipy.optimize import brentq
 
 import optixstuff as ox
+from optixstuff.testing import observations_with_values
 
 BANDS = (ox.Band(450, 500),)
 DOCUMENTED = {
@@ -21,78 +18,6 @@ DOCUMENTED = {
     "EMCCDDetector",
 }
 PENDING = set()
-
-
-def concrete_detectors(base=ox.AbstractDetector):
-    """Discover concrete detector classes recursively, excluding test doubles."""
-    classes = set()
-    for cls in base.__subclasses__():
-        if not inspect.isabstract(cls) and not cls.__module__.startswith("test_"):
-            classes.add(cls)
-        classes.update(concrete_detectors(cls))
-    return classes
-
-
-def check_detector_set(documented, *, pending=(), package=None):
-    """Assert the documented set and return the discovered concrete classes."""
-    classes = concrete_detectors()
-    if package is not None:
-        classes = {cls for cls in classes if cls.__module__.split(".")[0] == package}
-    assert {cls.__name__ for cls in classes} == set(documented) - set(pending)
-    return sorted(classes, key=lambda cls: cls.__name__)
-
-
-def check_contract(detector, observation, rates, *, key):
-    """Exercise one bound exposure through the detector's declared capabilities."""
-    assert detector.observable in {"electron", "electron/s", "counted frame"}
-    assert detector.law in {"exact", "moment_matched"}
-    assert set(detector.variance_sources) <= {"model", "delivered"}
-    for flag in (
-        "pixels_independent",
-        "aperture_reducible",
-        "has_information",
-        "has_factor",
-    ):
-        assert isinstance(getattr(detector, flag), bool)
-    assert isinstance(observation.plan, detector.plan_type)
-    assert observation.observable == detector.observable
-    assert observation.variance_source in detector.variance_sources
-    assert observation.observed.dtype == np.float64
-    assert observation.valid.dtype == np.bool_
-    for value in (
-        *detector.mean_and_variance(
-            rates, observation.plan, variance=observation.variance
-        ),
-        detector.draw(key, rates, observation.plan, variance=observation.variance),
-    ):
-        assert value.shape == observation.observed.shape
-        assert np.all(np.isfinite(value))
-    score, status = eqx.filter_jit(
-        lambda det, obs, r: (det.log_prob(obs, r), det.status(obs, r))
-    )(detector, observation, rates)
-    assert score.shape == status.shape == ()
-    assert score.dtype == np.float64 and np.isfinite(score)
-    assert status.dtype == np.int32 and status == 0
-    assert not detector.has_factor or detector.has_information
-    if detector.pixels_independent:
-        assert (
-            detector.pixel_log_prob(observation, rates).shape == observation.valid.shape
-        )
-    if detector.has_information:
-        information = detector.information(observation, rates)
-        assert isinstance(information, ox.AbstractInformation)
-        tangent = jnp.ones_like(observation.observed)
-        rate_part, offset_part = information.product(tangent)
-        assert rate_part.shape == tangent.shape
-        assert (offset_part is None) == detector.count_law
-        assert detector.count_law or offset_part.shape == tangent.shape
-        if detector.has_factor:
-            rate_part, offset_part = information.factor_transpose(
-                information.factor(tangent)
-            )
-            assert rate_part.shape == tangent.shape
-            assert (offset_part is None) == detector.count_law
-            assert detector.count_law or offset_part.shape == tangent.shape
 
 
 def measurement(detector, values, plan, *, quantity=None, **kwargs):
@@ -153,13 +78,7 @@ def replace_leaf(tree, where, value):
     return eqx.tree_at(where, tree, jnp.asarray(value))
 
 
-def stack_observations(observation, values):
-    """Stack repetitions of the same bound exposure with different values."""
-    count = len(values)
-    stacked = jax.tree.map(
-        lambda x: jnp.broadcast_to(x, (count, *x.shape)), observation
-    )
-    return replace_leaf(stacked, lambda obs: obs.observed, values)
+stack_observations = observations_with_values
 
 
 @eqx.filter_jit

@@ -58,11 +58,22 @@ def _check_electrons(rates):
         )
 
 
-def _per_pixel_rate(rates, dtype=None):
+def per_pixel_rate(rates: Rates, dtype=None) -> Array:
     """Total electron/s of per-pixel rates, the only kind draw can sample.
 
     The total is floored at zero; a total below the floor raises, because a
     Poisson draw of a negative mean returns -1 without notice.
+
+    Args:
+        rates: Band-integrated electron rates per pixel.
+        dtype: Optional minimum floating precision of the sum.
+
+    Returns:
+        Nonnegative total rate in electron/s per pixel.
+
+    Raises:
+        ValueError: If the rates have incompatible units or aperture weights.
+        equinox.EquinoxRuntimeError: If a total is nonfinite or below the floor.
     """
     _check_electrons(rates)
     if rates.n_pix is not None or rates.variance is not None:
@@ -77,11 +88,18 @@ def _per_pixel_rate(rates, dtype=None):
     )
 
 
-def _moment_total(rates, dtype=None):
+def moment_rate(rates: Rates, dtype=None) -> Array:
     """Sum rate components for moments, widening to the requested precision.
 
     Moments describe the rates as given. Scoring and sampling floor a total
     that rounding left slightly negative, and refuse one beyond the floor.
+
+    Args:
+        rates: Band-integrated electron rates per pixel or weighted aperture.
+        dtype: Optional minimum floating precision of the sum.
+
+    Returns:
+        Unfloored total rate in electron/s.
     """
     return _floored_total(rates, dtype=dtype)[2]
 
@@ -566,7 +584,7 @@ def _offset_mean(mean, offset):
 
 def _draw_rate(rates, offset, dtype=None):
     """Repeat a rate where an offset image is specified per pixel."""
-    rate = _per_pixel_rate(rates, dtype=dtype)
+    rate = per_pixel_rate(rates, dtype=dtype)
     return rate if offset is None else _broadcast_offset(rate, offset)[0]
 
 
@@ -789,13 +807,13 @@ class _FrameDetector(AbstractDetector):
             counts = (rate + pixels * dark) * live_time + (pixels * cic * frames)
             return counts
 
-        total = _moment_total(rates)
+        total = moment_rate(rates)
         n_pix = _per_band_pixels(rates.n_pix, total)
         mean = poisson_counts(total, n_pix)
         variance_pixels = n_pix
         shot_variance = mean
         if rates.variance is not None:
-            shot_total = _moment_total(rates.variance, dtype=mean.dtype)
+            shot_total = moment_rate(rates.variance, dtype=mean.dtype)
             if rates.variance.n_pix is not None:
                 variance_pixels = _per_band_pixels(rates.variance.n_pix, shot_total)
             shot_variance = poisson_counts(shot_total, variance_pixels)
@@ -1499,7 +1517,7 @@ class DeliveredVarianceDetector(_GaussianDetector):
         _check_electrons(rates)
         if variance is None:
             raise ValueError("DeliveredVarianceDetector requires variance")
-        mean = _moment_total(rates)
+        mean = moment_rate(rates)
         if self.observable == "electron":
             live_time, _ = plan._for_bands(rates.bands, mean.ndim, mean)
             mean = mean * live_time
@@ -1701,7 +1719,7 @@ class EMCCDDetector(_FrameDetector):
         rate = (
             _draw_rate(rates, offset, dtype=dtype)
             if sampling
-            else _moment_total(rates, dtype=dtype)
+            else moment_rate(rates, dtype=dtype)
         )
         _, frames = plan._for_bands(rates.bands, rate.ndim, rate)
         time = _align_band(plan.frame_time_s.astype(rate.dtype), rate.ndim)

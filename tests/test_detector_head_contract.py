@@ -11,17 +11,15 @@ from test_detector_head_support import (
     DOCUMENTED,
     PENDING,
     bound,
-    check_contract,
-    check_detector_set,
     detector_cases,
     make_detector,
     measurement,
     rates,
     replace_leaf,
-    stack_observations,
 )
 
 import optixstuff as ox
+from optixstuff import testing
 
 FLOAT64 = pytest.mark.float64_only(
     reason="observation binding and likelihood use float64"
@@ -31,7 +29,9 @@ NAMES = sorted(DOCUMENTED - PENDING)
 
 def test_h1_documented_implementors():
     """Every concrete optixstuff detector has a contract test case."""
-    classes = check_detector_set(DOCUMENTED, pending=PENDING, package="optixstuff")
+    classes = testing.check_detector_set(
+        DOCUMENTED, pending=PENDING, package="optixstuff"
+    )
     assert set(classes) == set(detector_cases())
 
 
@@ -40,22 +40,16 @@ def test_h1_documented_implementors():
 def test_h1_detector_contract(name):
     """Exercise the public API on every discovered detector."""
     cls = getattr(ox, name)
-    # Every concrete class states its law family: a declared class variable.
-    assert isinstance(cls.count_law, bool)
-    assert any(
-        "count_law" in vars(base)
-        for base in cls.__mro__[:-1]
-        if base is not ox.AbstractDetector
-    )
     detector = make_detector(cls, **detector_cases()[cls])
     plan = ox.FramePlan(1.0, 2)
     variance = jnp.full((1, 1, 1), 2.0)
     observation = bound(detector, [[[2.0]]], plan, variance=variance)
-    check_contract(
+    testing.check_detector_contract(
         detector,
         observation,
         rates([[[1.8]]]),
         key=jax.random.key(3900 + NAMES.index(name)),
+        require_count_law_declaration=True,
     )
 
 
@@ -95,17 +89,9 @@ def test_h3_normalizes(name, record_property):
             np.linspace(mean - 12 * sigma, mean + 12 * sigma, num)
             for num in (1025, 2049)
         ]
-    errors = []
-    for grid in grids:
-        batch = stack_observations(observation, grid[:, None, None, None])
-        density = np.exp(
-            jax.jit(jax.vmap(lambda obs: detector.log_prob(obs, rate)))(batch)
-        )
-        total = density.sum() if discrete else np.trapezoid(density, grid)
-        errors.append(abs(total - 1))
-        assert errors[-1] <= 1e-12
-    print(f"H3 {name}: mass error {max(errors):.3g}")
-    record_property("max_mass_error", max(errors))
+    error = testing.check_likelihood_normalization(detector, observation, rate, grids)
+    print(f"H3 {name}: mass error {error:.3g}")
+    record_property("max_mass_error", error)
 
 
 @FLOAT64
@@ -114,8 +100,8 @@ def test_h3_h17_impossible_counted_frames(value):
     """Counted frames must be whole and within the plan's support."""
     detector = make_detector(ox.EMCCDDetector)
     plan = ox.FramePlan(1.0, 3)
-    with pytest.raises(ValueError, match="observed"):
-        bound(detector, [[[value]]], plan)
+    data = measurement(detector, [[[value]]], plan)
+    testing.check_binding_refusal(detector, data, plan, field="observed")
 
 
 @FLOAT64
@@ -124,12 +110,13 @@ def test_h17_counted_frame_binding():
     detector = make_detector(ox.EMCCDDetector)
     plan = ox.FramePlan(1.0, 2)
     data = measurement(detector, [[[1.0]]], plan)
-    with pytest.raises(ValueError, match="plan"):
-        detector.bind(data, ox.RampPlan(1.0, 2, 1))
-    with pytest.raises(ValueError, match="variance_source"):
-        detector.bind(data, plan, variance_source="delivered")
-    with pytest.raises(ValueError, match="n_frames"):
-        detector.bind(data, ox.FramePlan(1.0, 0))
+    testing.check_binding_refusal(detector, data, ox.RampPlan(1.0, 2, 1), field="plan")
+    testing.check_binding_refusal(
+        detector, data, plan, field="variance_source", variance_source="delivered"
+    )
+    testing.check_binding_refusal(
+        detector, data, ox.FramePlan(1.0, 0), field="n_frames"
+    )
 
 
 @FLOAT64
@@ -143,32 +130,9 @@ def test_h10_joint_mask_and_empty(name):
     observed = [[[2.0, np.nan, 3.0]]]
     variance = [[[2.0, np.nan, 3.0]]]
     observation = bound(detector, observed, plan, variance=variance, valid=valid)
-    assert observation.observed[0, 0, 1] == 0
-    if observation.variance is not None:
-        assert observation.variance[0, 0, 1] == 1
-    score = jax.jit(
-        jax.value_and_grad(lambda image: detector.log_prob(observation, rates(image)))
-    )
     clean = jnp.array([[[0.25, 0.0, 1.5]]])
-    masked_nan = clean.at[0, 0, 1].set(jnp.nan)
-    joint, grad = score(masked_nan)
-    expected, expected_grad = score(clean)
-    assert np.isfinite(joint) and np.all(np.isfinite(grad))
-    np.testing.assert_array_equal(joint, expected)
-    np.testing.assert_array_equal(grad, expected_grad)
-    assert grad[0, 0, 1] == 0
-    pixel = detector.pixel_log_prob(observation, rates(masked_nan))
-    np.testing.assert_array_max_ulp(joint, jnp.sum(pixel), maxulp=4)
-
     masked_bright = rates([[[-1e-3, 1e12, 1.5]]])
-    assert detector.status(observation, masked_bright) == ox.INFEASIBLE_RATE
-    assert detector.log_prob(observation, masked_bright) == -np.inf
-    empty = replace_leaf(observation, lambda obs: obs.valid, np.zeros((1, 1, 3), bool))
-    value, grad = jax.value_and_grad(
-        lambda image: detector.log_prob(empty, rates(image))
-    )(masked_nan)
-    assert value == 0
-    np.testing.assert_array_equal(grad, jnp.zeros_like(grad))
+    testing.check_masked_likelihood(detector, observation, rates, clean, masked_bright)
 
 
 @FLOAT64
@@ -205,10 +169,7 @@ def test_h12_poisson_endpoint(name):
     rate = rates([[[0.0]]])
     zero = bound(detector, [[[0]]], plan)
     one = bound(detector, [[[1]]], plan)
-    assert detector.log_prob(zero, rate) == 0
-    assert detector.log_prob(one, rate) == -np.inf
-    assert detector.status(zero, rate) == 0
-    assert detector.information(zero, rate).status == ox.INFEASIBLE_RATE
+    testing.check_point_mass(detector, zero, one, rate)
 
 
 @FLOAT64
@@ -222,10 +183,7 @@ def test_h12_binomial_endpoint(threshold, forced_count):
     rate = rates([[[0.0]]])
     forced = bound(detector, [[[forced_count]]], plan)
     impossible = bound(detector, [[[3 - forced_count]]], plan)
-    assert detector.status(forced, rate) == 0
-    assert detector.log_prob(forced, rate) == 0
-    assert detector.log_prob(impossible, rate) == -np.inf
-    assert detector.information(forced, rate).status == ox.INFEASIBLE_RATE
+    testing.check_point_mass(detector, forced, impossible, rate)
 
 
 @FLOAT64
@@ -261,12 +219,7 @@ def test_h12_gaussian_variance_wall(name, factor):
     plan = ox.FramePlan(1.0, 2)
     rate = jnp.full((1, 1, 1), float(factor < 0))
     observation = bound(detector, [[[0.0]]], plan)
-    assert detector.status(observation, rates(rate)) == ox.INFEASIBLE_RATE
-    value, gradient = jax.value_and_grad(
-        lambda image: detector.log_prob(observation, rates(image))
-    )(rate)
-    assert value == -np.inf
-    np.testing.assert_array_equal(gradient, jnp.zeros_like(rate))
+    testing.check_variance_wall(detector, observation, rates, rate)
 
 
 @FLOAT64
@@ -276,26 +229,32 @@ def test_h17_binding_and_variance_quantity():
     plan = ox.FramePlan(1.0, 1)
     image = measurement(detector, [[[1.0]]], plan)
     wrong_plan = ox.RampPlan(1.0, 3, 1)
-    with pytest.raises(ValueError, match="plan"):
-        detector.bind(image, wrong_plan, variance_source="delivered")
-    with pytest.raises(ValueError, match="variance_source"):
-        detector.bind(image, plan)
-    with pytest.raises(ValueError, match="quantity"):
-        bound(detector, [[[1.0]]], plan, variance=[[[2.0]]], quantity="photon")
-    with pytest.raises(ValueError, match="n_frames"):
-        detector.bind(image, ox.FramePlan(1.0, 0), variance_source="delivered")
+    testing.check_binding_refusal(
+        detector, image, wrong_plan, field="plan", variance_source="delivered"
+    )
+    testing.check_binding_refusal(detector, image, plan, field="variance_source")
+    wrong_quantity = measurement(
+        detector, [[[1.0]]], plan, variance=[[[2.0]]], quantity="photon"
+    )
+    testing.check_binding_refusal(
+        detector, wrong_quantity, plan, field="quantity", variance_source="delivered"
+    )
+    testing.check_binding_refusal(
+        detector,
+        image,
+        ox.FramePlan(1.0, 0),
+        field="n_frames",
+        variance_source="delivered",
+    )
     for value in (0, -1, np.nan, np.inf):
-        with pytest.raises(ValueError, match="variance"):
-            bound(detector, [[[1.0]]], plan, variance=[[[value]]])
+        invalid = measurement(detector, [[[1.0]]], plan, variance=[[[value]]])
+        testing.check_binding_refusal(
+            detector, invalid, plan, field="variance", variance_source="delivered"
+        )
     sigma = replace(
         image.image, quantity="standard_deviation", data=jnp.full((1, 1, 1), 2.0)
     )
-    with pytest.raises(ValueError, match="variance"):
-        measurement(detector, [[[1.0]]], plan, variance=sigma)
-    data = measurement(detector, [[[1.0]]], plan, standard_deviation=sigma)
-    observation = detector.bind(data, plan, variance_source="delivered")
-    np.testing.assert_array_equal(observation.variance, [[[4.0]]])
-    np.testing.assert_array_equal(data.variance, [[[4.0]]])
+    testing.check_standard_deviation_binding(detector, image, plan, sigma, [[[4.0]]])
 
 
 @FLOAT64
@@ -310,27 +269,16 @@ def test_h21_status_vmap_lanes(cls):
     plan = ox.FramePlan(1.0, 2)
     observation = bound(detector, [[[1.0]]], plan)
 
-    def evaluate(image, word):
-        def score(x):
-            rate = rates(x, status=word)
-            return detector.log_prob(observation, rate), detector.status(
-                observation, rate
-            )
-
-        return jax.value_and_grad(score, has_aux=True)(image)
-
     images = jnp.array([[[[1.0]]], [[[-1.0]]], [[[2.0]]], [[[2.0]]]])
     word = ox.OUT_OF_CALIBRATION_DOMAIN | ox.OUT_OF_LINEAR_RANGE
-    (values, status), grads = jax.jit(jax.vmap(evaluate))(
-        images, jnp.array([0, 0, 0, word], dtype=jnp.int32)
+    testing.check_status_lanes(
+        detector,
+        observation,
+        rates,
+        images,
+        jnp.array([0, 0, 0, word], dtype=jnp.int32),
+        [0, ox.INFEASIBLE_RATE, 0, word],
     )
-    np.testing.assert_array_equal(status, [0, ox.INFEASIBLE_RATE, 0, word])
-    assert status.dtype == jnp.int32
-    np.testing.assert_array_equal(np.isfinite(values), [True, False, True, False])
-    np.testing.assert_array_equal(values[jnp.array([1, 3])], [-np.inf, -np.inf])
-    np.testing.assert_array_equal(grads[jnp.array([1, 3])], 0)
-    assert np.all(np.isfinite(grads))
-    assert np.all(np.asarray(grads)[[0, 2]] != 0)
 
 
 RAMP_DEFERRED = "Slope variance and physical draws wait for RampDetector"
@@ -354,7 +302,7 @@ def test_h1_widens_and_broadcasts_rate_components():
         star_leakage=jnp.array(1.0, dtype=jnp.float32),
         local_zodi=jnp.array(-(2**24), dtype=jnp.float32),
     )
-    assert detector.log_prob(observation, rate) == -2.0
+    testing.check_likelihood_value(detector, observation, rate, expected=-2.0)
 
 
 @FLOAT64
@@ -366,12 +314,7 @@ def test_h21_vmap_independently_bound_observations():
         bound(detector, [[[1.0]]], plans[0]),
         bound(detector, [[[2.0]]], plans[1]),
     )
-    assert observations[0].built_at != observations[1].built_at
-    rate = rates([[[0.5]]])
-    batch = ox.stack_observations(observations)
-    mapped = jax.jit(jax.vmap(lambda obs: detector.log_prob(obs, rate)))(batch)
-    expected = [detector.log_prob(obs, rate) for obs in observations]
-    np.testing.assert_array_max_ulp(mapped, expected, maxulp=4)
+    testing.check_stacked_likelihood(detector, observations, rates([[[0.5]]]))
 
 
 H20_DEFERRED = "Fit-stage selection waits for the downstream Photomancy fitting library"

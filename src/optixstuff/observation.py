@@ -132,9 +132,10 @@ def _zero_point_facts(zero_point):
 
 def _convert_plane(zero_point, image, values, plane, valid, fill):
     """Convert one plane of the data through the zero point, on the host."""
+    safe_values = jnp.where(valid, values, jnp.full_like(values, fill, shape=()))
     plane_image = replace(
         image,
-        data=jnp.asarray(values),
+        data=safe_values,
         quantity=plane_unit(zero_point.data_unit.removesuffix("/sr"), plane)
         if plane != _IMAGE
         else image.quantity,

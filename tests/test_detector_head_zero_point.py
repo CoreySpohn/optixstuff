@@ -2,15 +2,17 @@
 
 from dataclasses import replace
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.constants import arcsec2rad
 from hwoutils.epoch import Epoch
 from hwoutils.provenance import StampMismatchError
-from test_detector_head_support import BANDS, make_detector
+from test_detector_head_support import BANDS, make_detector, measurement
 
 import optixstuff as ox
+from optixstuff import testing
 from optixstuff.spectral import Band
 
 FLOAT64 = pytest.mark.float64_only(
@@ -56,6 +58,59 @@ def delivered(detector, values, variance, *, kind="variance", unit="MJy", **kwar
 
 
 @FLOAT64
+@pytest.mark.parametrize(
+    "case", ["native", "delivered", "pedestal", "calibrated", "calibrated_variance"]
+)
+def test_bind_masks_nan_before_arithmetic(case):
+    """Binding tolerates masked NaNs even when JAX checks every operation."""
+    valid = [[[True, False]]]
+    values = [[[6.0, np.nan]]]
+    variance = [[[8.0, np.nan]]]
+    calibration = None
+    pedestal = None
+    expected = 6.0
+    expected_variance = None
+    if case in {"native", "pedestal"}:
+        detector = make_detector(ox.IdealDetector, (1, 2))
+        plan = ox.FramePlan(1.0, 2)
+        data = measurement(detector, values, plan, valid=valid)
+        if case == "pedestal":
+            pedestal, expected = 2.0, 4.0
+    else:
+        detector = make_detector(ox.DeliveredVarianceDetector, (1, 2))
+        if case == "delivered":
+            plan = ox.FramePlan(1.0, 2)
+            data = measurement(detector, values, plan, variance=variance, valid=valid)
+            expected_variance = 8.0
+        else:
+            if case == "calibrated_variance":
+                values = [[[6.0, 11.0]]]
+            data, plan = delivered(detector, values, variance, valid=valid)
+            calibration = zero_point()
+            expected, expected_variance = 3.0, 2.0
+
+    with jax.debug_nans(True):
+        observation = detector.bind(
+            data,
+            plan,
+            variance_source=detector.variance_sources[0],
+            zero_point=calibration,
+            pedestal=pedestal,
+        )
+
+    np.testing.assert_array_equal(observation.valid, valid)
+    np.testing.assert_array_equal(observation.observed, [[[expected, 0.0]]])
+    if expected_variance is None:
+        assert observation.variance is None
+    else:
+        np.testing.assert_array_equal(
+            observation.variance, [[[expected_variance, 1.0]]]
+        )
+    if pedestal is not None:
+        np.testing.assert_array_equal(observation.pedestal, [[[pedestal, pedestal]]])
+
+
+@FLOAT64
 def test_h17_calibration_and_provenance():
     """A zero point converts data and variance, sanitizes invalid pixels, and stamps."""
     detector = make_detector(ox.DeliveredVarianceDetector, (1, 2))
@@ -65,15 +120,19 @@ def test_h17_calibration_and_provenance():
         [[[8.0, np.nan]]],
         valid=jnp.array([[[True, False]]]),
     )
-    first = detector.bind(
-        data, plan, variance_source="delivered", zero_point=zero_point()
+    first = testing.check_detector_binding(
+        detector,
+        data,
+        plan,
+        variance_source="delivered",
+        zero_point=zero_point(),
+        observed=[[[3.0, 0.0]]],
+        variance=[[[2.0, 1.0]]],
     )
     second = detector.bind(
         data, plan, variance_source="delivered", zero_point=zero_point()
     )
     assert first.built_at == second.built_at
-    np.testing.assert_array_equal(first.observed, [[[3.0, 0.0]]])
-    np.testing.assert_array_equal(first.variance, [[[2.0, 1.0]]])
     np.testing.assert_array_equal(data.variance, [[[8.0, np.nan]]])
     third = detector.bind(
         data, plan, variance_source="delivered", zero_point=zero_point(gain=4.0)
@@ -176,8 +235,6 @@ def test_one_zero_point_calibrates_one_band():
 
 def test_masked_standard_deviation_has_no_gradient_leak():
     """A NaN deviation on a masked pixel leaves the other gradients finite."""
-    import jax
-
     detector = make_detector(ox.DeliveredVarianceDetector, (1, 2))
     plan = ox.FramePlan(1.0, 2)
     exposure = ox.Exposure(

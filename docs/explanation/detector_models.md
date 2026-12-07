@@ -335,6 +335,12 @@ Combine all source contributions before drawing once, so the detector
 noise is paid once for each band and pixel. QE and survival never act
 again on electron rates.
 
+Detector implementations can use {func}`~optixstuff.moment_rate` for the
+total rate used in moments and {func}`~optixstuff.per_pixel_rate` for the
+floored total used in sampling. Both accept an optional minimum accumulation
+dtype and combine rate components using the same arithmetic as the shipped
+detectors.
+
 A band rate is a sum of node values, and integration or reconstruction error
 can leave a total slightly below zero where the true rate is near zero.
 `optixstuff.rates.floor_rate` treats a negative total within
@@ -392,3 +398,17 @@ supplies its own root.
 The Gaussian is the assumed law of `log_prob`, not the law of `draw`: the gamma
 gain of `draw` has the same first two moments and a different score. The
 information above is that of the assumed law.
+
+### Testing a detector implementation
+
+The {mod}`optixstuff.testing` module takes caller-supplied detectors, exposures,
+and rates. Use {func}`~optixstuff.testing.check_detector_set` with your own
+package name to match loaded implementers to your documented classes. Use
+{func}`~optixstuff.testing.check_detector_contract` with an interior exposure
+and a random key to exercise each detector's declared capabilities.
+
+Supply law-specific cases to check draw moments, likelihood normalization,
+dense information products, masked pixels and empty exposures, deterministic
+endpoints, binding refusals, or status under batching. For example, provide
+your own covariance-based matrix and mixed directions to
+{func}`~optixstuff.testing.check_dense_information`.
