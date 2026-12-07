@@ -259,8 +259,12 @@ def test_h16_gaussian_false_counts_and_monotonicity(record_property):
         assert not np.any(failed)
         probability.append(np.exp(np.asarray(log_p)))
     zero_rate, nonzero_rate = np.transpose(probability)
-    # exp of a log mass carries the platform's log and exp: 25 ulps on x86.
-    np.testing.assert_array_max_ulp(zero_rate, expected, maxulp=32)
+    # exp(log_p) multiplies the relative error of log_p by |log_p|. The log mass
+    # carries at most 2 units in its last place (the tail log and the reference
+    # algorithm), so the relative error of p is 2 |log_p| 2**-52 and the spacing
+    # of p is at least p 2**-53: 4 |log_p| ulps, plus 4 for exp and the reference.
+    bound = 4 * np.abs(np.log(expected)) + 4
+    assert np.all(np.abs(zero_rate - expected) <= bound * np.spacing(expected))
     assert np.all(np.diff(nonzero_rate) < 0)
     record_property(
         "max_false_count_ulps",
