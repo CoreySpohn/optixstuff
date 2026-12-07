@@ -2,10 +2,12 @@
 
 from pathlib import Path
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from scipy.special import gammaln
 from test_detector_head_support import (
     BANDS,
     DOCUMENTED,
@@ -17,8 +19,87 @@ from test_detector_head_support import (
 )
 
 import optixstuff as ox
+from optixstuff.rates import RATE_FLOOR_RTOL, floor_rate
 
 FLOAT64 = pytest.mark.float64_only(reason="detector likelihood uses float64")
+
+
+@FLOAT64
+def test_gaussian_read_noise_gradient_at_variance_overflow():
+    detector = make_detector(ox.GaussianDetector)
+    plan = ox.FramePlan(1.0, 1)
+    observation = bound(detector, [[[1.0]]], plan)
+    flux = rates([[[1.0]]])
+
+    def score(read):
+        trial = eqx.tree_at(lambda det: det.read_noise_e_rms, detector, read)
+        return trial.log_prob(observation, flux), trial.status(observation, flux)
+
+    (value, status), slope = jax.value_and_grad(score, has_aux=True)(jnp.asarray(1e308))
+    assert value == -np.inf
+    assert status & ox.INFEASIBLE_RATE
+    assert slope == 0.0
+
+
+@FLOAT64
+def test_emccd_cancelling_components_match_their_total():
+    detector = make_detector(ox.EMCCDDetector, threshold_e=0.0)
+    plan = ox.FramePlan(1.0, 64)
+    obs = bound(detector, [[[40.0]]], plan)
+    # Adding one between these two float32 terms loses it before cancellation.
+    flux = rates(
+        jnp.full((1, 1, 1), 2**24, dtype=jnp.float32),
+        star_leakage=jnp.float32(1),
+        local_zodi=jnp.float32(-(2**24)),
+    )
+    unit = rates([[[1.0]]])
+    assert detector.log_prob(obs, flux) == detector.log_prob(obs, unit)
+    np.testing.assert_array_equal(
+        detector.mean_and_variance(flux, plan), detector.mean_and_variance(unit, plan)
+    )
+    key = jax.random.key(0)
+    np.testing.assert_array_equal(
+        detector.draw(key, flux, plan), detector.draw(key, unit, plan)
+    )
+
+
+@pytest.mark.parametrize(("peak", "pixel_dtype"), [(1.0, None), (13.0, np.float32)])
+def test_floor_agrees_on_both_neighbors_of_the_boundary(precision, peak, pixel_dtype):
+    """A scalar scale shares the precision of the rate plane."""
+    dtype = precision.type if pixel_dtype is None else pixel_dtype
+    boundary = dtype(-RATE_FLOOR_RTOL) * dtype(peak)
+    values = jnp.array(
+        [
+            np.nextafter(boundary, dtype(-np.inf)),
+            boundary,
+            np.nextafter(boundary, dtype(np.inf)),
+            peak,
+        ],
+        dtype=dtype,
+    ).reshape(1, 1, 4)
+    clipped, bad = floor_rate(values, peak)
+    record, record_bad = rates(values).floor()
+    np.testing.assert_array_equal(bad, [[[True, False, False, False]]])
+    np.testing.assert_array_equal(record_bad, bad)
+    np.testing.assert_array_equal(record.planet, clipped)
+
+
+@pytest.mark.parametrize("shape", [(1, 0, 2), (1, 3, 0)])
+def test_empty_spatial_axis_preserves_moment_shapes(shape):
+    detector = make_detector(ox.IdealDetector, shape[1:])
+    mean, variance = detector.mean_and_variance(
+        rates(jnp.empty(shape)), ox.FramePlan(1.0, 1)
+    )
+    assert mean.shape == variance.shape == shape
+
+
+def test_nested_integer_components_accumulate_before_overflow():
+    detector = make_detector(ox.IdealDetector)
+    count = jnp.int32(2**30)
+    nested = rates(count, star_leakage=count, local_zodi=jnp.int32(1), n_pix=1)
+    flux = rates(1.0, n_pix=1, variance=nested)
+    _, variance = detector.mean_and_variance(flux, ox.FramePlan(1.0, 1))
+    np.testing.assert_array_equal(variance, np.array([2**31 + 1], dtype=variance.dtype))
 
 
 @FLOAT64
@@ -124,8 +205,19 @@ def test_h23_stored_score(fixture_name, record_property):
     actual = detector.pixel_log_prob(observation, rate)
     joint = detector.log_prob(observation, rate)
     expected_masked = np.where(valid, expected, 0.0)
-    np.testing.assert_array_max_ulp(actual, expected_masked, maxulp=2)
-    np.testing.assert_array_max_ulp(joint, expected_masked.sum(), maxulp=4)
+    if fixture_name == "ideal":
+        # The Poisson score subtracts terms near a thousand to leave about four,
+        # so libm differences between platforms are rounding of the terms, not of
+        # the result: allow 16 units in the last place of the largest term.
+        mean = np.asarray(rate.total()) * np.asarray(plan.frame_time_s * plan.n_frames)
+        counts = np.asarray(observation.observed)
+        terms = np.abs(counts * np.log(mean)) + mean + gammaln(counts + 1)
+        slack = 16 * np.spacing(np.where(valid, terms, 0.0))
+        np.testing.assert_array_less(np.abs(actual - expected_masked), slack + 1e-300)
+        assert abs(joint - expected_masked.sum()) <= slack.sum()
+    else:
+        np.testing.assert_array_max_ulp(actual, expected_masked, maxulp=2)
+        np.testing.assert_array_max_ulp(joint, expected_masked.sum(), maxulp=4)
     pixel_ulps = np.max(
         np.abs(np.asarray(actual)[valid] - expected[valid])
         / np.abs(np.spacing(expected[valid]))

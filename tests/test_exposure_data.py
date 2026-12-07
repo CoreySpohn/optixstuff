@@ -26,6 +26,8 @@ from optixstuff import (
 )
 from optixstuff.grids import SkyOrientation
 
+FLOAT64 = pytest.mark.float64_only(reason="requires a float64 standard deviation")
+
 
 @pytest.fixture(scope="module")
 def measurement(precision):
@@ -85,6 +87,47 @@ def test_exposure_data_construction(measurement):
         ExposureData(replace(image, data=image.data[:1]), exposure)
     with pytest.raises(ValueError, match="leading_axes"):
         ExposureData(replace(image, leading_axes=("wavelength",)), exposure)
+
+
+@FLOAT64
+@pytest.mark.parametrize(
+    "deviation",
+    [2.0**64 * (1 - 3 * 2.0**-27), np.nextafter(2.0**-75, np.inf)],
+    ids=["largest-finite", "smallest-subnormal"],
+)
+def test_standard_deviation_squared_before_image_cast(measurement, deviation):
+    """A single rounding of the float64 square gives the exact float32 bits."""
+    image = replace(measurement.image, data=measurement.image.data.astype(jnp.float32))
+    sigma = np.full(image.data.shape, deviation, dtype=np.float64)
+    variance = ExposureData(
+        image, measurement.exposure, standard_deviation=sigma
+    ).variance
+    assert variance.dtype == jnp.float32
+    expected = np.square(sigma).astype(np.float32)
+    np.testing.assert_array_equal(
+        np.asarray(variance).view(np.uint32), expected.view(np.uint32)
+    )
+
+
+def test_traced_standard_deviation_checks_valid_pixels(measurement):
+    """Negative and infinite deviations may occur only at masked pixels under JIT."""
+
+    @eqx.filter_jit
+    def variance(sigma, valid):
+        return ExposureData(
+            measurement.image,
+            measurement.exposure,
+            standard_deviation=sigma,
+            valid=valid,
+        ).variance
+
+    sigma = jnp.full_like(measurement.image.data, 2.0).at[0, 0, 0].set(-1)
+    sigma = sigma.at[0, 0, 1].set(jnp.inf)
+    valid = measurement.valid.at[0, 0, :2].set(False)
+    np.testing.assert_array_equal(variance(sigma, valid), np.where(valid, 4.0, np.nan))
+    for index in (0, 1):
+        with pytest.raises(eqx.EquinoxRuntimeError, match="standard_deviation"):
+            variance(sigma, valid.at[0, 0, index].set(True)).block_until_ready()
 
 
 def test_invalid_flag_bits_define_valid(measurement):

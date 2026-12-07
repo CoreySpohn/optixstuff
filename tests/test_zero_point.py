@@ -232,13 +232,13 @@ def test_literal_header_converts_image_variance_and_std(precision):
     record = _header(precision)
     _assert_ulps(record.data_per_electron_rate, 2.0, precision, n=0)
     _assert_ulps(record.electron_rate_per_jy, 500_000.0, precision, n=4)
-    for value, quantity, expected, result_quantity in [
-        (6.0, "MJy", 3.0, "electron/s"),
-        (4.0, "(MJy)^2", 1.0, "(electron/s)^2"),
-        (2.0, "std(MJy)", 1.0, "std(electron/s)"),
+    for value, quantity, expected, result_quantity, plane in [
+        (6.0, "MJy", 3.0, "electron/s", "image"),
+        (4.0, "(MJy)^2", 1.0, "(electron/s)^2", "variance"),
+        (2.0, "std(MJy)", 1.0, "std(electron/s)", "standard_deviation"),
     ]:
         image = _header_image(value, quantity, precision)
-        electrons = record.from_data(image)
+        electrons = record.from_data(image, plane)
         _assert_ulps(
             electrons.data, np.full(image.data.shape, expected), precision, n=0
         )
@@ -275,9 +275,12 @@ def test_double_gain_changes_the_absolute_scale(precision):
     _assert_ulps(doubled.to_data(electrons), image.data, precision, n=0)
     assert np.all(np.asarray(electrons) != 3.0)
     assert float(doubled.electron_rate_per_jy) != 500_000.0
-    for value, quantity in [(4.0, "(MJy)^2"), (2.0, "std(MJy)")]:
+    for value, quantity, plane in [
+        (4.0, "(MJy)^2", "variance"),
+        (2.0, "std(MJy)", "standard_deviation"),
+    ]:
         uncertainty = _header_image(value, quantity, precision)
-        converted = doubled.from_data(uncertainty).data
+        converted = doubled.from_data(uncertainty, plane).data
         _assert_ulps(converted, uncertainty.data, precision, n=0)
         assert np.all(np.asarray(converted) != 1.0)
 

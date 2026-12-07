@@ -10,7 +10,7 @@ from hwoutils.precision import PrecisionError
 from hwoutils.testing import ulps
 from scipy import stats
 from test_detector_head_moments import compound_poisson_fourth_cumulant
-from test_detector_head_support import bound, stack_observations
+from test_detector_head_support import bound, make_detector, rates, stack_observations
 from test_error_budget_registry import register
 
 import optixstuff as ox
@@ -18,6 +18,7 @@ from optixstuff.spectral import Band
 
 BANDS = (Band(450, 500),)
 PLAN = ox.FramePlan(3.0, 4.0)
+FLOAT64 = pytest.mark.float64_only(reason="detector log density requires float64")
 
 
 def _rates(values):
@@ -169,6 +170,102 @@ def test_zero_variance_gaussian_edges():
     observation = bound(det, [[[0.0, 5.0]]], PLAN)
     out = det.pixel_log_prob(observation, rates)
     np.testing.assert_array_equal(out, [[[-jnp.inf, -jnp.inf]]])
+
+
+@FLOAT64
+@pytest.mark.parametrize(
+    "datum, rate, upstream, wall",
+    [
+        (1.7e154, 1.0, 0, False),
+        (1e305, 1e302, 0, False),
+        (-8e307, 1.1e308, 0, False),
+        (1e154, 1e-300, 0, True),
+        (1e180, 1e-300, ox.OUT_OF_LINEAR_RANGE, True),
+    ],
+)
+def test_gaussian_extreme_residual_score_and_gradient(datum, rate, upstream, wall):
+    """Allow 16 ulps for the scaled residual, half-square and analytic rate slope."""
+    det = make_detector(ox.GaussianDetector)
+    plan = ox.FramePlan(1.0, 1)
+    observation = bound(det, [[[datum]]], plan)
+    planet = jnp.asarray([[[rate]]])
+
+    def score(p):
+        return det.log_prob(observation, rates(p, status=upstream))
+
+    status = det.status(observation, rates(planet, status=upstream))
+    value_and_grad = jax.value_and_grad(score)
+    _, directional = jax.jvp(score, (planet,), (jnp.ones_like(planet),))
+    for evaluate in (value_and_grad, eqx.filter_jit(value_and_grad)):
+        value, gradient = evaluate(planet)
+        if wall:
+            np.testing.assert_array_equal(gradient, 0.0)
+            assert directional == 0.0
+            assert value == -jnp.inf
+            assert status & ox.INFEASIBLE_RATE
+            assert status & upstream == upstream
+        else:
+            # The count mean and variance both equal the rate for this frame.
+            # Apply the half before the product so the reference stays in range.
+            z = datum / np.sqrt(rate) - rate / np.sqrt(rate)
+            penalty = (0.5 * z) * z
+            expected = -penalty - 0.5 * (np.log(2 * np.pi) + np.log(rate))
+            slope = z / np.sqrt(rate) + (penalty - 0.5) / rate
+            np.testing.assert_allclose(value, expected, rtol=float(ulps(16, 1.0)))
+            np.testing.assert_allclose(gradient, slope, rtol=float(ulps(16, 1.0)))
+            np.testing.assert_allclose(directional, slope, rtol=float(ulps(16, 1.0)))
+            assert status == 0
+
+
+@FLOAT64
+def test_gaussian_extreme_delivered_variance_pixel_wall():
+    """An overflowing neighbor zeros the joint gradient and preserves pixel slopes."""
+    det = make_detector(ox.DeliveredVarianceDetector, shape=(1, 3))
+    observation = bound(
+        det,
+        [[[1e-50, 1e180, 1e180]]],
+        PLAN,
+        variance=np.full((1, 1, 3), 1e-300),
+        valid=np.array([[[True, True, False]]]),
+    )
+    planet = jnp.zeros((1, 1, 3))
+
+    def scores(p, offset):
+        trial = rates(p)
+        return det.log_prob(observation, trial, offset=offset), det.pixel_log_prob(
+            observation, trial, offset=offset
+        )
+
+    joint, pixels = scores(planet, 0.0)
+    assert joint == pixels[0, 0, 1] == -jnp.inf
+    assert pixels[0, 0, 2] == 0
+    assert det.status(observation, rates(planet)) == ox.INFEASIBLE_RATE
+    np.testing.assert_allclose(pixels[0, 0, 0], -5e199, rtol=float(ulps(16, 1.0)))
+    rate_grad, offset_grad = jax.grad(lambda p, o: scores(p, o)[0], argnums=(0, 1))(
+        planet, 0.0
+    )
+    np.testing.assert_array_equal(rate_grad, 0.0)
+    assert offset_grad == 0.0
+    slope = jax.grad(lambda o: scores(planet, o)[1][0, 0, 0])(0.0)
+    np.testing.assert_allclose(slope, 1e250, rtol=float(ulps(16, 1.0)))
+
+
+@FLOAT64
+def test_gaussian_extreme_joint_sum_wall():
+    """A joint sum outside float64 retains both finite per-pixel densities."""
+    det = make_detector(ox.GaussianDetector, shape=(1, 2))
+    observation = bound(det, [[[1.7e154, 1.7e154]]], ox.FramePlan(1.0, 1))
+    planet = jnp.ones((1, 1, 2))
+    trial = rates(planet)
+    np.testing.assert_allclose(
+        det.pixel_log_prob(observation, trial), -1.445e308, rtol=float(ulps(16, 1.0))
+    )
+    value, gradient = jax.value_and_grad(lambda p: det.log_prob(observation, rates(p)))(
+        planet
+    )
+    assert value == -jnp.inf
+    assert det.status(observation, trial) == ox.INFEASIBLE_RATE
+    np.testing.assert_array_equal(gradient, 0.0)
 
 
 @pytest.mark.float64_only(reason="detector log density requires float64")
