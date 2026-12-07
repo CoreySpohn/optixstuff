@@ -73,6 +73,7 @@ from optixstuff.sampling import (
 from optixstuff.speckle import AbstractSpeckleField, FocalResponse, LinearSpeckleField
 from optixstuff.spectral import Band, Quadrature, Reduction, Resolution
 from optixstuff.surface import AbstractSurface
+from optixstuff.zero_point import ReferenceAperture, ZeroPoint, check_zero_point
 
 # Keep the PSFlet origin constant next to the pack class.
 __all__ = [  # noqa: RUF022
@@ -118,6 +119,7 @@ __all__ = [  # noqa: RUF022
     "Quadrature",
     "Rates",
     "Reduction",
+    "ReferenceAperture",
     "Resolution",
     "SampledProfile",
     "SceneRender",
@@ -129,10 +131,12 @@ __all__ = [  # noqa: RUF022
     "Telescope",
     "TransmissiveElement",
     "WarmEmission",
+    "ZeroPoint",
     "__version__",
     "build_facts",
     "check_pupil_forms",
     "check_pupil_matches_frame",
+    "check_zero_point",
     "exposure_time",
     "frames_for_time",
     "hardware_facts",

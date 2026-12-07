@@ -22,6 +22,7 @@ from optixstuff.optical_elements import (
 )
 from optixstuff.speckle import AbstractSpeckleField
 from optixstuff.spectral import spectral_breaks
+from optixstuff.zero_point import ZeroPoint
 
 
 class WarmEmission(eqx.Module):
@@ -129,6 +130,7 @@ class Instrument(eqx.Module):
             owned here because it describes the assembled warm optical train
             and not the pupil or any one element. None, the default, is no
             thermal emission.
+        zero_points: Optional radiometric calibrations, one per calibrated band.
     """
 
     name: str = eqx.field(static=True)
@@ -141,9 +143,12 @@ class Instrument(eqx.Module):
     speckle: AbstractSpeckleField | None = eqx.field(default=None, kw_only=True)
     flux_scale: Array = eqx.field(default=1.0, converter=as_float_leaf, kw_only=True)
     warm_emission: WarmEmission | None = eqx.field(default=None, kw_only=True)
+    zero_points: tuple[ZeroPoint, ...] = eqx.field(
+        default=(), converter=tuple, kw_only=True
+    )
 
     def __check_init__(self):
-        """Validate the name, the element names and the flux scale.
+        """Validate the name, the element names, the flux scale and calibrations.
 
         The frame check against the pupil belongs to the observatory, which
         knows the pupil. The flux scale must be finite and positive when
@@ -152,6 +157,16 @@ class Instrument(eqx.Module):
         check_name(self.name, "instrument configuration")
         check_element_names(self.attenuating_elements)
         require_range("flux_scale", self.flux_scale, 0.0, open_low=True)
+        bands = set()
+        for record in self.zero_points:
+            if not isinstance(record, ZeroPoint):
+                raise TypeError("zero_points must contain only ZeroPoint records")
+            if record.band in bands:
+                raise ValueError(
+                    f"instrument {self.name!r} has multiple zero points "
+                    f"for {record.band!r}"
+                )
+            bands.add(record.band)
 
     def check_bands(self, bands, *, selected, allow_wide_bands=False) -> None:
         """Check the observing bands against the installed coronagraph product.
