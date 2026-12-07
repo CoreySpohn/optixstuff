@@ -32,6 +32,14 @@ from optixstuff.disperser import AbstractDisperser, LensletDisperser
 from optixstuff.exposure import Exposure, FramePlan, Pointing, frames_for_time
 from optixstuff.grids import Image, Measure, PixelGrid
 from optixstuff.instrument import Instrument, WarmEmission
+from optixstuff.linear_remainder import (
+    OUT_OF_LINEAR_RANGE,
+    LinearRemainder,
+    bracket_tail,
+    measure_remainder,
+    remainder_bound,
+    tail_resolved,
+)
 from optixstuff.observatory import (
     Observatory,
     SelectedInstrument,
@@ -77,6 +85,7 @@ from optixstuff.surface import AbstractSurface
 # Keep the PSFlet origin constant next to the pack class.
 __all__ = [  # noqa: RUF022
     "DEFAULT_APERTURE_RULE",
+    "OUT_OF_LINEAR_RANGE",
     "AbstractCoronagraph",
     "AbstractDetector",
     "AbstractDisperser",
@@ -104,6 +113,7 @@ __all__ = [  # noqa: RUF022
     "Image",
     "Instrument",
     "LensletDisperser",
+    "LinearRemainder",
     "LinearSpeckleField",
     "Measure",
     "MultiBandCoronagraph",
@@ -130,6 +140,7 @@ __all__ = [  # noqa: RUF022
     "TransmissiveElement",
     "WarmEmission",
     "__version__",
+    "bracket_tail",
     "build_facts",
     "check_pupil_forms",
     "check_pupil_matches_frame",
@@ -137,11 +148,14 @@ __all__ = [  # noqa: RUF022
     "frames_for_time",
     "hardware_facts",
     "load_psflet_pack",
+    "measure_remainder",
     "performance_curves",
     "quadrature_facts",
+    "remainder_bound",
     "require_selected",
     "require_tiling",
     "save_psflet_pack",
     "snr",
     "stack_exposure_data",
+    "tail_resolved",
 ]
