@@ -14,7 +14,7 @@ from jax.typing import ArrayLike
 from jaxtyping import Array
 from scipy.stats import beta
 
-from optixstuff.status import NONFINITE, OUT_OF_LINEAR_RANGE
+from optixstuff.status import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 
 
 def _sqrt_at_zero(squared):
@@ -141,13 +141,14 @@ class LinearRemainder(eqx.Module):
         Returns:
             Int32 words with shape (...): NONFINITE where a coefficient is not
             finite, the tolerance is NaN, or a bounded law has a NaN path gain;
-            else the linear-range bit where the law has no bound or its bound
-            exceeds the tolerance. An infinite tolerance accepts any finite bound.
+            else NO_LINEAR_BOUND where the law is neither exact nor bounded,
+            and OUT_OF_LINEAR_RANGE where its bound exceeds the tolerance. An
+            infinite tolerance accepts any finite bound.
         """
         finite = jnp.all(jnp.isfinite(jnp.asarray(eps)), axis=-1)
         finite = finite & ~jnp.isnan(jnp.asarray(tolerance))
         if self.exact or not self.bounded:
-            word = 0 if self.exact else OUT_OF_LINEAR_RANGE
+            word = 0 if self.exact else NO_LINEAR_BOUND
             in_range = jnp.full(jnp.shape(eps)[:-1], word, dtype=jnp.int32)
         else:
             finite = finite & ~jnp.isnan(self.path_gain)

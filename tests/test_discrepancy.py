@@ -14,6 +14,7 @@ from hwoutils.testing import ulps
 from test_detector_head_support import BANDS, bound
 
 import optixstuff as ox
+from optixstuff import status as status_module
 from optixstuff.linear_remainder import OUT_OF_LINEAR_RANGE
 
 SHAPE = (1, 3)
@@ -861,8 +862,9 @@ def test_status_word_plumbing(precision):
         ox.OUT_OF_CALIBRATION_DOMAIN,
         ox.OUT_OF_LINEAR_RANGE,
         ox.NONFINITE,
+        ox.NO_LINEAR_BOUND,
     )
-    assert bits == (1, 2, 4, 8, 16)
+    assert bits == (1, 2, 4, 8, 16, 32)
     assert OUT_OF_LINEAR_RANGE == ox.OUT_OF_LINEAR_RANGE
     assert all(a & b == 0 for index, a in enumerate(bits) for b in bits[index + 1 :])
     nodes = _array([[450, 500]], precision)
@@ -885,6 +887,85 @@ def test_merge_status_broadcasts():
     assert merged.dtype == jnp.int32
     np.testing.assert_array_equal(merged, [[1, 5, 9], [3, 6, 10]])
     np.testing.assert_array_equal(ox.merge_status(), np.int32(0))
+
+
+def _named_bits():
+    """Every single-bit constant the status module names."""
+    return {
+        name: value
+        for name, value in vars(status_module).items()
+        if name.isupper()
+        and isinstance(value, int)
+        and value > 0
+        and value & (value - 1) == 0
+    }
+
+
+def test_status_bits_are_classified():
+    """Fails if a bit changes class, the classes overlap, or a new bit is not fatal.
+
+    The unverified class is exactly the calibration-domain and the two linear
+    bits; every other named bit, and a bit no one has named yet, is fatal, so
+    ``status_ok`` refuses it under either policy. ``status_names`` names each
+    set bit in order. Exact.
+    """
+    named = _named_bits()
+    assert set(named) == {
+        "INFEASIBLE_RATE",
+        "HEAD_ACCURACY",
+        "OUT_OF_CALIBRATION_DOMAIN",
+        "OUT_OF_LINEAR_RANGE",
+        "NONFINITE",
+        "NO_LINEAR_BOUND",
+    }
+    unverified = {"OUT_OF_CALIBRATION_DOMAIN", "OUT_OF_LINEAR_RANGE", "NO_LINEAR_BOUND"}
+    assert ox.LINEAR_BITS == ox.OUT_OF_LINEAR_RANGE | ox.NO_LINEAR_BOUND
+    assert ox.LINEAR_BITS & ~ox.UNVERIFIED_BITS == 0
+    for name, bit in named.items():
+        assert bool(bit & ox.UNVERIFIED_BITS) == (name in unverified), name
+        assert bool(ox.status_ok(bit, unverified="allow")) == (name in unverified)
+        assert not ox.status_ok(bit)
+        assert ox.status_names(bit) == (name,)
+    unnamed = 1 << 6
+    assert unnamed & ox.UNVERIFIED_BITS == 0
+    assert not ox.status_ok(unnamed, unverified="allow")
+    assert ox.status_names(unnamed | ox.NO_LINEAR_BOUND | ox.HEAD_ACCURACY) == (
+        "HEAD_ACCURACY",
+        "NO_LINEAR_BOUND",
+        "bit 6",
+    )
+    assert ox.status_names(0) == ()
+    with pytest.raises(ValueError, match="scalar"):
+        ox.status_names(jnp.zeros(2, dtype=jnp.int32))
+
+
+def test_status_ok_truth_table():
+    """Fails if a policy admits a fatal bit or refuses an unverified-only word.
+
+    Evaluated under ``jit(vmap)`` so each lane carries its own word; a
+    misspelled policy raises. Exact.
+    """
+    words = jnp.asarray(
+        [
+            0,
+            ox.NO_LINEAR_BOUND,
+            ox.OUT_OF_LINEAR_RANGE | ox.OUT_OF_CALIBRATION_DOMAIN,
+            ox.NONFINITE,
+            ox.NO_LINEAR_BOUND | ox.NONFINITE,
+            ox.INFEASIBLE_RATE,
+            ox.HEAD_ACCURACY,
+        ],
+        dtype=jnp.int32,
+    )
+    expected = {
+        "reject": [True, False, False, False, False, False, False],
+        "allow": [True, True, True, False, False, False, False],
+    }
+    for policy, table in expected.items():
+        check = jax.jit(jax.vmap(lambda w, p=policy: ox.status_ok(w, unverified=p)))
+        np.testing.assert_array_equal(check(words), table)
+    with pytest.raises(ValueError, match="unverified"):
+        ox.status_ok(words, unverified="ignore")
 
 
 class _ToyBasis(ox.AbstractBasis):

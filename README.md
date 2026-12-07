@@ -157,8 +157,9 @@ uses `response.per_pixel()` and returns the excess
 `stellar_flux_fraction` and `band_limited` metadata (zero past its grid), and
 an int32 status word per wavelength and time. The word is zero only where the
 response's `remainder` record bounds the linear law within its `tolerance` at
-that wavelength; a response with no record reports `OUT_OF_LINEAR_RANGE`, and
-a nonfinite input or pixel reports `NONFINITE`. Merge it into the status of
+that wavelength; a response with no record reports `NO_LINEAR_BOUND`, a
+displacement past the bound reports `OUT_OF_LINEAR_RANGE`, and a nonfinite
+input or pixel reports `NONFINITE`. Merge it into the status of
 whatever is built from the image. Wavelength arrays, including quadrature nodes `(W, Q)`, become leading
 axes. Each native lambda/D coordinate uses the node wavelength: convert with
 `image.grid.to_arcsec(node_nm)` before resampling that node onto a detector.

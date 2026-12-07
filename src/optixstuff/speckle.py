@@ -24,7 +24,7 @@ from jaxtyping import Array
 from optixstuff.grids import Image, Measure, PixelGrid
 from optixstuff.linear_remainder import LinearRemainder
 from optixstuff.spectral import Quadrature
-from optixstuff.status import NONFINITE, OUT_OF_LINEAR_RANGE
+from optixstuff.status import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 
 
 def _optional_float_leaf(value):
@@ -86,8 +86,8 @@ class FocalResponse(eqx.Module):
             without scaling.
         remainder: Record bounding the field error of the linear law in the
             physical command coordinates of ``G``, keyword-only. None means
-            the law has no bound: every use of the response is out of its
-            linear range.
+            the law has no bound: every use of the response reports
+            NO_LINEAR_BOUND.
         tolerance: Scalar maximum normalized field remainder allowed for each
             command displacement, keyword-only. None allows none, so only an
             exact law is in range.
@@ -207,15 +207,13 @@ class FocalResponse(eqx.Module):
 
         Returns:
             Int32 word per wavelength: zero in range, NONFINITE for a
-            nonfinite wavelength, else OUT_OF_LINEAR_RANGE, which a response
-            with no record sets everywhere.
+            nonfinite wavelength, NO_LINEAR_BOUND everywhere for a response
+            with no record, else OUT_OF_LINEAR_RANGE outside the record.
         """
         wavelength = as_float_leaf(jnp.asarray(wavelength_nm))
         finite = jnp.isfinite(wavelength)
         if self.remainder is None:
-            return jnp.where(
-                finite, jnp.int32(OUT_OF_LINEAR_RANGE), jnp.int32(NONFINITE)
-            )
+            return jnp.where(finite, jnp.int32(NO_LINEAR_BOUND), jnp.int32(NONFINITE))
         low, high = self.remainder.wavelength_domain_nm
         if self.wavelength_nodes_nm is None:
             inside = (low == high) & (wavelength == low)
@@ -239,16 +237,15 @@ class FocalResponse(eqx.Module):
 
         Returns:
             Int32 word per displacement, shape ``(...)``: NONFINITE where a
-            coefficient or the tolerance is not finite; else
-            OUT_OF_LINEAR_RANGE with no record, for a complex coefficient, or
+            coefficient or the tolerance is not finite; else NO_LINEAR_BOUND
+            with no record or with a record that is neither exact nor
+            bounded; else OUT_OF_LINEAR_RANGE for a complex coefficient or
             where the record's bound exceeds the tolerance; else zero.
         """
         eps = jnp.asarray(eps)
         finite = jnp.all(jnp.isfinite(eps), axis=-1)
         if self.remainder is None:
-            return jnp.where(
-                finite, jnp.int32(OUT_OF_LINEAR_RANGE), jnp.int32(NONFINITE)
-            )
+            return jnp.where(finite, jnp.int32(NO_LINEAR_BOUND), jnp.int32(NONFINITE))
         tolerance = 0 if self.tolerance is None else self.tolerance
         finite &= jnp.isfinite(tolerance)
         real = jnp.all(jnp.imag(eps) == 0, axis=-1) & (tolerance >= 0)
@@ -457,8 +454,9 @@ class AbstractSpeckleField(eqx.Module):
         implementations document their wavelength geometry and leading axes.
         The status word has one entry per leading index of the image. A
         model with a linear range sets OUT_OF_LINEAR_RANGE where a plane
-        leaves it; a model that is exact at every input, such as a replayed
-        table of images, sets zero. A consumer merges the word into the
+        leaves it, and a linear model with no bound sets NO_LINEAR_BOUND; a
+        model that is exact at every input, such as a replayed table of
+        images, sets zero. A consumer merges the word into the
         status of whatever it builds from the image.
 
         Args:
@@ -616,7 +614,7 @@ class LinearSpeckleField(AbstractSpeckleField):
         The status word, shape ``(*wavelength_shape, *time_shape)``, is the
         bitwise or of the response's ``wavelength_status`` at each wavelength
         and ``command_status`` at each time. A response with no remainder
-        record therefore reports OUT_OF_LINEAR_RANGE everywhere.
+        record therefore reports NO_LINEAR_BOUND everywhere.
 
         Args:
             wavelength_nm: Positive wavelength in nm, scalar or array, including (W, Q)

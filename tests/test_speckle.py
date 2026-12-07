@@ -652,11 +652,44 @@ class _HeldSpeckle(SinusoidalSpeckle):
         return jnp.broadcast_to(self.offset_nm, (*jnp.shape(elapsed_s), 2))
 
 
+def test_missing_record_sets_no_linear_bound(linear_speckle):
+    """Fails if a linear law without a bound reports a curable range exit.
+
+    A response with no record, or with a record that is neither exact nor
+    bounded, sets NO_LINEAR_BOUND on every wavelength and displacement, even
+    a zero one, and never OUT_OF_LINEAR_RANGE. A bounded record past its
+    tolerance, off its node, or given a complex coefficient sets
+    OUT_OF_LINEAR_RANGE and never NO_LINEAR_BOUND. Exact.
+    """
+    response = linear_speckle.response
+    eps = jnp.array([[0.0, 0.0], [1.0, 0.0]])
+    unbounded = replace(_bounded_record(), bounded=False)
+    for record in (None, unbounded):
+        open_law = replace(response, remainder=record, tolerance=0.006)
+        np.testing.assert_array_equal(
+            open_law.command_status(eps), [ox.NO_LINEAR_BOUND] * 2
+        )
+        if record is None:
+            np.testing.assert_array_equal(
+                open_law.wavelength_status(jnp.array([500.0, 600.0])),
+                [ox.NO_LINEAR_BOUND] * 2,
+            )
+    bounded = replace(response, remainder=_bounded_record(), tolerance=0.006)
+    out = ox.OUT_OF_LINEAR_RANGE
+    np.testing.assert_array_equal(bounded.command_status(eps), [0, out])
+    np.testing.assert_array_equal(
+        bounded.command_status(jnp.array([[0.0, 1e-3j]])), [out]
+    )
+    np.testing.assert_array_equal(
+        bounded.wavelength_status(jnp.array([500.0, 600.0])), [0, out]
+    )
+
+
 def test_realization_carries_the_linear_range_word(linear_speckle):
     """Fails if a realization omits, inverts or misplaces its linear-range word.
 
-    A response with no remainder record is unbounded, so every realization
-    reports OUT_OF_LINEAR_RANGE. With a bounded record (the bound is the
+    A response with no remainder record has no bound, so every realization
+    reports NO_LINEAR_BOUND. With a bounded record (the bound is the
     squared norm of the displacement: 0.0030 at 0.25 s, 0.0065 at 0.75 s and
     0.0054 at 1.25 s), a tolerance of 0.006 reports zero at 0.25 s on the
     record's node, and the range bit at 0.75 s or off the node, in a
@@ -672,7 +705,7 @@ def test_realization_carries_the_linear_range_word(linear_speckle):
     missing = field.realize(wavelength_nm=500.0, elapsed_s=times)
     assert isinstance(missing, ox.SpeckleRealization)
     assert missing.status.dtype == jnp.int32
-    np.testing.assert_array_equal(missing.status, [ox.OUT_OF_LINEAR_RANGE] * 2)
+    np.testing.assert_array_equal(missing.status, [ox.NO_LINEAR_BOUND] * 2)
 
     response = replace(field.response, remainder=_bounded_record(), tolerance=0.006)
     bounded = replace(field, response=response)
@@ -683,7 +716,7 @@ def test_realization_carries_the_linear_range_word(linear_speckle):
     np.testing.assert_array_equal(inside.status, [[0, out], [out, out], [out, out]])
     np.testing.assert_array_equal(inside.image.data[0], missing.image.data)
 
-    for nan_field, range_bit in ((field, out), (bounded, 0)):
+    for nan_field, range_bit in ((field, ox.NO_LINEAR_BOUND), (bounded, 0)):
         nan = replace(nan_field, offset_nm=jnp.array([jnp.nan, 0.0]))
         assert nan.realize(wavelength_nm=500.0).status == ox.NONFINITE | range_bit
     held = _HeldSpeckle(

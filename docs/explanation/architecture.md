@@ -681,7 +681,8 @@ status word per wavelength and time. The response's optional `remainder`,
 `tolerance`, `wavelength_nodes_nm` and `sampled_wavelength_nm` set the word:
 a plane is valid only where the record covers its wavelength and bounds the
 field error of its displacement within the tolerance. A response with no record
-is unbounded and reports `OUT_OF_LINEAR_RANGE`; a nonfinite input or pixel
+has no bound and reports `NO_LINEAR_BOUND`; a displacement or wavelength past a
+bound reports `OUT_OF_LINEAR_RANGE`; a nonfinite input or pixel
 reports `NONFINITE`. Wavelength and time arrays form an outer product; wavelength axes
 lead time axes, followed by `(y, x)`. A `(W, Q)` wavelength array has axes
 `("band", "quadrature")`. Native coordinates describe lambda/D at each node:

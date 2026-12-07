@@ -115,11 +115,16 @@ from optixstuff.spectral import Band, Quadrature, Reduction, Resolution
 from optixstuff.status import (
     HEAD_ACCURACY,
     INFEASIBLE_RATE,
+    LINEAR_BITS,
+    NO_LINEAR_BOUND,
     NONFINITE,
     OUT_OF_CALIBRATION_DOMAIN,
     OUT_OF_LINEAR_RANGE,
+    UNVERIFIED_BITS,
     apply_status,
     merge_status,
+    status_names,
+    status_ok,
 )
 from optixstuff.surface import AbstractSurface
 from optixstuff.zero_point import ReferenceAperture, ZeroPoint, check_zero_point
@@ -168,11 +173,13 @@ __all__ = [  # noqa: RUF022
     "IndexBasis",
     "Instrument",
     "LensletDisperser",
+    "LINEAR_BITS",
     "LinearRemainder",
     "LinearSpeckleField",
     "Measure",
     "MultiBandCoronagraph",
     "NONFINITE",
+    "NO_LINEAR_BOUND",
     "OUT_OF_CALIBRATION_DOMAIN",
     "OUT_OF_LINEAR_RANGE",
     "Observation",
@@ -205,6 +212,7 @@ __all__ = [  # noqa: RUF022
     "SpectralSampling",
     "Telescope",
     "TransmissiveElement",
+    "UNVERIFIED_BITS",
     "WarmEmission",
     "ZeroPoint",
     "__version__",
@@ -233,5 +241,7 @@ __all__ = [  # noqa: RUF022
     "snr",
     "stack_exposure_data",
     "stack_observations",
+    "status_names",
+    "status_ok",
     "tail_resolved",
 ]

@@ -14,6 +14,7 @@ from hwoutils.testing import ulps
 from scipy.stats import beta, chi2
 
 from optixstuff import (
+    NO_LINEAR_BOUND,
     NONFINITE,
     OUT_OF_LINEAR_RANGE,
     LinearRemainder,
@@ -390,8 +391,10 @@ def test_exact_requires_bounded_affine_command_law(
     np.testing.assert_array_equal(
         record.bound(eps), [0.0, 0.0] if exact else [np.inf, np.inf]
     )
-    assert OUT_OF_LINEAR_RANGE == 8
-    np.testing.assert_array_equal(record.status(eps, 0.0), [0, 0] if exact else [8, 8])
+    assert NO_LINEAR_BOUND == 32
+    np.testing.assert_array_equal(
+        record.status(eps, 0.0), [0, 0] if exact else [NO_LINEAR_BOUND] * 2
+    )
     assert record.out_of_range_probability(1.0, 1, 0.25) == (0.0 if exact else 1.0)
     assert record.probe_radii.shape == record.probe_errors.shape == (0, 0)
     assert record.suggested_radius == 0.0

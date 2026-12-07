@@ -23,6 +23,8 @@ import optixstuff as ox
 from optixstuff.status import (
     HEAD_ACCURACY,
     INFEASIBLE_RATE,
+    NO_LINEAR_BOUND,
+    NONFINITE,
     OUT_OF_CALIBRATION_DOMAIN,
     OUT_OF_LINEAR_RANGE,
 )
@@ -372,7 +374,14 @@ def test_h27_pedestal_invariance(cls):
     )
 
 
-BITS = (INFEASIBLE_RATE, HEAD_ACCURACY, OUT_OF_CALIBRATION_DOMAIN, OUT_OF_LINEAR_RANGE)
+BITS = (
+    INFEASIBLE_RATE,
+    HEAD_ACCURACY,
+    OUT_OF_CALIBRATION_DOMAIN,
+    OUT_OF_LINEAR_RANGE,
+    NONFINITE,
+    NO_LINEAR_BOUND,
+)
 
 
 def _rates_returning_functions():
@@ -434,9 +443,22 @@ def test_h32_status_propagates_through_every_rates_builder(simple_pupil):
     assert int(spectral(status=4, variance=spectral(status=8)).status) == 12
 
 
-@pytest.mark.parametrize("bit", BITS)
-def test_h33_any_upstream_bit_is_a_wall(bit):
-    """Each bit alone gives -inf with a zero, finite gradient."""
+@pytest.mark.parametrize("bit", (*BITS, 1 << 6))
+def test_score_wall_holds_for_every_bit(bit):
+    """Fails if any bit, fatal or unverified, named or not, scores a number.
+
+    The scores take no policy: each bit alone gives -inf from ``log_prob``
+    and every pixel of ``pixel_log_prob``, with a zero, finite gradient.
+    ``BITS`` must name every bit of the status module.
+    """
+    assert set(BITS) == {
+        value
+        for name, value in vars(ox.status).items()
+        if name.isupper()
+        and isinstance(value, int)
+        and value > 0
+        and value & (value - 1) == 0
+    }
     detector = make_detector(ox.PoissonDetector, (1, 1))
     plan = ox.FramePlan(1.0, 1)
     obs = bound(detector, [[[2.0]]], plan)
@@ -450,6 +472,7 @@ def test_h33_any_upstream_bit_is_a_wall(bit):
     )
     flagged = ox.Rates(BANDS, "electron", planet=base.planet, status=bit)
     assert float(detector.log_prob(obs, flagged)) == -np.inf
+    assert np.all(np.asarray(detector.pixel_log_prob(obs, flagged)) == -np.inf)
     grad = eqx.filter_grad(lambda r: detector.log_prob(obs, r))(flagged)
     assert np.all(np.isfinite(np.asarray(grad.planet)))
     assert np.all(np.asarray(grad.planet) == 0)
