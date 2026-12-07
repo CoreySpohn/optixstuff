@@ -7,11 +7,11 @@ a frame tag. The values were stored from optixstuff 4e97d1c, the commit before
 the tag, by running this file against that commit with
 ``OPTIXSTUFF_FRAME_REGEN=1``; the code under test never produced them.
 
-Bound. The Mac and the Linux runner both reproduce every key bit for bit (largest
-Linux difference 0 in both lanes, from the first CI run of this file). Four times
-zero is zero, which breaks on any library update that moves a last bit, so the
-bound is the larger of that and four rounding operations at the stored peak:
-``PeakUlps(4)``.
+Bound. The Mac reproduces every key bit for bit, in both lanes. On the Linux
+runner the float32 lane does too, and the float64 lane differs by 1.6 ulps at the
+peak of ``electrons/exozodi`` (0.404 of a four-ulp bound, first CI run of this
+file): the spectral integral rounds differently there. Four times the larger
+maximum gives ``PeakUlps(7)``.
 """
 
 from pathlib import Path
@@ -27,8 +27,8 @@ import optixstuff as ox
 
 STORED = Path(__file__).parent / "data" / "frame_default_stored.npz"
 REGEN = "OPTIXSTUFF_FRAME_REGEN"
-# tol: algorithm, max(4 x the Linux maximum of 0, 4 ulps); see the docstring
-BOUND = PeakUlps(4)
+# tol: algorithm, 4 x the Linux float64 maximum of 1.6 ulps; see the docstring
+BOUND = PeakUlps(7)
 SCORED = (ox.IdealDetector, ox.Detector, ox.GaussianDetector)
 
 
