@@ -13,7 +13,7 @@ from scipy.integrate import quad, quad_vec
 from scipy.special import i0e, i1e, ndtr
 from scipy.stats import binom
 from test_detector_head_support import bound, make_detector, rates
-from test_error_budget_registry import register
+from test_error_budget_registry import FRAME_RATES, register
 
 import optixstuff as ox
 
@@ -21,7 +21,6 @@ pytestmark = [
     pytest.mark.float64_only(reason="EMCCD likelihood uses float64"),
     vv.case("detector-readout", "code-verification"),
 ]
-FRAME_RATES = (0.01, 0.1, 1.0)
 FRAME_DECISIONS = {
     lam: register(f"H15-{lam}", tails=2, level=1e-4 / len(FRAME_RATES))
     for lam in FRAME_RATES

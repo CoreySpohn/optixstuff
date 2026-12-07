@@ -54,8 +54,10 @@ COVARIANCE_ENTRIES = [
     for i, j in zip(*np.triu_indices(2 if name in DISCRETE else 4), strict=True)
 ]
 COVARIANCE_DECISIONS = {
-    entry: register(f"H8 {entry}", level=2.5e-4 / len(COVARIANCE_ENTRIES), tails=2)
-    for entry in COVARIANCE_ENTRIES
+    (name, i, j): register(
+        f"H8 {name} {i} {j}", level=2.5e-4 / len(COVARIANCE_ENTRIES), tails=2
+    )
+    for name, i, j in COVARIANCE_ENTRIES
 }
 
 

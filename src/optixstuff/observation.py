@@ -28,6 +28,7 @@ class Observation(eqx.Module):
         observable: Static name of the stored quantity.
         variance_source: Static choice of detector or delivered variance.
         built_at: Static data, detector and optional zero-point stamps.
+        bands: Static commanded bands, in the order of the rate band axis.
     """
 
     observed: Array
@@ -37,6 +38,7 @@ class Observation(eqx.Module):
     observable: str = eqx.field(static=True)
     variance_source: Literal["model", "delivered"] = eqx.field(static=True)
     built_at: Stamps = eqx.field(static=True)
+    bands: tuple = eqx.field(static=True)
 
 
 def stack_observations(observations: Sequence[Observation]) -> Observation:
@@ -186,4 +188,5 @@ def _bind(detector, data, plan, variance_source, zero_point):
         detector.observable,
         variance_source,
         build_stamps(**facts),
+        tuple(data.exposure.bands),
     )

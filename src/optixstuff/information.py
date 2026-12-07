@@ -5,6 +5,15 @@ import jax.numpy as jnp
 from jaxtyping import Array
 
 
+def _weigh(weight, tangent):
+    """Multiply a tangent by a weight, with a zero weight discarding its pixel.
+
+    A discarded pixel carries a placeholder tangent that may be NaN or
+    infinite, and zero times either is NaN.
+    """
+    return jnp.where(weight != 0, weight * tangent, 0.0)
+
+
 class AbstractInformation(eqx.Module):
     """Expected information of one scoring law evaluated at a fixed base."""
 
@@ -78,12 +87,12 @@ class _DiagonalInformation(AbstractInformation):
         Returns:
             Mean component, stacked with the variance component when present.
         """
-        mean = self.mean_rate * d_rate
+        mean = _weigh(self.mean_rate, d_rate)
         if self.mean_offset is not None and d_offset is not None:
-            mean = mean + self.mean_offset * d_offset
+            mean = mean + _weigh(self.mean_offset, d_offset)
         if self.variance_rate is None:
             return mean
-        return jnp.stack((mean, self.variance_rate * d_rate))
+        return jnp.stack((mean, _weigh(self.variance_rate, d_rate)))
 
     def factor_transpose(self, vector) -> tuple[Array, Array]:
         """Pull factor cotangents back to rate and offset images.
@@ -95,12 +104,12 @@ class _DiagonalInformation(AbstractInformation):
             Rate and offset cotangents.
         """
         mean = vector if self.variance_rate is None else vector[0]
-        rate = self.mean_rate * mean
+        rate = _weigh(self.mean_rate, mean)
         if self.variance_rate is not None:
-            rate = rate + self.variance_rate * vector[1]
+            rate = rate + _weigh(self.variance_rate, vector[1])
         offset = (
             jnp.zeros_like(rate)
             if self.mean_offset is None
-            else self.mean_offset * mean
+            else _weigh(self.mean_offset, mean)
         )
         return rate, offset

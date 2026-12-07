@@ -316,10 +316,14 @@ def test_h21_status_vmap_lanes(cls):
     assert np.all(np.asarray(grads)[[0, 2]] != 0)
 
 
+RAMP_DEFERRED = "Slope variance and physical draws wait for RampDetector"
+
+
 @pytest.mark.parametrize("row", ["R1", "R2"])
-@pytest.mark.skip(reason="RampDetector deferred")
+@pytest.mark.xfail(strict=True, raises=NotImplementedError, reason=RAMP_DEFERRED)
 def test_deferred_ramp_detector(row):
     """Reserve the slope-variance and physical-draw checks."""
+    raise NotImplementedError(f"deferred: {RAMP_DEFERRED}")
 
 
 @FLOAT64
@@ -387,16 +391,32 @@ def test_h21_vmap_independently_bound_observations():
     np.testing.assert_array_max_ulp(mapped, expected, maxulp=4)
 
 
-@pytest.mark.skip(reason="Photomancy stage selection deferred")
+H20_DEFERRED = "Fit-stage selection waits for the downstream Photomancy fitting library"
+
+
+@pytest.mark.xfail(strict=True, raises=NotImplementedError, reason=H20_DEFERRED)
 def test_h20_stage_selection():
     """Reserve the stage selection check for the fit consumer."""
+    raise NotImplementedError(f"deferred: {H20_DEFERRED}")
 
 
-@pytest.mark.skip(reason="EMCCD flux coverage requires the photomancy ImageTerm")
+H22_DEFERRED = (
+    "Repeated-exposure flux coverage waits for the downstream Photomancy ImageTerm"
+)
+
+
+@pytest.mark.xfail(strict=True, raises=NotImplementedError, reason=H22_DEFERRED)
 def test_h22_emccd_flux_coverage():
     """Reserve repeated-exposure fitted flux coverage."""
+    raise NotImplementedError(f"deferred: {H22_DEFERRED}")
 
 
-@pytest.mark.skip(reason="Cross-library migration deferred")
+H24_DEFERRED = (
+    "Seven-library migration waits for consumers to adopt the new detector contract"
+)
+
+
+@pytest.mark.xfail(strict=True, raises=NotImplementedError, reason=H24_DEFERRED)
 def test_h24_detector_migration():
     """Reserve the seven-library migration check."""
+    raise NotImplementedError(f"deferred: {H24_DEFERRED}")

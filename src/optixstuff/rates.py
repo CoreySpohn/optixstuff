@@ -8,6 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_leaf, is_traced
 from hwoutils.numerics import COARSEST
+from hwoutils.precision import float_dtype
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
@@ -329,7 +330,7 @@ class Rates(eqx.Module):
         Raises:
             ValueError: If source components have incompatible axes.
         """
-        total, bad = _floored_total(self)
+        total, bad, _ = _floored_total(self)
         variance = self.variance
         if variance is not None:
             variance, bad_variance = variance.floor()
@@ -465,17 +466,52 @@ def floor_rate(rate: ArrayLike, scale: ArrayLike) -> tuple[Array, Array]:
     return jnp.where(rate < 0, jnp.zeros_like(rate), rate), bad
 
 
-def _floored_total(rates: Rates):
-    """Total rate floored at zero against its frame peak, and the flag beyond it.
+def _floored_total(rates: Rates, valid=None, dtype=None):
+    """Widened total rate floored at zero against its frame peak, with its flags.
 
-    The frame peak is the largest summed absolute component rate over the
-    spatial axes of each band; a read with no spatial axes is its own frame.
+    One assembly serves scoring, moments and sampling. Components are summed
+    in the lane precision, a total below ``-RATE_FLOOR_RTOL`` of the frame
+    peak (the largest summed absolute component rate over the spatial axes of
+    each band) or a non-finite sum is flagged and returned as zero, and a
+    smaller negative total is zero. A read with no spatial axes is its own
+    frame. ``valid`` zeroes the discarded pixels before the sum and the peak.
+
+    The sum runs in ``dtype``, by default the common floating type of the
+    components (integer components widen to the lane precision), so a
+    float32 forward model stays float32. Scoring passes the lane precision.
+
+    Args:
+        rates: Record whose components share the band-integrated axes.
+        valid: Optional boolean image selecting the pixels that count.
+        dtype: Floating type of the sum, or None for the components' own.
+
+    Returns:
+        Floored total, the flag for a rate beyond the floor or not finite, and
+        the unfloored total.
     """
-    total = rates.total()
-    magnitude = jnp.broadcast_to(
-        sum(jnp.abs(getattr(rates, name)) for name in rates.component_names()),
-        total.shape,
-    )
-    spatial = tuple(range(1, total.ndim))
+    if dtype is None:
+        dtype = jnp.result_type(*(getattr(rates, name) for name in _COMPONENTS))
+        if not jnp.issubdtype(dtype, jnp.inexact):
+            dtype = float_dtype()
+    shape = _component_shape(rates) if valid is None else valid.shape
+    ndim = len(shape)
+    components = []
+    for name in rates.component_names():
+        value = jnp.asarray(getattr(rates, name)).astype(dtype)
+        if value.ndim == 1 and ndim > 1:
+            value = value.reshape(value.shape + (1,) * (ndim - 1))
+        value = jnp.broadcast_to(value, shape)
+        components.append(
+            value if valid is None else jnp.where(valid, value, jnp.zeros_like(value))
+        )
+    total = sum(components)
+    magnitude = sum(jnp.abs(component) for component in components)
+    finite = jnp.isfinite(total) & jnp.isfinite(magnitude)
+    magnitude = jnp.where(finite, magnitude, jnp.zeros_like(magnitude))
+    spatial = tuple(range(1, ndim))
     scale = jnp.max(magnitude, axis=spatial, keepdims=True) if spatial else magnitude
-    return floor_rate(total, scale)
+    # The wall is judged in the lane precision: a float32 cast would let an
+    # overflowing or underflowing rate through.
+    safe = jnp.where(finite, total, jnp.zeros_like(total))
+    bad = (safe < -RATE_FLOOR_RTOL * scale) | ~finite
+    return jnp.where(safe < 0, jnp.zeros_like(safe), safe), bad, total
