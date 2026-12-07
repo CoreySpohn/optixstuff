@@ -18,8 +18,6 @@ from orbix.observatory import AbstractObserver
 from optixstuff.coronagraph import AbstractCoronagraph
 from optixstuff.detector import (
     AbstractDetector,
-    IdealDetector,
-    PoissonDetector,
     _align_band,
 )
 from optixstuff.discrepancy import PixelDiscrepancy
@@ -813,17 +811,9 @@ class SelectedInstrument(eqx.Module):
         return tuple(reads)
 
 
-def _is_count_law(detector: AbstractDetector) -> bool:
-    """Recognize electron-count and counted-frame detectors."""
-    return (
-        isinstance(detector, (IdealDetector, PoissonDetector))
-        or detector.observable == "counted frame"
-    )
-
-
 def _check_offset_law(detector: AbstractDetector) -> None:
     """Require a continuous detector law for electronic offsets."""
-    if _is_count_law(detector):
+    if detector.count_law:
         raise ValueError(f"pixel offset is unsupported for {type(detector).__name__}")
 
 

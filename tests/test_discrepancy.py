@@ -1114,6 +1114,38 @@ def test_offset_requires_continuous_law(precision, head, route):
 
 
 @vv.case("detector-readout", "code-verification")
+def test_h26_detector_frame_refuses_an_offset_on_every_count_law(precision):
+    """Fails if a head declaring count_law accepts an offset record in the frame.
+
+    The heads are read from the declaration, so a new count-law head is covered.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    heads = [
+        head
+        for head in (
+            ox.IdealDetector,
+            ox.PoissonDetector,
+            ox.EMCCDDetector,
+            ox.GaussianDetector,
+            ox.Detector,
+            ox.DeliveredVarianceDetector,
+        )
+        if head.count_law
+    ]
+    assert {head.__name__ for head in heads} == {
+        "IdealDetector",
+        "PoissonDetector",
+        "EMCCDDetector",
+    }
+    for head in heads:
+        selected = _selected(_record(precision, kind="offset"), head=head)
+        with pytest.raises(ValueError, match="offset"):
+            selected.detector_frame(_rates(precision))
+
+
+@vv.case("detector-readout", "code-verification")
 @pytest.mark.parametrize(
     "head", [ox.IdealDetector, ox.PoissonDetector, ox.EMCCDDetector]
 )

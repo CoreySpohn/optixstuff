@@ -162,6 +162,7 @@ __all__ = [  # noqa: RUF022
     "Measure",
     "MultiBandCoronagraph",
     "OUT_OF_CALIBRATION_DOMAIN",
+    "OUT_OF_LINEAR_RANGE",
     "Observation",
     "Observatory",
     "PerformanceCurves",
