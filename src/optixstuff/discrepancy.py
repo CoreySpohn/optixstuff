@@ -1,0 +1,756 @@
+"""Calibration domains and latent corrections with certified scope."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from operator import index
+from typing import TYPE_CHECKING, Literal, Protocol, final
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+from hwoutils.leaves import as_float_leaf, as_leaf, is_data, is_traced, require_range
+from hwoutils.precision import float_dtype
+from hwoutils.provenance import (
+    UNKNOWN,
+    StampMismatchError,
+    Stamps,
+    check_stamps,
+    stamp_tree,
+    stamp_value,
+)
+from jax.typing import ArrayLike
+from jaxtyping import Array
+from scipy.spatial import ConvexHull
+
+from optixstuff.grids import PixelGrid
+from optixstuff.observation import Observation
+from optixstuff.spectral import Band
+
+if TYPE_CHECKING:
+    from optixstuff.observatory import SelectedInstrument
+
+
+class CalibrationDomain(eqx.Module):
+    """A calibrated region in the affine span of the training conditions.
+
+    Attributes:
+        names: Coordinate names with units, in column order.
+        scale: Positive raw-unit scales, shape (d,).
+        origin: Raw-unit affine origin, shape (d,).
+        span: Orthonormal columns in scaled coordinates, shape (d, k).
+        normals: Facet normals in span coordinates, shape (f, k).
+        offsets: Inclusive facet bounds, including the margin, shape (f,).
+        off_span_tolerance: Scalar residual distance allowed in scaled units.
+        margin: Hull growth per coordinate in scaled units, shape (d,).
+        training_points: Training coordinates in raw units, shape (n, d).
+        zero_point: Digest defining any stellar-rate coordinate.
+    """
+
+    names: tuple[str, ...] = eqx.field(static=True, converter=tuple)
+    scale: Array = eqx.field(converter=as_float_leaf)
+    origin: Array = eqx.field(converter=as_float_leaf)
+    span: Array = eqx.field(converter=as_float_leaf)
+    normals: Array = eqx.field(converter=as_float_leaf)
+    offsets: Array = eqx.field(converter=as_float_leaf)
+    off_span_tolerance: Array = eqx.field(converter=as_float_leaf)
+    margin: Array = eqx.field(converter=as_float_leaf)
+    training_points: Array = eqx.field(converter=as_float_leaf)
+    zero_point: str = eqx.field(static=True, default="")
+
+    def __check_init__(self):
+        """Check compatible geometry, finite coordinates and calibration identity."""
+        d = len(self.names)
+        if any(name.startswith("log10_stellar_rate") for name in self.names):
+            if not self.zero_point:
+                raise ValueError("log10_stellar_rate coordinates require a zero_point")
+        if self.span.ndim != 2 or self.span.shape[0] != d or self.span.shape[1] > d:
+            raise ValueError("span must have shape (d, k) with k <= d")
+        if self.normals.ndim != 2 or self.normals.shape[1] != self.span.shape[1]:
+            raise ValueError("normals must have shape (f, k)")
+        if self.training_points.ndim != 2 or self.training_points.shape[1] != d:
+            raise ValueError("training_points must have shape (n, d)")
+        shapes = {
+            "scale": (d,),
+            "origin": (d,),
+            "offsets": self.normals.shape[:1],
+            "off_span_tolerance": (),
+            "margin": (d,),
+        }
+        for name, shape in shapes.items():
+            if getattr(self, name).shape != shape:
+                raise ValueError(f"{name} must have shape {shape}")
+        require_range("scale", self.scale, 0.0, open_low=True)
+        require_range("margin", self.margin, 0.0)
+        require_range("off_span_tolerance", self.off_span_tolerance, 0.0)
+        for name in ("origin", "span", "normals", "offsets", "training_points"):
+            require_range(name, getattr(self, name))
+
+    @classmethod
+    def from_points(
+        cls, points, *, names, scale, margin, off_span_tolerance, zero_point=""
+    ) -> "CalibrationDomain":
+        """Fit a margin-grown hull on the host in float64.
+
+        Args:
+            points: Training coordinates in raw units, shape (n, d), n >= 1.
+            names: Coordinate names with units, in column order.
+            scale: Positive raw-unit scale per coordinate, shape (d,).
+            margin: Growth per coordinate in scaled units, shape (d,).
+            off_span_tolerance: Distance limit and singular-value cutoff in
+                scaled units.
+            zero_point: Digest defining any stellar-rate coordinate.
+
+        Returns:
+            Domain at the active construction precision.
+
+        Raises:
+            ValueError: If inputs have invalid shapes or values, or a
+                stellar-rate coordinate lacks its zero point.
+        """
+        names = tuple(names)
+        points = _training_array(points, names)
+        if not len(points):
+            raise ValueError(
+                "a calibration domain requires at least one training point"
+            )
+        scale, tolerance = _domain_scales(scale, off_span_tolerance, len(names))
+        margin = np.asarray(margin, dtype=np.float64)
+        if margin.shape != scale.shape:
+            raise ValueError("margin must have one entry per coordinate")
+        require_range("margin", margin, 0.0)
+
+        origin, span, normals, offsets = _fit_hull(points, scale, tolerance)
+        # Preserve inclusive training faces after the geometry is narrowed.
+        dtype = float_dtype()
+        scaled = (points.astype(dtype) - origin.astype(dtype)) / scale.astype(dtype)
+        projected = (scaled @ span.astype(dtype)) @ normals.astype(dtype).T
+        offsets = np.maximum(offsets, projected.max(axis=0))
+        offsets = offsets + np.abs(normals @ span.T) @ margin
+        return cls(
+            names,
+            scale,
+            origin,
+            span,
+            normals,
+            offsets,
+            tolerance,
+            margin,
+            points,
+            zero_point=zero_point,
+        )
+
+    def contains(self, point: ArrayLike | Mapping[str, ArrayLike]) -> Array:
+        """Test membership, including the boundary, without host value checks.
+
+        Args:
+            point: Array with final axis d, or a coordinate mapping with
+                broadcastable values.
+
+        Returns:
+            Boolean membership for each point, over its leading axes.
+
+        Raises:
+            ValueError: If a named coordinate is missing or the array lacks
+                the required final axis.
+        """
+        if not self.names:
+            shape = () if isinstance(point, Mapping) else jnp.shape(point)[:-1]
+            return jnp.ones(shape, dtype=bool)
+        point = _point_array(point, self.names, xp=jnp)
+        return _contains_scaled(
+            (point - self.origin) / self.scale,
+            self.span,
+            self.normals,
+            self.offsets,
+            self.off_span_tolerance,
+            xp=jnp,
+        )
+
+    @property
+    def digest(self) -> str:
+        """Return the provenance digest of the geometry and coordinate metadata."""
+        return stamp_tree(self, label="calibration_domain")
+
+
+def _training_array(points, names):
+    """Read a finite host matrix with one column per coordinate."""
+    points = np.asarray(points, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1] != len(names):
+        raise ValueError("points must have shape (n, d), with d coordinate names")
+    require_range("points", points)
+    return points
+
+
+def _domain_scales(scale, tolerance, d):
+    """Read the coordinate scales and singular-value cutoff on the host."""
+    scale = np.asarray(scale, dtype=np.float64)
+    tolerance = np.asarray(tolerance, dtype=np.float64)
+    if scale.shape != (d,) or tolerance.shape != ():
+        raise ValueError(
+            "scale must have shape (d,) and off_span_tolerance must be scalar"
+        )
+    require_range("scale", scale, 0.0, open_low=True)
+    require_range("off_span_tolerance", tolerance, 0.0)
+    return scale, tolerance
+
+
+def _fit_hull(points, scale, tolerance):
+    """Build the affine span and its ungrown facet equations in float64."""
+    origin = points.mean(axis=0)
+    scaled = (points - origin) / scale
+    _, singular, directions = np.linalg.svd(scaled, full_matrices=False)
+    rank = min(np.count_nonzero(singular > tolerance), len(points) - 1)
+    span = directions[:rank].T
+    k = span.shape[1]
+    coords = scaled @ span
+    if k == 0:
+        normals, offsets = np.empty((0, 0)), np.empty((0,))
+    elif k == 1:
+        normals = np.array([[-1.0], [1.0]])
+        offsets = np.array([-coords.min(), coords.max()])
+    else:
+        equations = ConvexHull(coords).equations
+        normals, offsets = equations[:, :-1], -equations[:, -1]
+    return origin, span, normals, offsets
+
+
+def _point_array(point, names, *, xp):
+    """Align named coordinates or check the supplied final axis."""
+    if isinstance(point, Mapping):
+        missing = tuple(name for name in names if name not in point)
+        if missing:
+            raise ValueError(f"missing calibration conditions: {', '.join(missing)}")
+        values = xp.broadcast_arrays(*(xp.asarray(point[name]) for name in names))
+        return xp.stack(values, axis=-1)
+    point = xp.asarray(point)
+    if point.ndim == 0 or point.shape[-1] != len(names):
+        raise ValueError(f"point must have final axis of length {len(names)}")
+    return point
+
+
+def _contains_scaled(point, span, normals, offsets, tolerance, *, xp):
+    """Test the residual distance and the inclusive inequalities in the span."""
+    coords = point @ span
+    residual = point - coords @ span.T
+    near_span = xp.linalg.norm(residual, axis=-1) <= tolerance
+    within_facets = xp.all(coords @ normals.T <= offsets, axis=-1)
+    return xp.all(xp.isfinite(point), axis=-1) & near_span & within_facets
+
+
+def eligible_holdouts(points, *, names, scale, off_span_tolerance) -> tuple[bool, ...]:
+    """Find training points covered by the ungrown hull of their peers.
+
+    Args:
+        points: Training coordinates in raw units, shape (n, d).
+        names: Coordinate names with units, in column order.
+        scale: Positive raw-unit scale per coordinate, shape (d,).
+        off_span_tolerance: Scaled distance limit and singular-value cutoff.
+
+    Returns:
+        One eligibility flag per row, in input order. A fold needs at least
+        two other rows.
+
+    Raises:
+        ValueError: If the points, scales or tolerance have invalid shapes
+            or values.
+    """
+    names = tuple(names)
+    points = _training_array(points, names)
+    scale, tolerance = _domain_scales(scale, off_span_tolerance, len(names))
+    if len(points) < 3:
+        return (False,) * len(points)
+
+    eligible = []
+    for i, held_out in enumerate(points):
+        training = np.delete(points, i, axis=0)
+        origin, span, normals, offsets = _fit_hull(training, scale, tolerance)
+        inside = _contains_scaled(
+            (held_out - origin) / scale, span, normals, offsets, tolerance, xp=np
+        )
+        eligible.append(bool(inside))
+    return tuple(eligible)
+
+
+@jax.tree_util.register_static
+@dataclass(frozen=True)
+class EstimandResult:
+    """Certification outcome for one estimand.
+
+    Attributes:
+        kind: Point-source or disk estimand.
+        definition: Identifier of the estimand definition.
+        information_ratio: Information retained after calibration.
+        recovered_over_injected: Recovery ratio estimate, lower and upper bounds.
+        accepted: Whether the estimand meets the calibration criteria.
+    """
+
+    kind: Literal["point", "disk"]
+    definition: str
+    information_ratio: float
+    recovered_over_injected: tuple[float, float, float]
+    accepted: bool
+
+    def __post_init__(self):
+        """Validate the estimand kind and the three-part recovery interval."""
+        if self.kind not in ("point", "disk"):
+            raise ValueError("estimand kind must be 'point' or 'disk'")
+        if len(self.recovered_over_injected) != 3:
+            raise ValueError(
+                "recovered_over_injected must hold an estimate and two bounds"
+            )
+
+
+@jax.tree_util.register_static
+@dataclass(frozen=True)
+class Certificate:
+    """Immutable evidence and scope for a discrepancy record.
+
+    Attributes:
+        mode: Calibration mode. Hierarchical calibration is reserved.
+        trained_on: Identities of exposures used to train the record.
+        law: Bound detector class stamp.
+        masks: Digest of the wavelength-dependent scoring mask.
+        zero_point: Digest of the installed zero point.
+        forward: Build stamps of the forward model used for calibration.
+        record: Digest of the basis, prior mean and prior root.
+        footprint: Digest of the validated detector footprint.
+        folds: Eligible fold identifiers and their recorded metrics.
+        budgets: Information and bias budgets.
+        estimands: Outcomes for the tested estimands.
+        source_free: Source-free counts and diagnostic statistic.
+    """
+
+    mode: Literal["disjoint", "hierarchical"]
+    trained_on: tuple[str, ...]
+    law: str
+    masks: str
+    zero_point: str
+    forward: Stamps
+    record: str
+    footprint: str
+    folds: tuple[tuple[str, float], ...]
+    budgets: tuple[float, float]
+    estimands: tuple[EstimandResult, ...]
+    source_free: tuple[int, int, float]
+
+    def __post_init__(self):
+        """Validate the recorded calibration mode."""
+        if self.mode not in ("disjoint", "hierarchical"):
+            raise ValueError("certificate mode must be 'disjoint' or 'hierarchical'")
+
+
+class _EvaluatedBasis(Protocol):
+    @property
+    def size(self) -> int:
+        """Number of modes."""
+        ...
+
+    def evaluate(self, grid: PixelGrid) -> Array:
+        """Evaluate the individual modes.
+
+        Args:
+            grid: Pixel geometry for the correction.
+
+        Returns:
+            Mode images of shape (k, ny, nx).
+        """
+        ...
+
+
+@final
+class IndexBasis(eqx.Module):
+    """One mode per indexed pixel on a detector correction grid.
+
+    Attributes:
+        pixels: Unique integer row-column pairs, shape (k, 2).
+        values: Real mode amplitudes, shape (k,), one per indexed pixel.
+    """
+
+    pixels: Array
+    values: Array
+
+    def __init__(self, pixels: ArrayLike, values: ArrayLike | None = None):
+        """Build the indexed modes.
+
+        Args:
+            pixels: Row-column pairs on the correction grid.
+            values: Optional amplitude per mode. Defaults to unit amplitudes.
+        """
+        self.pixels = as_leaf(pixels)
+        self.values = (
+            jnp.ones(self.pixels.shape[:1], dtype=float_dtype())
+            if values is None
+            else as_float_leaf(values)
+        )
+
+    def __check_init__(self):
+        """Check mode dimensions, integer indices and finite amplitudes."""
+        if self.pixels.ndim != 2 or self.pixels.shape[1] != 2:
+            raise ValueError("pixels must have shape (k, 2)")
+        if not jnp.issubdtype(self.pixels.dtype, jnp.integer):
+            raise TypeError("pixels must have integer dtype")
+        if self.values.shape != (self.size,):
+            raise ValueError("values must have shape (k,)")
+        require_range("values", self.values)
+        if not is_traced(self.pixels):
+            pixels = np.asarray(self.pixels)
+            if np.unique(pixels, axis=0).shape[0] != self.size:
+                raise ValueError("pixels must be unique")
+
+    @property
+    def size(self) -> int:
+        """Number of indexed modes."""
+        return self.pixels.shape[0]
+
+    def evaluate(self, grid: PixelGrid) -> Array:
+        """Materialize the individual modes on a grid containing the pixels.
+
+        Args:
+            grid: Correction grid containing every indexed pixel.
+
+        Returns:
+            Mode images of shape (k, ny, nx).
+        """
+        rows, cols = self.pixels.T
+        modes = jnp.zeros((self.size, *grid.shape), dtype=self.values.dtype)
+        return modes.at[jnp.arange(self.size), rows, cols].set(self.values)
+
+
+class AbstractDiscrepancy(eqx.Module, strict=eqx.StrictConfig(force_abstract=True)):
+    """Shared interface for a latent correction to an optical or detector model.
+
+    Attributes:
+        frame: Coordinate frame of the correction grid.
+        basis: Dense basis images or a basis that evaluates them on the grid.
+        grid: Pixel geometry for the correction.
+        support: Correction support, shape (ny, nx) on the correction grid.
+        footprint: Validated pixels on the detector grid.
+        coefficients: Shared live latent coordinates, shape (k,).
+        prior_mean: Prior mean, shape (k,).
+        prior_root: Prior covariance root, shape (k, r).
+        domain: Calibrated exposure conditions.
+        certificate: Evidence for scientific use, when available.
+        built_at: Provenance stamps of the record's construction.
+    """
+
+    frame: eqx.AbstractVar[str]
+    basis: eqx.AbstractVar[Array | _EvaluatedBasis]
+    grid: eqx.AbstractVar[PixelGrid]
+    support: eqx.AbstractVar[Array]
+    footprint: eqx.AbstractVar[Array]
+    coefficients: eqx.AbstractVar[Array]
+    prior_mean: eqx.AbstractVar[Array]
+    prior_root: eqx.AbstractVar[Array]
+    domain: eqx.AbstractVar[CalibrationDomain]
+    certificate: eqx.AbstractVar[Certificate | None]
+    built_at: eqx.AbstractVar[Stamps]
+
+    @property
+    def digest(self) -> str:
+        """Digest the basis and prior, independent of the live coefficients."""
+        return stamp_tree(
+            (self.basis, self.prior_mean, self.prior_root), label="record"
+        )
+
+    @property
+    def map(self) -> Array:
+        """Evaluate the latent correction as an image on the record's grid."""
+        basis = self.basis
+        if isinstance(basis, IndexBasis):
+            rows, cols = basis.pixels.T
+            values = self.coefficients * basis.values
+            return (
+                jnp.zeros(self.grid.shape, dtype=values.dtype)
+                .at[rows, cols]
+                .add(values)
+            )
+        modes = basis if is_data(basis) else basis.evaluate(self.grid)
+        return jnp.tensordot(self.coefficients, modes, axes=1)
+
+
+def _as_basis(value):
+    """Keep a basis object intact and convert dense inputs to real leaves."""
+    if callable(getattr(value, "evaluate", None)) and hasattr(value, "size"):
+        return value
+    return as_float_leaf(value)
+
+
+def _as_bool_array(value):
+    """Store a mask as a strong boolean leaf."""
+    return jnp.asarray(value, dtype=bool)
+
+
+def _check_record(record):
+    """Validate the dimensions and support of a concrete discrepancy record."""
+    basis = record.basis
+    shape = record.grid.shape
+    dense = is_data(basis)
+    if dense and (basis.ndim != 3 or basis.shape[1:] != shape):
+        raise ValueError("basis must have shape (k, *grid.shape)")
+    k = basis.shape[0] if dense else index(basis.size)
+    if record.support.shape != shape:
+        raise ValueError("support must have shape grid.shape")
+    if record.footprint.ndim != 2:
+        raise ValueError("footprint must be a two-dimensional detector mask")
+    for name in ("coefficients", "prior_mean"):
+        if getattr(record, name).shape != (k,):
+            raise ValueError(f"{name} must have shape (k,)")
+    if record.prior_root.ndim != 2 or record.prior_root.shape[0] != k:
+        raise ValueError("prior_root must have shape (k, r)")
+    for name in ("coefficients", "prior_mean", "prior_root"):
+        require_range(name, getattr(record, name))
+    if isinstance(basis, IndexBasis):
+        _check_index_support(basis, shape, record.support)
+        return
+    modes = basis if dense else basis.evaluate(record.grid)
+    if modes.shape != (k, *shape):
+        raise ValueError("evaluated basis must have shape (k, *grid.shape)")
+    require_range("basis", modes)
+    if not (is_traced(modes) or is_traced(record.support)):
+        if np.any(np.asarray(modes)[:, ~np.asarray(record.support)] != 0):
+            raise ValueError("basis must be exactly zero outside support")
+
+
+def _check_index_support(basis, shape, support):
+    """Validate indexed pixels directly without materializing mode images."""
+    if is_traced(basis.pixels):
+        return
+    pixels = np.asarray(basis.pixels)
+    if np.any(pixels < 0) or np.any(pixels >= shape):
+        raise ValueError("indexed basis pixels must lie inside the grid")
+    if not is_traced(support) and not np.all(np.asarray(support)[tuple(pixels.T)]):
+        raise ValueError("indexed basis pixels must lie inside support")
+
+
+@final
+class FieldDiscrepancy(AbstractDiscrepancy, strict=True):
+    """Correction on a mask or downstream pupil in a named optical stage.
+
+    Attributes:
+        frame: Coordinate frame of the correction grid.
+        stage: Name of the optical stage being corrected.
+        law: Transmission or optical path difference correction.
+        basis: Dense basis images or a basis that evaluates them on the grid.
+        grid: Pixel geometry for the correction.
+        support: Correction support, shape (ny, nx) on the correction grid.
+        footprint: Validated pixels on the detector grid.
+        coefficients: Shared live latent coordinates, shape (k,).
+        prior_mean: Prior mean, shape (k,).
+        prior_root: Prior covariance root, shape (k, r).
+        domain: Calibrated exposure conditions.
+        certificate: Evidence for scientific use, when available.
+        built_at: Provenance stamps of the record's construction.
+    """
+
+    frame: Literal["mask", "post_mask_pupil"] = eqx.field(static=True)
+    stage: str = eqx.field(static=True)
+    law: Literal["transmission", "opd"] = eqx.field(static=True)
+    basis: Array | _EvaluatedBasis = eqx.field(converter=_as_basis)
+    grid: PixelGrid
+    support: Array = eqx.field(converter=_as_bool_array)
+    footprint: Array = eqx.field(converter=_as_bool_array)
+    coefficients: Array = eqx.field(converter=as_float_leaf)
+    prior_mean: Array = eqx.field(converter=as_float_leaf)
+    prior_root: Array = eqx.field(converter=as_float_leaf)
+    domain: CalibrationDomain
+    certificate: Certificate | None = eqx.field(static=True)
+    built_at: Stamps = eqx.field(static=True)
+
+    def __check_init__(self):
+        """Refuse corrections in frames owned by the estimand or wavefront."""
+        if self.frame == "sky":
+            raise ValueError("sky is the estimand's own frame")
+        if self.frame == "entrance_pupil":
+            raise ValueError(
+                "the entrance pupil is defined by the wavefront parameters"
+            )
+        if self.frame not in ("mask", "post_mask_pupil"):
+            raise ValueError("field frame must be 'mask' or 'post_mask_pupil'")
+        if self.law not in ("transmission", "opd"):
+            raise ValueError("field law must be 'transmission' or 'opd'")
+        if isinstance(self.basis, IndexBasis):
+            raise TypeError("IndexBasis is only supported by PixelDiscrepancy")
+        _check_record(self)
+
+
+def _pixel_origin(origin):
+    """Canonicalize the static detector row and column."""
+    return tuple(index(value) for value in origin)
+
+
+@final
+class PixelDiscrepancy(AbstractDiscrepancy, strict=True):
+    """Multiplicative response or electronic offset on detector pixels.
+
+    The response map is dimensionless. The offset map is in electron/s per
+    pixel. The detector row and column of the map's first pixel are origin_yx.
+
+    Attributes:
+        frame: Detector coordinate frame of the correction grid.
+        kind: Multiplicative response or additive electronic offset.
+        origin_yx: Detector row and column of grid pixel (0, 0).
+        basis: Dense, evaluated or indexed basis on the correction grid.
+        grid: Pixel geometry for the correction.
+        support: Correction support, shape (ny, nx) on the correction grid.
+        footprint: Validated pixels on the detector grid.
+        coefficients: Shared live latent coordinates, shape (k,).
+        prior_mean: Prior mean, shape (k,).
+        prior_root: Prior covariance root, shape (k, r).
+        domain: Calibrated exposure conditions.
+        certificate: Evidence for scientific use, when available.
+        built_at: Provenance stamps of the record's construction.
+    """
+
+    frame: Literal["detector"] = eqx.field(static=True)
+    kind: Literal["response", "offset"] = eqx.field(static=True)
+    origin_yx: tuple[int, int] = eqx.field(static=True, converter=_pixel_origin)
+    basis: Array | _EvaluatedBasis = eqx.field(converter=_as_basis)
+    grid: PixelGrid
+    support: Array = eqx.field(converter=_as_bool_array)
+    footprint: Array = eqx.field(converter=_as_bool_array)
+    coefficients: Array = eqx.field(converter=as_float_leaf)
+    prior_mean: Array = eqx.field(converter=as_float_leaf)
+    prior_root: Array = eqx.field(converter=as_float_leaf)
+    domain: CalibrationDomain
+    certificate: Certificate | None = eqx.field(static=True)
+    built_at: Stamps = eqx.field(static=True)
+
+    def __check_init__(self):
+        """Check the detector frame, correction kind and origin dimensions."""
+        if self.frame != "detector":
+            raise ValueError("pixel frame must be 'detector'")
+        if self.kind not in ("response", "offset"):
+            raise ValueError("pixel kind must be 'response' or 'offset'")
+        if len(self.origin_yx) != 2:
+            raise ValueError("origin_yx must contain a detector row and column")
+        _check_record(self)
+
+
+def _zero_point_label(record, selected, band):
+    """Check the recorded radiometric scale against the selected band."""
+    if band is None:
+        return "unverified:zero_point"
+    try:
+        current = stamp_tree(selected.zero_point(band), label="zero_point")
+    except ValueError:
+        return "unverified:zero_point"
+    if current == UNKNOWN:
+        return "unverified:zero_point"
+    if record.certificate.zero_point != current or (
+        record.domain.zero_point and record.domain.zero_point != current
+    ):
+        return "zero_point"
+    return None
+
+
+def _forward_label(expected, forward):
+    """Check all forward stamps through the provenance comparison API."""
+    if forward is None:
+        return "unverified:forward"
+    try:
+        missing = check_stamps(expected, forward, what="discrepancy forward model")
+    except StampMismatchError:
+        return "forward"
+    return "unverified:forward" if missing else None
+
+
+def _domain_label(domain, folds, conditions):
+    """Check interpolated coverage or the margin around each training point."""
+    if not domain.names:
+        return None
+    if conditions is None or any(name not in conditions for name in domain.names):
+        return "unverified:domain"
+    if folds:
+        inside = domain.contains(conditions)
+    else:
+        training = np.asarray(domain.training_points)
+        scale = np.asarray(domain.scale)
+        point = _point_array(conditions, domain.names, xp=np).astype(
+            np.result_type(training, scale), copy=False
+        )
+        distance = np.abs((training - point) / scale)
+        inside = np.any(np.all(distance <= np.asarray(domain.margin), axis=-1))
+    return None if bool(inside) else "domain"
+
+
+def check_discrepancy(
+    record: AbstractDiscrepancy,
+    selected: "SelectedInstrument",
+    observation: Observation,
+    estimands: tuple[tuple[str, str], ...],
+    *,
+    role: Literal["science", "training"] = "science",
+    band: Band | None = None,
+    forward: Stamps | None = None,
+    conditions: Mapping[str, float] | None = None,
+) -> tuple[str, ...]:
+    """Check whether a disjoint discrepancy certificate covers an exposure.
+
+    Args:
+        record: Correction whose certificate is to be checked.
+        selected: View that owns the radiometric calibration.
+        observation: Individual bound observation, before stacking, whose
+            scoring mask and exposure identity are used.
+        estimands: Requested (kind, definition) pairs.
+        role: Science requires every fact. Training returns the diagnostics.
+        band: Band for the selected zero point.
+        forward: Current forward-model stamps.
+        conditions: Exposure coordinates in raw units.
+
+    Returns:
+        Failed or unverifiable facts in training role, or an empty tuple
+        when all checks pass.
+
+    Raises:
+        ValueError: If the role is unknown, or science has any failing or
+            unverifiable fact.
+        NotImplementedError: If the certificate uses hierarchical calibration.
+    """
+    cert = record.certificate
+    if cert is not None and cert.mode == "hierarchical":
+        raise NotImplementedError("hierarchical calibration is reserved for future use")
+    if role not in ("science", "training"):
+        raise ValueError("role must be 'science' or 'training'")
+
+    if cert is None:
+        labels = ("no_certificate",)
+    else:
+        valid = observation.valid
+        scored = np.asarray(valid).any(axis=0)
+        footprint = np.asarray(record.footprint)
+        law = dict(observation.built_at).get("detector_class", UNKNOWN)
+        accepted = {
+            (item.kind, item.definition) for item in cert.estimands if item.accepted
+        }
+        labels = tuple(
+            label
+            for label in (
+                "scored_in_training"
+                if stamp_value(observation.built_at) in cert.trained_on
+                else None,
+                "record" if cert.record != record.digest else None,
+                "footprint"
+                if cert.footprint != stamp_value(record.footprint)
+                or scored.shape != footprint.shape
+                or np.any(scored & ~footprint)
+                else None,
+                "unverified:law"
+                if law == UNKNOWN
+                else ("law" if law != cert.law else None),
+                "masks" if cert.masks != stamp_value(valid) else None,
+                _zero_point_label(record, selected, band),
+                _forward_label(cert.forward, forward),
+                *(
+                    f"estimand:{kind}:{definition}"
+                    for kind, definition in estimands
+                    if (kind, definition) not in accepted
+                ),
+                _domain_label(record.domain, cert.folds, conditions),
+            )
+            if label is not None
+        )
+
+    if role == "science" and labels:
+        raise ValueError(f"discrepancy certificate failed: {', '.join(labels)}")
+    return labels

@@ -10,19 +10,28 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import arcsec2mas
 from hwoutils.provenance import build_stamps, compare_stamps
+from jax import lax
+from jax.typing import ArrayLike
 from jaxtyping import Array
 from orbix.observatory import AbstractObserver
 
 from optixstuff.coronagraph import AbstractCoronagraph
-from optixstuff.detector import AbstractDetector
+from optixstuff.detector import (
+    AbstractDetector,
+    IdealDetector,
+    PoissonDetector,
+    _align_band,
+)
+from optixstuff.discrepancy import PixelDiscrepancy
 from optixstuff.disperser import AbstractDisperser
 from optixstuff.exposure import Exposure, FramePlan, Pointing
 from optixstuff.instrument import Instrument, WarmEmission, train_throughput
 from optixstuff.optical_elements import AbstractOpticalElement, check_element_names
 from optixstuff.pupil import AbstractPupil, check_pupil_matches_frame
-from optixstuff.rates import Rates
+from optixstuff.rates import Rates, _component_shape
 from optixstuff.speckle import AbstractSpeckleField
 from optixstuff.spectral import Band
+from optixstuff.status import INFEASIBLE_RATE, OUT_OF_CALIBRATION_DOMAIN, merge_status
 from optixstuff.surface import AbstractSurface
 from optixstuff.zero_point import ZeroPoint
 
@@ -460,6 +469,7 @@ class SelectedInstrument(eqx.Module):
         *,
         band: Band,
         thermal_electrons: Array | float | None = None,
+        conditions: Mapping[str, ArrayLike] | None = None,
     ) -> Rates:
         """Apply the band calibration to the unweighted images of sky sources.
 
@@ -472,13 +482,15 @@ class SelectedInstrument(eqx.Module):
             thermal_electrons: Optional electron/s per pixel, scalar or
                 broadcastable to the output shape. For a thermal-only image,
                 the spatial shape is the detector shape.
+            conditions: Exposure coordinates for installed pixel records.
 
         Returns:
             Band-integrated electron/s in Rates with a leading band axis.
 
         Raises:
             ValueError: If calibration is missing, keys differ or are invalid,
-                or component shapes are incompatible with the calibration.
+                component shapes are incompatible, or the detector frame
+                rejects the rates or conditions.
         """
         keys = node_images.keys() | node_flux_density.keys()
         if "thermal" in keys:
@@ -511,22 +523,36 @@ class SelectedInstrument(eqx.Module):
             )
             thermal_electrons = jnp.broadcast_to(thermal_electrons, shape)
         return self.detector_frame(
-            Rates((band,), "electron", thermal=thermal_electrons, **components)
+            Rates((band,), "electron", thermal=thermal_electrons, **components),
+            conditions=conditions,
         )
 
-    def detector_frame(self, electron_rates: Rates, *, conditions=None) -> Rates:
-        """Accept band-integrated electrons from either calibration route.
+    def detector_frame(
+        self,
+        electron_rates: Rates,
+        *,
+        conditions: Mapping[str, ArrayLike] | None = None,
+    ) -> Rates:
+        """Apply installed pixel responses to band-integrated electron rates.
 
         Args:
             electron_rates: Band-integrated Rates in electron/s.
-            conditions: Optional detector response conditions, currently unsupported.
+            conditions: Exposure coordinates in raw units, one scalar per
+                coordinate in the installed pixel record domains.
 
         Returns:
-            The supplied electron rates.
+            Electron rates with the total detector gain applied to each source.
+            The trial word merges mean and variance status, both kinds of
+            pixel record domain and any non-positive pixel gain.
 
         Raises:
-            ValueError: If the input is not band-integrated electron rates.
-            NotImplementedError: If detector response conditions are specified.
+            ValueError: If the input is not band-integrated electron rates, a
+                pixel record does not fit, required conditions are missing,
+                a response is applied to incompatible rate geometry, or an
+                offset is installed with a count-law detector.
+            NotImplementedError: If responses would need to transform a
+                variance rate record, or conditions use an unsupported type
+                with no installed pixel records.
         """
         if (
             not isinstance(electron_rates, Rates)
@@ -537,9 +563,110 @@ class SelectedInstrument(eqx.Module):
                 "detector_frame requires band-integrated electron Rates; "
                 "the photon route must go through detector.electrons first"
             )
-        if conditions is not None:
-            raise NotImplementedError("no detector response records are installed yet")
-        return electron_rates
+        records = tuple(
+            record
+            for record in self.instrument.discrepancies
+            if isinstance(record, PixelDiscrepancy)
+        )
+        variance = electron_rates.variance
+        if not records:
+            if conditions is not None and not isinstance(conditions, Mapping):
+                raise NotImplementedError("conditions must be a coordinate mapping")
+            if variance is None:
+                return electron_rates
+        elif conditions is not None and not isinstance(conditions, Mapping):
+            raise ValueError("conditions must be a coordinate mapping")
+
+        detector = self.detector
+        if any(record.kind == "offset" for record in records):
+            _check_offset_law(detector)
+        shape = detector.shape
+        status = electron_rates.status
+        if variance is not None:
+            status = merge_status(status, variance.status)
+        gain = None
+        for record in records:
+            _check_pixel_placement(record, shape)
+            if record.domain.names:
+                if conditions is None:
+                    raise ValueError(
+                        "conditions are required for named calibration domains"
+                    )
+                inside = record.domain.contains(conditions)
+                if inside.shape != ():
+                    raise ValueError("conditions must describe one exposure")
+                status = merge_status(
+                    status, jnp.where(inside, 0, OUT_OF_CALIBRATION_DOMAIN)
+                )
+            if record.kind == "response":
+                if variance is not None:
+                    raise NotImplementedError(
+                        "pixel responses with variance rates are unsupported"
+                    )
+                local = 1 + record.map
+                status = merge_status(
+                    status, jnp.where(jnp.any(local <= 0), INFEASIBLE_RATE, 0)
+                )
+                placed = lax.dynamic_update_slice(
+                    jnp.ones(shape, dtype=local.dtype), local, record.origin_yx
+                )
+                gain = placed if gain is None else gain * placed
+
+        if gain is None:
+            return eqx.tree_at(lambda rates: rates.status, electron_rates, status)
+        if electron_rates.n_pix is not None:
+            raise ValueError("pixel responses require per-pixel rates")
+        spatial = _component_shape(electron_rates)[1:]
+        if spatial and (
+            len(spatial) != len(shape)
+            or any(
+                size not in (1, limit)
+                for size, limit in zip(spatial, shape, strict=True)
+            )
+        ):
+            raise ValueError("rate spatial axes must match the detector shape")
+        gain = jnp.broadcast_to(gain, (len(electron_rates.bands), *shape))
+        names = electron_rates.component_names()
+        components = tuple(
+            _align_band(getattr(electron_rates, name), gain.ndim) * gain
+            for name in names
+        )
+        return eqx.tree_at(
+            lambda rates: (rates.status, *(getattr(rates, name) for name in names)),
+            electron_rates,
+            (status, *components),
+        )
+
+    def detector_offset(
+        self, *, conditions: Mapping[str, ArrayLike] | None = None
+    ) -> Array | None:
+        """Sum the installed electronic offset maps on detector pixels.
+
+        Args:
+            conditions: Exposure coordinates accepted by detector_frame, which
+                handles the domain status for the same trial.
+
+        Returns:
+            Offset in electron/s per pixel, or None when no offsets are installed.
+            Detector scoring accepts an offset in its observable unit.
+
+        Raises:
+            ValueError: If an offset record does not fit the detector or the
+                detector uses a count law.
+        """
+        offset = None
+        for record in self.instrument.discrepancies:
+            if isinstance(record, PixelDiscrepancy) and record.kind == "offset":
+                detector = self.detector
+                _check_offset_law(detector)
+                shape = detector.shape
+                _check_pixel_placement(record, shape)
+                local = record.map
+                placed = lax.dynamic_update_slice(
+                    jnp.zeros(shape, dtype=local.dtype), local, record.origin_yx
+                )
+                offset = placed if offset is None else offset + placed
+        return offset
 
     @property
     def pupil_match(self) -> str:
@@ -670,7 +797,7 @@ class SelectedInstrument(eqx.Module):
         configuration lacks forms no dispersed image and reads nothing; the
         other optional parts are listed even when empty, because setting one
         later changes the image. An unset telescope surface is not listed either.
-        Zero points calibrate electron rates after the node images are produced.
+        Zero points and discrepancy records act after node image formation.
 
         Returns:
             Paths from the observatory, in name-key form, in field order:
@@ -681,9 +808,36 @@ class SelectedInstrument(eqx.Module):
         reads += [
             f"{self.owner_path()}.{name}"
             for name in _read_fields(self.instrument)
-            if name not in ("coronagraph", "zero_points")
+            if name not in ("coronagraph", "zero_points", "discrepancies")
         ]
         return tuple(reads)
+
+
+def _is_count_law(detector: AbstractDetector) -> bool:
+    """Recognize electron-count and counted-frame detectors."""
+    return (
+        isinstance(detector, (IdealDetector, PoissonDetector))
+        or detector.observable == "counted frame"
+    )
+
+
+def _check_offset_law(detector: AbstractDetector) -> None:
+    """Require a continuous detector law for electronic offsets."""
+    if _is_count_law(detector):
+        raise ValueError(f"pixel offset is unsupported for {type(detector).__name__}")
+
+
+def _check_pixel_placement(record: PixelDiscrepancy, shape: tuple[int, int]) -> None:
+    """Refuse a correction grid that extends beyond the detector bounds."""
+    if any(
+        start < 0 or start + size > limit
+        for start, size, limit in zip(
+            record.origin_yx, record.grid.shape, shape, strict=True
+        )
+    ):
+        raise ValueError(
+            "pixel discrepancy grid does not fit the detector at origin_yx"
+        )
 
 
 def _read_fields(module) -> tuple[str, ...]:
