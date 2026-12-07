@@ -9,7 +9,7 @@ import functools
 import math
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from operator import index
 from typing import NamedTuple
 
@@ -1890,6 +1890,27 @@ def _axis_overlaps(n_source, n_target, source_center, target_center, step):
     )
 
 
+def _axis_overlaps_traced(
+    n_source, n_target, source_center, target_center, step, shift, dtype
+):
+    """Traced twin of ``_axis_overlaps`` for a target center moved by ``shift``.
+
+    The host part of the edges is formed in binary64 and only the shift term is
+    traced, so a zero shift reproduces the host weights to rounding. The weights
+    are built in at least float32.
+    """
+    work = jnp.promote_types(dtype, jnp.float32)
+    base = (np.arange(n_target + 1) - 0.5 - target_center) * step + source_center
+    edges = jnp.asarray(base, dtype=work) - jnp.asarray(shift, dtype=work) * step
+    left = jnp.minimum(edges[1:], edges[:-1])
+    right = jnp.maximum(edges[1:], edges[:-1])
+    src = jnp.arange(n_source, dtype=work)
+    return jnp.maximum(
+        0,
+        jnp.minimum(right[:, None], src + 0.5) - jnp.maximum(left[:, None], src - 0.5),
+    )
+
+
 @jax.tree_util.register_dataclass
 @dataclass(frozen=True, eq=False)
 class CellOverlap:
@@ -1922,7 +1943,11 @@ class CellOverlap:
 
 
 def footprint_overlap(
-    source: PixelGrid, cells: Sequence[PixelGrid] | PixelGrid, *, dtype=None
+    source: PixelGrid,
+    cells: Sequence[PixelGrid] | PixelGrid,
+    *,
+    dtype=None,
+    center_shift=None,
 ) -> CellOverlap:
     """Compute exact overlaps on the host for static grids in a common frame.
 
@@ -1933,15 +1958,58 @@ def footprint_overlap(
     JAX arrays of the requested working dtype. An overlap built in float32
     keeps its float32 weight accuracy when used with a float64 image.
 
+    ``center_shift`` moves the target grid's center by ``(dy, dx)`` target
+    pixels. A concrete shift is applied to the host grid before any geometry
+    is built, so the result is the one a shifted grid would give. A traced
+    shift (a ``jit`` or ``grad`` input) builds the overlap with jnp for one
+    target grid whose map to the source is diagonal (axis-aligned, same
+    orientation): the result carries traced ``axes`` weights that are
+    piecewise linear in the shift, and is for use inside that transformation.
+    The weights are formed in at least float32. Where a target edge meets a
+    source pixel edge the weight has a kink; autodiff takes the midpoint
+    subgradient there, so a fit should not sit exactly on one. A rotated or
+    sheared map, or a sequence of grids, needs host geometry and raises
+    ``ValueError`` for a traced shift.
+
     Args:
         source: Source grid.
         cells: Target grid, or a sequence of grids whose cells are concatenated.
         dtype: Dtype for the stored weights. Defaults to construction precision.
+        center_shift: Optional ``(dy, dx)`` displacement of the target center, in
+            target pixels, concrete or traced.
 
     Returns:
         The reusable overlap operator.
+
+    Raises:
+        ValueError: A traced ``center_shift`` with a sequence of grids or a
+            non-diagonal map, or a shift that is not a pair of finite numbers.
     """
     dtype = float_dtype() if dtype is None else dtype
+    traced_shift = None
+    if center_shift is not None:
+        if holds_tracer(center_shift):
+            traced_shift = jnp.asarray(center_shift)
+            if traced_shift.shape != (2,):
+                raise ValueError("center_shift must be a pair (dy, dx)")
+            if not isinstance(cells, PixelGrid) and len(tuple(cells)) != 1:
+                raise ValueError(
+                    "a traced center_shift needs one target grid, not a sequence"
+                )
+        else:
+            shift = np.asarray(center_shift, dtype=np.float64)
+            if shift.shape != (2,) or not np.all(np.isfinite(shift)):
+                raise ValueError("center_shift must be a pair of finite numbers")
+            dy, dx = map(float, shift)
+            if isinstance(cells, PixelGrid):
+                cells = replace(
+                    cells, center_x=cells.center_x + dx, center_y=cells.center_y + dy
+                )
+            else:
+                cells = tuple(
+                    replace(c, center_x=c.center_x + dx, center_y=c.center_y + dy)
+                    for c in cells
+                )
     flat = not isinstance(cells, PixelGrid)
     targets = tuple(cells) if flat else (cells,)
     shape = (sum(math.prod(t.shape) for t in targets), math.prod(source.shape))
@@ -1950,7 +2018,7 @@ def footprint_overlap(
     rows, cols, fractions = [], [], []
     for grid in targets:
         mapping = _pixel_map(source, grid)
-        if target is not None:
+        if target is not None and traced_shift is None:
             # Compare stored bases directly. Recovering the integer ratio by
             # division can miss exact block alignment at decimal plate scales.
             by, bx = (n // m for n, m in zip(source.shape, grid.shape, strict=True))
@@ -1964,6 +2032,33 @@ def footprint_overlap(
                 return CellOverlap(source, target, shape, flat, blocks=(by, bx))
         if mapping[0, 1] == 0 and mapping[1, 0] == 0:
             sx, sy = np.diag(mapping)
+            if traced_shift is not None:
+                return CellOverlap(
+                    source,
+                    target,
+                    shape,
+                    flat,
+                    axes=(
+                        _axis_overlaps_traced(
+                            source.shape[0],
+                            grid.shape[0],
+                            source.center_y,
+                            grid.center_y,
+                            sy,
+                            traced_shift[0],
+                            dtype,
+                        ),
+                        _axis_overlaps_traced(
+                            source.shape[1],
+                            grid.shape[1],
+                            source.center_x,
+                            grid.center_x,
+                            sx,
+                            traced_shift[1],
+                            dtype,
+                        ),
+                    ),
+                )
             wx = _axis_overlaps(
                 source.shape[1], grid.shape[1], source.center_x, grid.center_x, sx
             )
@@ -1984,6 +2079,11 @@ def footprint_overlap(
             rows.extend((offset + ty[:, None] * grid.shape[1] + tx).ravel())
             cols.extend((y[:, None] * source.shape[1] + x).ravel())
             fractions.extend((wy[ty, y, None] * wx[tx, x]).ravel())
+        elif traced_shift is not None:
+            raise ValueError(
+                "a traced center_shift needs an axis-aligned map between the "
+                "grids; rotated or sheared grids use host geometry"
+            )
         else:
             for row, col, area in _polygon_overlaps(source, grid, mapping):
                 rows.append(offset + row)
