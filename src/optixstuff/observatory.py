@@ -562,7 +562,10 @@ class SelectedInstrument(eqx.Module):
             Gain-scaled and coupled electron rates for each source.
             The trial word merges mean and variance status, both kinds of
             pixel record domain, invalid gains, nonfinite variance and nonfinite or
-            negative coupled values.
+            negative coupled values. Delivered variance receives the squared gain and
+            the squared taps of the pixel response, which give the exact marginal
+            variance for independent input pixels. The neighbour correlation that the
+            coupling creates is not represented.
 
         Raises:
             ValueError: If the input is not band-integrated electron rates, a
