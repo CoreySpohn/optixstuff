@@ -214,7 +214,8 @@ def _scores(detector, obs, rate, samples):
     def score(image, offset, draw):
         y = eqx.tree_at(lambda x: x.observed, obs, draw.astype(image.dtype))
         r = eqx.tree_at(lambda x: x.planet, rate, image)
-        return detector.log_prob(y, r, offset=offset)
+        # A count law has no free offset: its score is flat in it.
+        return detector.log_prob(y, r, offset=None if detector.count_law else offset)
 
     return jax.vmap(jax.grad(score, argnums=(0, 1)), in_axes=(None, None, 0))(
         rate.planet, jnp.zeros_like(rate.planet), samples
@@ -229,6 +230,10 @@ def _information_matrix(detector, obs, rate):
 
     def column(vector):
         d_rate, d_offset = vector.reshape(2, *shape)
+        if detector.count_law:
+            # No offset block: the offset rows and columns are zero.
+            rate_part, _ = info.product(d_rate)
+            return jnp.stack((rate_part, jnp.zeros_like(rate_part))).ravel()
         return jnp.stack(info.product(d_rate, d_offset)).ravel()
 
     return jax.vmap(column)(basis).T

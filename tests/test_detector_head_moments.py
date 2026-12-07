@@ -249,7 +249,7 @@ def test_h2_physical_draw_moments(name, fields, record_property):
             cumulant = _fourth_cumulant(name, hardware, shot_mean)
             for offset in OFFSETS:
                 key, subkey = jax.random.split(key)
-                electronic = None if offset is None else jnp.asarray(offset)
+                electronic = offset  # a Python float stays concrete for count laws
                 moments = detector.mean_and_variance(
                     rate, plan, offset=electronic, variance=delivered
                 )
