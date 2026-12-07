@@ -112,6 +112,8 @@ def _supported(rates, shape):
 
 def _statistics(rates, detector, frame_time_s, post_processing):
     """Return planet electrons/s, variance per live second and squared floor."""
+    if not detector.aperture_reducible:
+        raise ValueError(f"{type(detector).__name__} is not aperture_reducible")
     electrons = detector.electrons(rates) if rates.carrier == "photon" else rates
     frame_time_s = jnp.asarray(frame_time_s)
     # An undefined cadence (NaN, infinite or not positive) gives NaN statistics,
@@ -134,7 +136,8 @@ def _statistics(rates, detector, frame_time_s, post_processing):
         + (exozodi * _like(electrons.exozodi, b.shape)) ** 2
     )
     shot = electrons if electrons.variance is None else electrons.variance
-    planet_variance = detector.excess_noise_factor_sq * _like(shot.planet, b.shape)
+    excess_noise_factor_sq = detector.excess_noise_factor_sq
+    planet_variance = excess_noise_factor_sq * _like(shot.planet, b.shape)
     # m = 1 adds exactly zero, leaving the detector variance unchanged.
     factor = _per_band(post_processing.background_variance_factor, b.ndim)
     b = b + (factor - 1.0) * (b - planet_variance)

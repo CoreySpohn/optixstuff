@@ -8,7 +8,15 @@ import numpy as np
 import pytest
 from hwoutils.precision import PrecisionError
 
-from optixstuff import Band, Detector, FramePlan, Quadrature, Rates
+from optixstuff import (
+    Band,
+    Detector,
+    FramePlan,
+    IdealDetector,
+    Observation,
+    Quadrature,
+    Rates,
+)
 
 
 @vv.case("detector-readout", "code-verification")
@@ -22,8 +30,19 @@ def test_statistics_require_band_integration(precision):
     rates = Rates(quad, "electron", planet=jnp.ones((1, 2)))
     detector = Detector(pixel_scale_arcsec=0.01, shape=(1, 1))
     plan = FramePlan(1.0, 1.0)
+    observed = jnp.ones((1, 1, 1))
+    observation = Observation(
+        observed,
+        jnp.ones_like(observed, dtype=bool),
+        None,
+        plan,
+        "electron",
+        "model",
+        (),
+        quad.bands,
+    )
     for evaluate in (
-        lambda r: detector.log_prob(0, r, plan),
+        lambda r: detector.log_prob(observation, r),
         lambda r: detector.draw(jax.random.key(0), r, plan),
         lambda r: detector.mean_and_variance(r, plan),
         lambda r: detector.fisher_root(r, plan),
@@ -33,15 +52,19 @@ def test_statistics_require_band_integration(precision):
     # Unit errors take precedence even when a replaced leaf would fail flooring.
     malformed = eqx.tree_at(lambda r: r.thermal, rates, jnp.ones(3))
     with pytest.raises(ValueError, match="band-integrat"):
-        detector.log_prob(0, malformed, plan)
+        detector.log_prob(observation, malformed)
     if precision == np.float32:
         with pytest.raises(PrecisionError, match="log density"):
-            detector.log_prob(1, rates.integrate(), plan)
+            detector.log_prob(observation, rates.integrate())
         return
-    score = detector.log_prob(1, rates.integrate(), plan)
-    assert score.shape == (1,) and np.isfinite(score).all()
+    score = detector.log_prob(observation, rates.integrate())
+    assert score.shape == () and np.isfinite(score)
+    ideal = IdealDetector(pixel_scale_arcsec=0.01, shape=(1, 1))
     zero = Rates(quad.bands, "electron")
-    np.testing.assert_array_equal(detector.log_prob(0, zero, plan), [0.0])
+    empty_counts = eqx.tree_at(
+        lambda obs: obs.observed, observation, jnp.zeros_like(observed)
+    )
+    np.testing.assert_array_equal(ideal.log_prob(empty_counts, zero), 0.0)
 
 
 @vv.case("detector-readout", "code-verification")

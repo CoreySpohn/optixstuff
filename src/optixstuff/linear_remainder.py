@@ -14,9 +14,7 @@ from jax.typing import ArrayLike
 from jaxtyping import Array
 from scipy.stats import beta
 
-OUT_OF_LINEAR_RANGE = 8
-"""Linear-range bit of the trial status word (1: infeasible rate, 2: head
-accuracy, 4: calibration domain)."""
+from optixstuff.status import OUT_OF_LINEAR_RANGE
 
 
 def _sqrt_at_zero(squared):

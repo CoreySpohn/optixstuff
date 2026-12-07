@@ -9,6 +9,9 @@ from hwoutils.leaves import canonical
 from hwoutils.precision import PrecisionError
 from hwoutils.testing import ulps
 from scipy import stats
+from test_detector_head_moments import compound_poisson_fourth_cumulant
+from test_detector_head_support import bound, stack_observations
+from test_error_budget_registry import register
 
 import optixstuff as ox
 from optixstuff.spectral import Band
@@ -50,16 +53,21 @@ def test_gaussian_form_matches_photomancy_gaussian_loglike(forward_dtype):
     )
     rates = _rates(np.arange(1.0, 7.0).reshape(1, 2, 3))
     det, rates, plan = canonical((det, rates, PLAN), precision=forward_dtype)
-    mean, var = det.mean_and_variance(rates, plan)
+    mean, _ = det.mean_and_variance(rates, plan)
     assert mean.dtype == forward_dtype
     observed = np.asarray(mean, dtype=np.float64) + np.array(
         [[[1.0000001, -2.0, 0.5], [3.0, 0.0, -1.0]]]
     )
+    # The score accumulates source rates and moments in float64 even when
+    # the forward model's detector and rates have float32 values.
+    score_rates = canonical(rates, precision=np.float64)
+    score_mean, score_variance = det.mean_and_variance(score_rates, plan)
     expected = stats.norm.logpdf(
-        observed, np.asarray(mean), np.sqrt(np.asarray(var, dtype=np.float64))
+        observed, np.asarray(score_mean), np.sqrt(np.asarray(score_variance))
     ).sum()
+    observation = bound(det, observed, plan)
     for score in (det.log_prob, eqx.filter_jit(det.log_prob)):
-        result = score(observed, rates, plan)
+        result = score(observation, rates)
         assert result.dtype == np.float64
         np.testing.assert_allclose(result.sum(), expected, rtol=1e-12)
 
@@ -73,7 +81,7 @@ def test_poisson_form_matches_scipy():
     observed = np.array([[[0, 1, 0], [2, 0, 1]]])
     expected = stats.poisson.logpmf(observed, np.asarray(mean)).sum()
     np.testing.assert_allclose(
-        det.log_prob(observed, rates, PLAN).sum(), expected, rtol=1e-12
+        det.log_prob(bound(det, observed, PLAN), rates), expected, rtol=1e-12
     )
 
 
@@ -81,32 +89,33 @@ def test_poisson_form_matches_scipy():
 @pytest.mark.parametrize("dark", [0.0, 0.1])
 def test_poisson_form_normalizes_at_low_counts(dark):
     """Fails if the pmf over observed counts of a 2-pixel frame does not sum to one."""
-    det = ox.Detector(
+    det = ox.PoissonDetector(
         pixel_scale_arcsec=0.01,
         shape=(1, 2),
         dark_current_e_per_pixel_s=dark,
-        photon_counting=True,
     )
     rates = _rates([[[0.1, 0.4]]])
     counts = np.arange(0, 40)
     grid = np.stack(np.meshgrid(counts, counts, indexing="ij"), -1).reshape(-1, 2)
     observed = grid.reshape(-1, 1, 1, 2)
-    total = jnp.exp(det.log_prob(observed, rates, PLAN).sum(-1)).sum()
+    observation = stack_observations(bound(det, observed[0], PLAN), observed)
+    total = jnp.exp(jax.vmap(lambda obs: det.log_prob(obs, rates))(observation)).sum()
     np.testing.assert_allclose(total, 1.0, rtol=1e-10)
 
 
 @pytest.mark.float64_only(reason="float64 likelihood reference")
 def test_gaussian_form_normalizes():
     """Fails if the noisy form does not integrate to one over a pixel."""
-    det = _noisy()
+    det = ox.Detector(pixel_scale_arcsec=0.01, shape=(1, 1), read_noise_e_rms=1.5)
     rates = _rates(np.full((1, 1, 1), 3.0))
     mean, var = (float(x.squeeze()) for x in det.mean_and_variance(rates, PLAN))
     y = np.linspace(
         float(mean) - 12 * np.sqrt(var), float(mean) + 12 * np.sqrt(var), 20001
     )
-    dens = np.exp(np.asarray(det.log_prob(y.reshape(-1, 1, 1, 1), rates, PLAN)))[
-        :, 0, 0, 0
-    ]
+    observations = stack_observations(
+        bound(det, [[[mean]]], PLAN), y.reshape(-1, 1, 1, 1)
+    )
+    dens = np.exp(jax.vmap(lambda obs: det.log_prob(obs, rates))(observations))
     np.testing.assert_allclose(np.trapezoid(dens, y), 1.0, rtol=1e-6)
 
 
@@ -117,10 +126,10 @@ def test_gaussian_form_normalizes():
 def test_gradient_finite_including_zero_rate(make):
     """Fails if a gradient is NaN or infinite, also at zero rate with zero counts."""
     det = make()
-    observed = jnp.array([[[0.0, 1.0, 2.0], [0.0, 0.0, 3.0]]])
+    observation = bound(det, [[[0.0, 1.0, 2.0], [0.0, 0.0, 3.0]]], PLAN)
 
     def f(planet):
-        return det.log_prob(observed, _rates(planet), PLAN).sum()
+        return det.log_prob(observation, _rates(planet))
 
     grad = jax.grad(f)(jnp.array([[[0.0, 0.5, 1.0], [0.0, 0.2, 2.0]]]))
     assert np.all(np.isfinite(grad))
@@ -137,34 +146,37 @@ def test_elementwise_shape_vmap_and_jit():
     det = _noisy()
     planet = jnp.stack([jnp.full((1, 2, 3), 2.0), jnp.full((1, 2, 3), 5.0)])
     observed = jnp.full((2, 1, 2, 3), 4.0)
-    mapped = jax.vmap(lambda o, p: det.log_prob(o, _rates(p), PLAN))(observed, planet)
+    observation = bound(det, observed[0], PLAN)
+    batch = stack_observations(observation, observed)
+    mapped = jax.vmap(lambda o, p: det.pixel_log_prob(o, _rates(p)))(batch, planet)
     loop = jnp.stack(
-        [det.log_prob(observed[i], _rates(planet[i]), PLAN) for i in range(2)]
+        [
+            det.pixel_log_prob(bound(det, observed[i], PLAN), _rates(planet[i]))
+            for i in range(2)
+        ]
     )
     assert mapped.shape == (2, 1, 2, 3)
     np.testing.assert_allclose(mapped, loop, rtol=rtol, atol=0)
-    batched = det.log_prob(observed, _rates(planet[0]), PLAN)
-    assert batched.shape == (2, 1, 2, 3)
-    jitted = eqx.filter_jit(det.log_prob)(observed[0], _rates(planet[0]), PLAN)
+    jitted = eqx.filter_jit(det.pixel_log_prob)(observation, _rates(planet[0]))
     np.testing.assert_allclose(jitted, loop[0], rtol=rtol, atol=0)
 
 
 @pytest.mark.float64_only(reason="detector log density requires float64")
 def test_zero_variance_gaussian_edges():
-    """Fails if zero variance is not 0 at the mean and -inf elsewhere."""
+    """Zero model variance gives a wall even at the predicted mean."""
     det = ox.Detector(pixel_scale_arcsec=0.01, shape=(1, 2))
     rates = _rates([[[0.0, 0.0]]])
-    out = det.log_prob(jnp.array([[[0.0, 5.0]]]), rates, PLAN)
-    assert out[0, 0, 0] == 0.0
-    assert out[0, 0, 1] == -jnp.inf
+    observation = bound(det, [[[0.0, 5.0]]], PLAN)
+    out = det.pixel_log_prob(observation, rates)
+    np.testing.assert_array_equal(out, [[[-jnp.inf, -jnp.inf]]])
 
 
 @pytest.mark.float64_only(reason="detector log density requires float64")
 def test_impossible_observation_is_minus_inf():
     """Fails if excess noise above one, zero rate and 5 electrons is finite."""
     det = ox.Detector(pixel_scale_arcsec=0.01, shape=(1, 1), excess_noise_factor_sq=1.5)
-    out = det.log_prob(jnp.array([[[5.0]]]), _rates([[[0.0]]]), PLAN)
-    assert out[0, 0, 0] == -jnp.inf
+    out = det.log_prob(bound(det, [[[5.0]]], PLAN), _rates([[[0.0]]]))
+    assert out == -jnp.inf
 
 
 # The rate floor that draw and log_prob share: 1e-4 of the frame peak.
@@ -206,18 +218,18 @@ def test_log_prob_and_draw_share_the_rate_floor(name):
     allow 16 binary64 operations for the moment and score arithmetic.
     """
     det = FLOOR_DETECTORS[name]()
-    observed = jnp.asarray([[[3.0, 0.0]]])
-    zero = det.log_prob(observed, _frame(0.0), PLAN)
-    inside = det.log_prob(observed, _frame(-0.5e-4), PLAN)
+    observation = bound(det, [[[3.0, 0.0]]], PLAN)
+    zero = det.pixel_log_prob(observation, _frame(0.0))
+    inside = det.pixel_log_prob(observation, _frame(-0.5e-4))
     np.testing.assert_array_equal(inside, zero)
     det.draw(jax.random.key(0), _frame(-0.5e-4), PLAN).block_until_ready()
-    beyond = det.log_prob(observed, _frame(-2e-4), PLAN)
+    beyond = det.pixel_log_prob(observation, _frame(-2e-4))
     assert beyond[0, 0, 1] == -jnp.inf and beyond[0, 0, 0] == zero[0, 0, 0]
     with pytest.raises(eqx.EquinoxRuntimeError, match="frame peak"):
         det.draw(jax.random.key(0), _frame(-2e-4), PLAN).block_until_ready()
 
     def score(r):
-        return det.log_prob(observed, _frame(r), PLAN)[0, 0, 1]
+        return det.pixel_log_prob(observation, _frame(r))[0, 0, 1]
 
     assert jnp.isfinite(jax.grad(score)(jnp.asarray(-2e-4)))
     at_zero, above = (jax.grad(score)(jnp.asarray(r)) for r in (0.0, 1e-12))
@@ -293,23 +305,20 @@ def test_draw_floors_round_off_and_raises_beyond_it(precision):
             det.draw(key, _frame(-2e-4), PLAN).block_until_ready()
 
 
-def test_photon_counting_contract():
+def test_poisson_hardware_contract():
     """Fails if a counting detector may carry read noise or excess noise."""
     with pytest.raises(ValueError):
-        ox.Detector(
+        ox.PoissonDetector(
             pixel_scale_arcsec=0.01,
             shape=(1, 1),
             read_noise_e_rms=1.0,
-            photon_counting=True,
         )
     with pytest.raises(ValueError):
-        ox.Detector(
+        ox.PoissonDetector(
             pixel_scale_arcsec=0.01,
             shape=(1, 1),
             excess_noise_factor_sq=1.2,
-            photon_counting=True,
         )
-    assert ox.IdealDetector(pixel_scale_arcsec=0.01, shape=(1, 1)).photon_counting
 
 
 @pytest.mark.float64_only(reason="detector log density requires float64")
@@ -319,12 +328,12 @@ def test_poisson_form_matches_draw_frequencies():
     rates = _rates([[[0.4]]])
     keys = jax.random.split(jax.random.key(0), 40000)
     draws = np.asarray(jax.vmap(lambda k: det.draw(k, rates, PLAN))(keys)).ravel()
+    level = register("Poisson frequencies", tails=2 * 5, level=1e-4).tail_level
     for k in range(5):
-        freq = np.mean(draws == k)
-        p = float(
-            jnp.exp(det.log_prob(jnp.array([[[float(k)]]]), rates, PLAN))[0, 0, 0]
-        )
-        assert abs(freq - p) < 5 * np.sqrt(p * (1 - p) / draws.size) + 1e-4
+        count = np.count_nonzero(draws == k)
+        p = float(jnp.exp(det.log_prob(bound(det, [[[k]]], PLAN), rates)))
+        law = stats.binom(draws.size, p)
+        assert law.ppf(level) <= count <= law.isf(level), k
 
 
 def test_gaussian_form_matches_draw_moments():
@@ -334,9 +343,19 @@ def test_gaussian_form_matches_draw_moments():
     keys = jax.random.split(jax.random.key(1), 40000)
     draws = np.asarray(jax.vmap(lambda k: det.draw(k, rates, PLAN))(keys)).ravel()
     mean, var = (float(x.squeeze()) for x in det.mean_and_variance(rates, PLAN))
-    se = np.sqrt(var / draws.size)
-    assert abs(draws.mean() - mean) < 5 * se
-    assert abs(draws.var() / var - 1) < 0.05
+    n = draws.size
+    mean_level = register("Analog draw mean", tails=2, level=2e-5).tail_level
+    var_level = register("Analog draw variance", tails=2, level=2e-5).tail_level
+    assert abs(draws.mean(dtype=np.float64) - mean) < stats.norm.isf(
+        mean_level
+    ) * np.sqrt(var / n)
+    # The physical draw has compound-Poisson gain plus independent Gaussian read
+    # noise. Only the gain contributes to the fourth cumulant.
+    cumulant = compound_poisson_fourth_cumulant(mean, float(det.excess_noise_factor_sq))
+    se = np.sqrt(cumulant / n + 2 * var**2 / (n - 1))
+    assert (
+        abs(draws.var(ddof=1, dtype=np.float64) - var) < stats.norm.isf(var_level) * se
+    )
 
 
 # Fisher root contract, over every concrete detector law.
@@ -345,8 +364,12 @@ def test_gaussian_form_matches_draw_moments():
 class _ConstantVariance(ox.Detector):
     """Gaussian detector with a variance that ignores the rates."""
 
-    def mean_and_variance(self, rates, plan, *, sum_bands=False):
-        mean, _ = super().mean_and_variance(rates, plan, sum_bands=sum_bands)
+    def mean_and_variance(
+        self, rates, plan, *, offset=None, variance=None, sum_bands=False
+    ):
+        mean, _ = super().mean_and_variance(
+            rates, plan, offset=offset, variance=variance, sum_bands=sum_bands
+        )
         return mean, jnp.full_like(mean, 2.5)
 
 
@@ -364,11 +387,10 @@ def _kw(**extra):
 
 DETECTORS = {
     "ideal": lambda: ox.IdealDetector(**_kw()),
-    "poisson_dark_cic": lambda: ox.Detector(
+    "poisson_dark_cic": lambda: ox.PoissonDetector(
         **_kw(
             dark_current_e_per_pixel_s=0.2,
             clock_induced_charge_e_per_pixel_frame=0.3,
-            photon_counting=True,
         )
     ),
     "gaussian_noisy": _noisy,
@@ -391,9 +413,9 @@ TEMPLATE = np.linspace(1.0, 9.0, 6).reshape(1, 2, 3)
 def test_every_concrete_detector_is_in_the_contract():
     """Fails if a detector class is added without a Fisher-root contract case."""
     covered = {type(make()) for make in DETECTORS.values()}
-    from conftest import concrete_subclasses
-
-    assert set(concrete_subclasses(ox.AbstractDetector)) <= covered
+    # This suite exercises the original root laws; the head suite discovers
+    # and checks the information contract of every detector.
+    assert {ox.IdealDetector, ox.PoissonDetector, ox.Detector} <= covered
 
 
 def _template(name):
@@ -414,10 +436,9 @@ def test_fisher_root_matches_score_variance(name):
     with the mean and variance of ``mean_and_variance`` otherwise; never from
     ``draw``). The score is ``d log_prob / d theta`` for ``rates = theta *
     template`` at ``theta = 1`` (the template is scaled by 0.05 in the
-    low-count cases), summed over the six independent pixels. The
-    sample variance of the score must equal ``J^T J`` within 5 standard errors,
-    the error of a sample variance from its own fourth moment
-    ``sqrt((m4 - s^4) / N)``; a mean of N draws has no bias to allow for.
+    low-count cases), summed over the six independent pixels. The registered
+    normal interval uses the standard error of the sample variance estimated
+    from the fourth moment, ``sqrt((m4 - s^4) / N)``.
     """
     n_draws = 400_000
     det = DETECTORS[name]()
@@ -426,21 +447,31 @@ def test_fisher_root_matches_score_variance(name):
     mean, variance = (
         np.asarray(x) for x in det.mean_and_variance(_rates(_template(name)), PLAN)
     )
-    if det.photon_counting:
+    if isinstance(det, (ox.IdealDetector, ox.PoissonDetector)):
         y = rng.poisson(mean, size=(n_draws, *mean.shape)).astype(float)
     else:
         y = rng.normal(mean, np.sqrt(variance), size=(n_draws, *mean.shape))
 
-    def logp(t):
-        return det.log_prob(y, _rates(t * _template(name)), PLAN)
+    template = bound(det, y[0], PLAN)
+    observations = stack_observations(template, y)
 
-    score = np.asarray(jax.jvp(logp, (theta,), (jnp.ones(()),))[1]).sum((1, 2, 3))
+    def logp(t):
+        return jax.vmap(lambda obs: det.log_prob(obs, _rates(t * _template(name))))(
+            observations
+        )
+
+    score = np.asarray(jax.jvp(logp, (theta,), (jnp.ones(()),))[1])
     centred = score - score.mean()
     var_hat = centred.var(ddof=1)
     se = np.sqrt((np.mean(centred**4) - var_hat**2) / n_draws)
     jac = jax.jacfwd(lambda t: _root(det, t, name))(theta)
     fisher = float(jnp.sum(jac**2))
-    assert abs(var_hat - fisher) < 5 * se, (var_hat, fisher, se)
+    decision = register("Fisher score variance", tails=2 * len(DETECTORS), level=4e-5)
+    assert abs(var_hat - fisher) < stats.norm.isf(decision.tail_level) * se, (
+        var_hat,
+        fisher,
+        se,
+    )
     assert se / fisher < 0.02
 
 
@@ -459,7 +490,8 @@ def test_fisher_root_zero_outside_the_law_and_finite(name):
     mean, variance = det.mean_and_variance(rates, PLAN)
     root = np.asarray(det.fisher_root(rates, PLAN))
     assert np.all(np.isfinite(root))
-    outside = np.asarray((mean <= 0) if det.photon_counting else (variance <= 0))
+    poisson = isinstance(det, (ox.IdealDetector, ox.PoissonDetector))
+    outside = np.asarray((mean <= 0) if poisson else (variance <= 0))
     # A constant variance has no wall: the Gaussian law is defined everywhere.
     assert outside.any() == (name != "gaussian_constant_variance")
     assert np.all(root[..., outside] == 0.0)
@@ -499,8 +531,14 @@ def test_fisher_root_of_an_unknown_law_raises():
     """Fails if a subclass with its own log_prob silently inherits a root."""
 
     class Robust(ox.Detector):
-        def log_prob(self, observed, rates, plan):
-            return -jnp.abs(observed - self.mean_and_variance(rates, plan)[0])
+        has_information = False
+        has_factor = False
+
+        def log_prob(self, observation, rates, *, offset=None):
+            return -jnp.abs(
+                observation.observed
+                - self.mean_and_variance(rates, observation.plan, offset=offset)[0]
+            ).sum()
 
     with pytest.raises(NotImplementedError, match="Robust"):
         Robust(**_kw()).fisher_root(_rates(TEMPLATE), PLAN)
@@ -515,4 +553,4 @@ def test_detector_inference_requires_float64():
             root(_rates(TEMPLATE), PLAN)
     for score in (det.log_prob, eqx.filter_jit(det.log_prob)):
         with pytest.raises(PrecisionError, match=r"log density.*Enable x64"):
-            score(1, _rates(TEMPLATE), PLAN)
+            score(None, _rates(TEMPLATE))

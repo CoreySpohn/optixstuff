@@ -389,7 +389,7 @@ def _detector_case(entry):
         "electrons": (ox.AbstractDetector.electrons, (detector, photons), 16),
         "ideal_electrons": (ox.AbstractDetector.electrons, (ideal, photons), 8),
         "counts": (
-            ox.AbstractDetector.mean_and_variance,
+            ox.Detector.mean_and_variance,
             (detector, electrons, plan),
             16,
         ),
@@ -416,7 +416,7 @@ def _detector_case(entry):
             (electrons, detector, post, plan.frame_time_s),
             32,
         ),
-        "draw": (ox.AbstractDetector.draw, (poisson_detector, key, electrons, plan), 0),
+        "draw": (ox.Detector.draw, (poisson_detector, key, electrons, plan), 0),
         "ideal_draw": (ox.IdealDetector.draw, (ideal, key, electrons, plan), 0),
     }[entry]
 
@@ -910,7 +910,7 @@ def test_noisy_draw_after_poisson(monkeypatch):
     rates = ox.Rates((ox.Band(480, 520),), "electron", planet=jnp.array([2.0]))
     plan = ox.FramePlan(jnp.array(2.0), 3)
     key = jax.random.key(0)
-    fn = ox.AbstractDetector.draw
+    fn = ox.Detector.draw
     narrow = canonical((detector, key, rates, plan), precision="float32")
     assert_precision_closed(fn, *narrow)
     _, _, gain_key, read_key = jax.random.split(key, 4)
@@ -1083,7 +1083,7 @@ def test_detector_preserves_integer_counts_until_floating_use(
     else:
         plan = ox.FramePlan(jnp.float32(1), count)
         assert np.asarray(plan.n_frames).item() == count
-    fn = ox.AbstractDetector.mean_and_variance
+    fn = ox.Detector.mean_and_variance
     run = eqx.filter_jit(fn) if compile_forward else fn
     mean, var = run(detector, rates, plan)
     np.testing.assert_array_equal(mean, [count / 2])

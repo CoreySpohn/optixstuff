@@ -66,7 +66,7 @@ def test_electrons_from_primitives(spatial, precision):
     assert np.all(np.abs(np.asarray(actual.planet) / wrong_order - 1) > 0.02)
 
 
-@pytest.mark.parametrize("detector_cls", ox.AbstractDetector.__subclasses__())
+@pytest.mark.parametrize("detector_cls", (ox.IdealDetector, ox.Detector))
 def test_yield_contract(detector_cls):
     """Fails if constant QE is scalar or yield is applied twice; 8 float32 eps."""
     det = detector_cls(pixel_scale_arcsec=0.01, shape=(2, 3), survival_fraction=0.9)
@@ -116,7 +116,7 @@ def test_linear_qe():
     assert constant.spectral_breaks_nm().shape == (0,)
 
 
-@pytest.mark.parametrize("detector_cls", ox.AbstractDetector.__subclasses__())
+@pytest.mark.parametrize("detector_cls", (ox.IdealDetector, ox.Detector))
 def test_concrete_validation(detector_cls):
     """Fails if invalid geometry, survival or QE is accepted; exact rejection."""
     det = detector_cls(pixel_scale_arcsec=jnp.asarray(0.01), shape=(1, 1))

@@ -347,20 +347,26 @@ negative mean returns -1 without notice. The remedy is a break at the edge
 
 ### Likelihood and Fisher information
 
-`log_prob(observed, electrons, plan)` is the elementwise log density of an
-observed frame. It requires an x64-enabled process and raises
+`detector.bind(data, plan)` validates a measured exposure against the detector
+and returns an `Observation`. `detector.log_prob(observation, rates)` is the
+log likelihood of that observation, the sum of the per-pixel log densities
+over the valid pixels. It requires an x64-enabled process and raises
 `hwoutils.PrecisionError` when x64 is unavailable. A float32 forward model
-can supply the moments. The detector converts the moments and observation
-to float64 before evaluating the log density. A detector with `photon_counting=True` scores the Poisson pmf
-of the mean. Every other detector scores the Gaussian with the mean and
-variance of `mean_and_variance`, the moment-matched approximation of `draw`.
-The total rate passes through the same floor as `draw`: a total within the
-tolerance below zero is scored as a rate of zero, and a more negative one is
-`-inf` in both forms, so a sampler rejects that proposal rather than stopping.
-Where the mean is zero the Poisson form is `-inf` for a positive count (with a
-zero gradient), and the Gaussian form is `-inf` where the variance is not
-positive and the observation differs from the mean. A fit that walks a rate
-negative meets a wall, not a penalty.
+can supply the rates. The detector widens them to float64 before evaluating
+the log density, and refuses an observation whose observable, variance source
+or bands differ from the ones the detector scores.
+
+Each detector class scores its own law. The Poisson and ideal detectors score
+the exact Poisson mass, the EMCCD scores the Poisson-gamma mixture with the
+read integral, and the moment-matched detector scores the Gaussian with the
+mean and variance of `mean_and_variance`. The total rate passes through the
+same floor as `draw`: a total within the tolerance below zero is scored as a
+rate of zero, and a more negative one is `-inf`, so a sampler rejects that
+proposal rather than stopping. A fit that walks a rate negative meets a wall,
+not a penalty. Where the mean is zero the Poisson form is `-inf` for a positive
+count, with a zero gradient. `detector.information(observation, rates)`
+returns the expected information for the classes that define one, and a class
+that does not raises instead of returning a guess.
 
 `fisher_root(electrons, plan)` returns a vector `r` whose Jacobian gives the
 expected information of that likelihood. For parameters `theta` that enter
