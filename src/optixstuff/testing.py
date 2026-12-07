@@ -237,7 +237,8 @@ def observations_with_values(observation: Observation, values) -> Observation:
     stacked = jax.tree.map(
         lambda x: jnp.broadcast_to(x, (count, *x.shape)), observation
     )
-    return eqx.tree_at(lambda obs: obs.observed, stacked, jnp.asarray(values))
+    values = jnp.asarray(values, dtype=observation.observed.dtype)
+    return eqx.tree_at(lambda obs: obs.observed, stacked, values)
 
 
 def _normalization_error(total, atol):
@@ -391,7 +392,8 @@ def check_masked_likelihood(
     np.testing.assert_array_equal(np.asarray(grad)[~valid], 0)
     if detector.pixels_independent:
         pixel = detector.pixel_log_prob(observation, rate_from_image(masked_nan))
-        np.testing.assert_array_max_ulp(joint, jnp.sum(pixel), maxulp=4)
+        masked_sum = jnp.sum(jnp.where(valid, pixel, 0))
+        np.testing.assert_array_max_ulp(joint, masked_sum, maxulp=4)
 
     _require(
         detector.status(observation, infeasible_rates) == INFEASIBLE_RATE,
@@ -826,6 +828,9 @@ def check_draw_moments(
         AssertionError: If an interval or power check fails or the draw fixture
             lacks usable moments.
     """
+    if offset is not None:
+        # Count laws need a concrete pedestal, so a scalar array becomes a float.
+        offset = float(offset)
     moments = detector.mean_and_variance(rates, plan, offset=offset, variance=variance)
     mean, predicted = (float(value.item()) for value in moments)
     _require(

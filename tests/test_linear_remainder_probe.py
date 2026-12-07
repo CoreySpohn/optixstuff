@@ -1,8 +1,10 @@
 """Held-out field residuals and their effect on the suggested radius."""
 
 import ineedvalidation as vv
+import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from test_linear_remainder import _record
 
 import optixstuff as ox
@@ -66,3 +68,71 @@ def test_clean_probe_bytes(precision):
     ):
         assert value.tobytes() == np.asarray(expected, dtype=precision).tobytes()
     assert measured.probe_status == 0
+
+
+def _measure_two_modes(exact, *, seed, n_probes, radii):
+    scale = jnp.ones(2)
+    return ox.measure_remainder(
+        exact,
+        jnp.zeros_like,
+        scale=scale,
+        field_norm=1.0,
+        tolerance=0.5,
+        radii=jnp.asarray(radii),
+        n_probes=n_probes,
+        seed=seed,
+        record=_record(scale, jnp.ones((2, 1)), scale),
+    )
+
+
+def _directions(seed, n_probes):
+    normal = jax.random.normal(jax.random.key(seed), (n_probes, 2))
+    return normal / jnp.linalg.norm(normal, axis=-1, keepdims=True)
+
+
+def _kinds(directions, region):
+    return [int(region(d)) for d in directions]
+
+
+def test_nonfinite_holdout_keeps_the_precision_floor_error():
+    """A zero residual beside a NaN one still raises on the host.
+
+    One held-out direction gives a NaN field and another a residual of exactly
+    zero. The zero residual is below the precision floor at a passing radius,
+    so the check must not be skipped because the other direction is nonfinite.
+    """
+
+    def region(eps):
+        return jnp.where(eps[0] > 0.8 * jnp.linalg.norm(eps), 1, 0) + jnp.where(
+            (eps[1] > 0.8 * jnp.linalg.norm(eps))
+            & (eps[0] <= 0.8 * jnp.linalg.norm(eps)),
+            2,
+            0,
+        )
+
+    def exact(eps):
+        kind = region(eps)
+        quad = 0.25 * jnp.sum(eps**2) * jnp.ones(1)
+        return jnp.where(kind == 1, jnp.nan, jnp.where(kind == 2, 0.0, quad))
+
+    for seed in range(5000):
+        first = _kinds(_directions(seed, 2), region)
+        second = _kinds(_directions(seed + 1, 2), region)
+        if first == [0, 0] and sorted(second) == [1, 2]:
+            break
+    else:
+        raise AssertionError("no seed isolates the two holdout regions")
+    with pytest.raises(ValueError, match="holdout residual"):
+        _measure_two_modes(exact, seed=seed, n_probes=2, radii=[0.5, 1.0])
+
+
+def test_nonfinite_selection_probes_set_the_status():
+    """Every measured radius giving NaN leaves a flagged record, not a clean one."""
+
+    def exact(eps):
+        return jnp.where(jnp.all(eps == 0), 0.0, jnp.nan) * jnp.ones(1)
+
+    measured = _measure_two_modes(exact, seed=3, n_probes=8, radii=[1.0])
+    assert measured.suggested_radius == 0
+    assert measured.exceedance_upper == 1
+    assert measured.probe_status == ox.OUT_OF_LINEAR_RANGE

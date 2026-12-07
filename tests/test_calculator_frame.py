@@ -1,5 +1,6 @@
 """Calculator regressions for detector-frame photon rates and field status."""
 
+import equinox as eqx
 import ineedvalidation as vv
 import jax.numpy as jnp
 import numpy as np
@@ -141,6 +142,36 @@ def test_calculator_reads_pixel_record_conditions(precision):
         assert (np.isnan(snr) == (not valid)).all()
         assert (np.isnan(solved.time_s) == (not valid)).all()
         assert (solved.valid == valid).all()
+
+
+def test_variance_status_reaches_electron_snr(precision):
+    """A nonzero status word on the variance rates invalidates the S/N.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    selected = _selected()
+    band = (ox.Band(500, 501),)
+
+    def moment(scale):
+        return dict(planet=jnp.full((1,), scale, dtype=precision), n_pix=1)
+
+    electrons = ox.Rates(
+        band,
+        "electron",
+        **moment(2.0),
+        variance=ox.Rates(band, "electron", **moment(2.0)),
+    )
+    kwargs = dict(
+        frame_time_s=1.0,
+        post_processing=ox.PostProcessing(background_variance_factor=1.0),
+    )
+    assert np.isfinite(ox.snr(electrons, selected, 1.0, **kwargs)).all()
+    flagged = eqx.tree_at(
+        lambda r: r.variance.status, electrons, jnp.int32(ox.OUT_OF_LINEAR_RANGE)
+    )
+    assert np.isnan(ox.snr(flagged, selected, 1.0, **kwargs)).all()
+    assert not ox.exposure_time(flagged, selected, 1.0, **kwargs).valid.any()
 
 
 @vv.case("detector-readout", "code-verification")
