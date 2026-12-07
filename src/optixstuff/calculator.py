@@ -24,6 +24,7 @@ from optixstuff.detector import AbstractDetector
 from optixstuff.exposure import FramePlan
 from optixstuff.observatory import SelectedInstrument
 from optixstuff.rates import Rates
+from optixstuff.status import merge_status
 
 
 class PostProcessing(eqx.Module):
@@ -149,7 +150,10 @@ def _statistics(rates, hardware, frame_time_s, post_processing, conditions):
     b = b + (factor - 1.0) * (b - planet_variance)
     supported = rates.supported
     if selected:
-        frame_valid = electrons.status == 0
+        status = electrons.status
+        if electrons.variance is not None:
+            status = merge_status(status, electrons.variance.status)
+        frame_valid = status == 0
         supported = frame_valid if supported is None else supported & frame_valid
     return _like(electrons.planet, b.shape), b, floor_sq, supported
 
