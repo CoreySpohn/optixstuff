@@ -13,6 +13,7 @@ from hwoutils.testing import ulps
 from scipy.stats import beta, chi2
 
 from optixstuff import (
+    NONFINITE,
     OUT_OF_LINEAR_RANGE,
     LinearRemainder,
     bracket_tail,
@@ -569,8 +570,9 @@ def test_measurement_uses_physical_probes_and_a_holdout(precision):
 def test_status_and_bound_transformations(precision):
     """Kills host branching, ignoring command scales, or a stopped derivative.
 
-    Status words compare exactly. The derivative of the scaled quadratic
-    compares to eight ulps for an interior proposal.
+    Status words compare exactly; a nonfinite command sets only the nonfinite
+    bit. The derivative of the scaled quadratic compares to eight ulps for an
+    interior proposal.
 
     Args:
         precision: Active floating-point test lane.
@@ -579,10 +581,13 @@ def test_status_and_bound_transformations(precision):
     basis = jnp.array([[1.0, 0.0], [0.0, 2.0]], dtype=precision)
     scale = jnp.array([2.0, 0.5], dtype=precision)
     record = _record(field, basis, scale, path_gain=0.5)
-    eps = jnp.array([[0.5, 0.125], [2.0, 0.5], [0.0, 0.0], [1.0, 0.0]], dtype=precision)
+    eps = jnp.array(
+        [[0.5, 0.125], [2.0, 0.5], [0.0, 0.0], [1.0, 0.0], [jnp.nan, 0.0]],
+        dtype=precision,
+    )
     tolerance = jnp.asarray(0.25, dtype=precision)
     status = jax.jit(jax.vmap(record.status, in_axes=(0, None)))(eps, tolerance)
-    expected = np.array([0, 8, 0, 0], dtype=np.int32)
+    expected = np.array([0, 8, 0, 0, NONFINITE], dtype=np.int32)
     np.testing.assert_array_equal(status, expected, strict=True)
     np.testing.assert_array_equal(record.status(eps, tolerance), expected, strict=True)
 

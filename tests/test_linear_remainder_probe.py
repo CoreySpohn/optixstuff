@@ -50,7 +50,7 @@ def test_nan_held_out_residual_rejects_suggested_radius(precision):
     np.testing.assert_array_equal(measured.probe_errors, [[0.0625, 0.25]])
     assert measured.suggested_radius == 0
     assert measured.exceedance_upper == 1
-    assert measured.probe_status == ox.OUT_OF_LINEAR_RANGE
+    assert measured.probe_status == ox.NONFINITE
 
 
 def test_clean_probe_bytes(precision):
@@ -135,4 +135,4 @@ def test_nonfinite_selection_probes_set_the_status():
     measured = _measure_two_modes(exact, seed=3, n_probes=8, radii=[1.0])
     assert measured.suggested_radius == 0
     assert measured.exceedance_upper == 1
-    assert measured.probe_status == ox.OUT_OF_LINEAR_RANGE
+    assert measured.probe_status == ox.NONFINITE

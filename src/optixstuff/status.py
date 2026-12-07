@@ -8,6 +8,13 @@ INFEASIBLE_RATE = 1 << 0
 HEAD_ACCURACY = 1 << 1
 OUT_OF_CALIBRATION_DOMAIN = 1 << 2
 OUT_OF_LINEAR_RANGE = 1 << 3
+NONFINITE = 1 << 4
+"""A NaN or infinite value reached the trial.
+
+It is set instead of ``OUT_OF_LINEAR_RANGE`` when the input or the result of a
+linear-range check is not finite: such a trial is broken, not merely far from
+the expansion point, so relinearizing cannot recover it.
+"""
 
 
 def merge_status(*words: ArrayLike | None) -> Array:

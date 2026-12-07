@@ -855,8 +855,9 @@ def test_status_word_plumbing(precision):
         ox.HEAD_ACCURACY,
         ox.OUT_OF_CALIBRATION_DOMAIN,
         ox.OUT_OF_LINEAR_RANGE,
+        ox.NONFINITE,
     )
-    assert bits == (1, 2, 4, 8)
+    assert bits == (1, 2, 4, 8, 16)
     assert OUT_OF_LINEAR_RANGE == ox.OUT_OF_LINEAR_RANGE
     assert all(a & b == 0 for index, a in enumerate(bits) for b in bits[index + 1 :])
     nodes = _array([[450, 500]], precision)

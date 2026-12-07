@@ -111,6 +111,7 @@ from optixstuff.spectral import Band, Quadrature, Reduction, Resolution
 from optixstuff.status import (
     HEAD_ACCURACY,
     INFEASIBLE_RATE,
+    NONFINITE,
     OUT_OF_CALIBRATION_DOMAIN,
     OUT_OF_LINEAR_RANGE,
     apply_status,
@@ -167,6 +168,7 @@ __all__ = [  # noqa: RUF022
     "LinearSpeckleField",
     "Measure",
     "MultiBandCoronagraph",
+    "NONFINITE",
     "OUT_OF_CALIBRATION_DOMAIN",
     "OUT_OF_LINEAR_RANGE",
     "Observation",

@@ -14,7 +14,7 @@ from jax.typing import ArrayLike
 from jaxtyping import Array
 from scipy.stats import beta
 
-from optixstuff.status import OUT_OF_LINEAR_RANGE
+from optixstuff.status import NONFINITE, OUT_OF_LINEAR_RANGE
 
 
 def _sqrt_at_zero(squared):
@@ -110,7 +110,7 @@ class LinearRemainder(eqx.Module):
         exceedance_upper: One-sided 95 percent upper bound at that radius,
             or one if the held-out measurement was unusable.
         probe_status: Int32 diagnostic word. A nonfinite probe or held-out
-            error sets OUT_OF_LINEAR_RANGE. The analytic bound is evaluated separately.
+            error sets NONFINITE. The analytic bound is evaluated separately.
 
     Before measurement, both probe arrays have shape (0, 0), with a suggested
     radius of zero and an exceedance upper bound of one.
@@ -176,15 +176,21 @@ class LinearRemainder(eqx.Module):
             tolerance: Allowed relative field error per proposal.
 
         Returns:
-            Int32 words with shape (...) and the linear-range bit set where
-            the law has no bound or its bound exceeds the tolerance.
+            Int32 words with shape (...): NONFINITE where a coefficient is not
+            finite, else the linear-range bit where the law has no bound or its
+            bound exceeds the tolerance.
         """
+        finite = jnp.all(jnp.isfinite(jnp.asarray(eps)), axis=-1)
         if self.exact or not self.bounded:
             word = 0 if self.exact else OUT_OF_LINEAR_RANGE
-            return jnp.full(jnp.shape(eps)[:-1], word, dtype=jnp.int32)
-        return jnp.where(
-            self.bound(eps) <= tolerance, jnp.int32(0), jnp.int32(OUT_OF_LINEAR_RANGE)
-        )
+            in_range = jnp.full(jnp.shape(eps)[:-1], word, dtype=jnp.int32)
+        else:
+            in_range = jnp.where(
+                self.bound(eps) <= tolerance,
+                jnp.int32(0),
+                jnp.int32(OUT_OF_LINEAR_RANGE),
+            )
+        return jnp.where(finite, in_range, jnp.int32(NONFINITE))
 
     def out_of_range_probability(
         self, root_row_gain: ArrayLike, n_latent: ArrayLike, tolerance: ArrayLike
@@ -351,7 +357,7 @@ def measure_remainder(
         The record with physical probe norms, relative errors, the largest
         passing scaled radius (zero if none), and a 95 percent Clopper-Pearson
         upper bound on the held-out exceedance probability. A nonfinite
-        probe or held-out error sets the probe status to OUT_OF_LINEAR_RANGE and
+        probe or held-out error sets the probe status to NONFINITE and
         returns a radius of zero and an upper bound of one.
 
     Raises:
@@ -404,7 +410,7 @@ def measure_remainder(
     else:
         suggested_radius = jnp.zeros_like(suggested_radius)
         upper = 1.0
-        probe_status = OUT_OF_LINEAR_RANGE
+        probe_status = NONFINITE
 
     return eqx.tree_at(
         lambda r: (
