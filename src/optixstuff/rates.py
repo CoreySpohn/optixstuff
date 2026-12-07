@@ -98,6 +98,12 @@ class Rates(eqx.Module):
         static_supported: Boolean flag of the same shape for every product but
             the speckle field, or None when the record does not distinguish.
         status: Int32 scalar with upstream trial status bits.
+
+    Every operation that builds a Rates from Rates carries the bitwise or of
+    their status words, the nested ``variance`` record included. The word is
+    an integer leaf: differentiate with ``eqx.filter_grad`` or
+    ``eqx.filter_jvp``, which skip it. ``jax.grad`` over a Rates raises
+    because an integer leaf cannot be differentiated.
     """
 
     planet: Array
@@ -280,6 +286,12 @@ class Rates(eqx.Module):
         shape = _component_shape(self)
         return sum(jnp.broadcast_to(getattr(self, name), shape) for name in _COMPONENTS)
 
+    def _carried_status(self) -> Array:
+        """Status word of this record and of its nested variance record."""
+        if self.variance is None:
+            return self.status
+        return self.status | self.variance._carried_status()
+
     def integrate(self) -> "Rates":
         """Integrate spectral fields over each band, to shape ``(W, *spatial)``.
 
@@ -306,7 +318,7 @@ class Rates(eqx.Module):
             variance=None if self.variance is None else self.variance.integrate(),
             supported=self.supported,
             static_supported=self.static_supported,
-            status=self.status,
+            status=self._carried_status(),
             **{
                 name: quadrature.integrate(jnp.broadcast_to(getattr(self, name), shape))
                 for name in _COMPONENTS
@@ -343,7 +355,7 @@ class Rates(eqx.Module):
             variance=variance,
             supported=self.supported,
             static_supported=self.static_supported,
-            status=self.status,
+            status=self._carried_status(),
         )
         return floored, bad
 

@@ -29,6 +29,9 @@ class Observation(eqx.Module):
         variance_source: Static choice of detector or delivered variance.
         built_at: Static data, detector and optional zero-point stamps.
         bands: Static commanded bands, in the order of the rate band axis.
+        pedestal: Bound electronic pedestal of a count law, in the observable
+            unit and the shape of ``observed``, or None for no pedestal. Data,
+            never a fit leaf: ``observed`` holds the lattice values without it.
     """
 
     observed: Array
@@ -39,6 +42,7 @@ class Observation(eqx.Module):
     variance_source: Literal["model", "delivered"] = eqx.field(static=True)
     built_at: Stamps = eqx.field(static=True)
     bands: tuple = eqx.field(static=True)
+    pedestal: Array | None = None
 
 
 def stack_observations(observations: Sequence[Observation]) -> Observation:
@@ -129,7 +133,40 @@ def _binding_plan(plan, bands):
             raise ValueError(f"plan.{name} must be finite and positive")
 
 
-def _bind(detector, data, plan, variance_source, zero_point):
+def _remove_pedestal(detector, observed, valid, pedestal):
+    """Move a count pedestal from the data onto the lattice it came from."""
+    if not detector.count_law:
+        raise ValueError(
+            f"{type(detector).__name__} scores a continuous law: give the "
+            "pedestal as offset to the score, not as bind(pedestal=...)"
+        )
+    if not is_concrete(pedestal):
+        raise ValueError("bind requires a concrete pedestal")
+    pedestal = np.asarray(pedestal, dtype=np.float64)
+    if pedestal.ndim == 1:
+        raise ValueError("pedestal must be a scalar or a (band, ny, nx) plane")
+    try:
+        pedestal = np.broadcast_to(pedestal, observed.shape)
+    except ValueError:
+        raise ValueError(
+            f"pedestal of shape {pedestal.shape} does not fit the image of shape "
+            f"{observed.shape}"
+        ) from None
+    if not np.all(np.isfinite(pedestal)):
+        raise ValueError("pedestal must be finite")
+    shifted = observed - pedestal
+    lattice = np.rint(shifted)
+    # Four units in the last place of the datum.
+    slack = 4.0 * np.spacing(np.maximum(np.abs(observed), np.abs(pedestal)))
+    if not np.all(~valid | (np.abs(shifted - lattice) <= slack)):
+        raise ValueError(
+            "pedestal leaves a valid datum off the count lattice: data minus "
+            "pedestal must be an integer"
+        )
+    return np.where(valid, lattice, 0.0), pedestal
+
+
+def _bind(detector, data, plan, variance_source, zero_point, pedestal=None):
     """Validate and convert one concrete exposure before tracing."""
     if not isinstance(plan, detector.plan_type):
         raise ValueError(f"plan must be a {detector.plan_type.__name__}")
@@ -168,7 +205,15 @@ def _bind(detector, data, plan, variance_source, zero_point):
         )
     if not np.all(np.isfinite(observed)):
         raise ValueError("observed values must be finite on valid pixels")
-    detector._check_observed(observed, valid, plan)
+    if pedestal is not None:
+        observed, pedestal = _remove_pedestal(detector, observed, valid, pedestal)
+        facts["pedestal"] = stamp_tree(pedestal, label="pedestal")
+    try:
+        detector._check_observed(observed, valid, plan)
+    except ValueError as error:
+        if pedestal is None:
+            raise
+        raise ValueError(f"after removing the pedestal, {error}") from error
     variance = None
     if variance_source == "delivered":
         if data.variance is None:
@@ -189,4 +234,5 @@ def _bind(detector, data, plan, variance_source, zero_point):
         variance_source,
         build_stamps(**facts),
         tuple(data.exposure.bands),
+        None if pedestal is None else jnp.asarray(pedestal),
     )

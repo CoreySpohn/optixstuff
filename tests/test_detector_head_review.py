@@ -1,5 +1,6 @@
 """Regression cases from the independent review of the detector head."""
 
+import inspect
 import math
 
 import equinox as eqx
@@ -7,10 +8,21 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from test_detector_head_support import BANDS, bound, make_detector, rates
+from test_detector_head_support import (
+    BANDS,
+    bound,
+    detector_cases,
+    make_detector,
+    rates,
+)
 
 import optixstuff as ox
-from optixstuff.status import HEAD_ACCURACY, INFEASIBLE_RATE
+from optixstuff.status import (
+    HEAD_ACCURACY,
+    INFEASIBLE_RATE,
+    OUT_OF_CALIBRATION_DOMAIN,
+    OUT_OF_LINEAR_RANGE,
+)
 
 pytestmark = pytest.mark.float64_only(reason="detector likelihood uses float64")
 
@@ -286,3 +298,138 @@ def test_plain_grad_over_rates_needs_the_filtered_transform():
     assert float(gradient.planet.sum()) == 1.0
     with pytest.raises(TypeError):
         jax.grad(lambda r: r.planet.sum())(flux)
+
+
+@pytest.mark.parametrize("cls", sorted(detector_cases(), key=lambda c: c.__name__))
+def test_h25_round_trip_with_a_pedestal(cls):
+    """A draw with a nonzero offset binds and scores finite, 20 draws per class."""
+    offset = 5.0
+    detector = make_detector(cls, **detector_cases()[cls])
+    plan = ox.FramePlan(1.0, 3)
+    flux = rates([[[1.8]]])
+    variance = jnp.full((1, 1, 1), 2.0)
+    delivered = detector.variance_sources[0] == "delivered"
+    draw = eqx.filter_jit(
+        lambda key: detector.draw(
+            key, flux, plan, offset=offset, variance=variance if delivered else None
+        )
+    )
+    for index in range(20):
+        data = np.asarray(draw(jax.random.key(index)))
+        if detector.count_law:
+            obs = bound(detector, data, plan, pedestal=offset)
+            score = detector.log_prob(obs, flux)
+        else:
+            obs = bound(detector, data, plan, variance=variance)
+            score = detector.log_prob(obs, flux, offset=offset)
+        assert np.isfinite(score)
+
+
+def test_h26_count_law_refusals():
+    """Each refusal names the field it refuses."""
+    detector = make_detector(ox.PoissonDetector)
+    plan = ox.FramePlan(1.0, 1)
+    flux = rates([[[2.0]]])
+    obs = bound(detector, [[[5.0]]], plan, pedestal=2.0)
+    with pytest.raises(ValueError, match="traced"):
+        jax.jit(lambda o: detector.log_prob(obs, flux, offset=o))(2.0)
+    with pytest.raises(ValueError, match="pedestal"):
+        detector.log_prob(obs, flux, offset=1.0)
+    with pytest.raises(ValueError, match="pedestal"):
+        bound(detector, [[[5.5]]], plan, pedestal=2.0)
+    with pytest.raises(ValueError, match="pedestal"):
+        bound(detector, [[[1.0]]], plan, pedestal=2.0)
+    with pytest.raises(ValueError, match="d_offset"):
+        detector.information(obs, flux).factor(jnp.ones((1, 1, 1)), jnp.ones((1, 1, 1)))
+    counted = make_detector(ox.EMCCDDetector)
+    with pytest.raises(ValueError, match="pedestal"):
+        bound(counted, [[[9.0]]], ox.FramePlan(1.0, 3), pedestal=2.0)
+    gaussian = make_detector(ox.Detector)
+    with pytest.raises(ValueError, match="offset"):
+        bound(gaussian, [[[5.0]]], plan, pedestal=2.0)
+
+
+@pytest.mark.parametrize("cls", [ox.PoissonDetector, ox.EMCCDDetector])
+def test_h27_pedestal_invariance(cls):
+    """Data k + b bound with pedestal b score as data k bound with none."""
+    detector = make_detector(cls, **detector_cases()[cls])
+    plan = ox.FramePlan(1.0, 4)
+    k, b = 2.0, 7.25
+    plain = bound(detector, [[[k]]], plan)
+    shifted = bound(detector, [[[k + b]]], plan, pedestal=b)
+
+    def score(obs, x):
+        return detector.log_prob(obs, rates(x))
+
+    x = jnp.full((1, 1, 1), 0.9)
+    assert float(score(plain, x)) == float(score(shifted, x))
+    np.testing.assert_array_equal(
+        jax.grad(lambda y: score(plain, y))(x),
+        jax.grad(lambda y: score(shifted, y))(x),
+    )
+
+
+BITS = (INFEASIBLE_RATE, HEAD_ACCURACY, OUT_OF_CALIBRATION_DOMAIN, OUT_OF_LINEAR_RANGE)
+
+
+def _rates_returning_functions():
+    """Collect every public package function that returns a Rates."""
+    found = set()
+    for name in ox.__all__:
+        obj = getattr(ox, name)
+        members = {name: obj} if inspect.isfunction(obj) else {}
+        if inspect.isclass(obj):
+            for member, value in vars(obj).items():
+                value = getattr(value, "__func__", value)
+                if not member.startswith("_") and inspect.isfunction(value):
+                    members[f"{name}.{member}"] = value
+        for label, function in members.items():
+            if "Rates" in str(inspect.signature(function).return_annotation):
+                found.add(label)
+    return found
+
+
+def test_h32_status_propagates_through_every_rates_builder():
+    """A bit on any input Rates, or on its variance record, reaches the output."""
+    quad = ox.Quadrature.build((ox.Band(500, 501),), order=2)
+    detector = make_detector(ox.PoissonDetector, (1, 1))
+
+    def spectral(status=0, variance=None):
+        return ox.Rates(
+            quad, "photon", planet=jnp.ones((1, 2)), status=status, variance=variance
+        )
+
+    builders = {
+        "Rates.integrate": lambda r: r.integrate().status,
+        "Rates.floor": lambda r: r.integrate().floor()[0].status,
+        "AbstractDetector.electrons": lambda r: detector.electrons(r).status,
+    }
+    no_input = {"Rates.zeros"}
+    assert _rates_returning_functions() - no_input == set(builders)
+    for name, build in builders.items():
+        for bit in BITS:
+            outer = spectral(status=bit, variance=spectral())
+            nested = spectral(variance=spectral(status=bit))
+            for record in (outer, nested):
+                assert int(build(record)) & bit, (name, bit)
+            assert int(build(spectral(variance=spectral()))) == 0, name
+
+
+@pytest.mark.parametrize("bit", BITS)
+def test_h33_any_upstream_bit_is_a_wall(bit):
+    """Each bit alone gives -inf with a zero, finite gradient."""
+    detector = make_detector(ox.PoissonDetector, (1, 1))
+    plan = ox.FramePlan(1.0, 1)
+    obs = bound(detector, [[[2.0]]], plan)
+    base = rates([[[2.0]]])
+    clean = float(detector.log_prob(obs, base))
+    assert clean == float(
+        detector.log_prob(
+            obs, ox.Rates(BANDS, "electron", planet=base.planet, status=0)
+        )
+    )
+    flagged = ox.Rates(BANDS, "electron", planet=base.planet, status=bit)
+    assert float(detector.log_prob(obs, flagged)) == -np.inf
+    grad = eqx.filter_grad(lambda r: detector.log_prob(obs, r))(flagged)
+    assert np.all(np.isfinite(np.asarray(grad.planet)))
+    assert np.all(np.asarray(grad.planet) == 0)

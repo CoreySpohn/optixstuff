@@ -177,7 +177,13 @@ def test_h11_direction_of_score(name):
     center = 2 if name == "DeliveredVarianceDetector" else 4
     offset = 1.0
     observed = np.array([[[center, center + 1, center + 2]]], dtype=float)
-    obs = bound(detector, observed, plan, variance=jnp.ones_like(rate))
+    obs = bound(
+        detector,
+        observed,
+        plan,
+        variance=jnp.ones_like(rate),
+        pedestal=offset if detector.count_law else None,
+    )
     grad = jax.grad(
         lambda x: detector.pixel_log_prob(obs, rates(x), offset=offset).sum()
     )(rate)
@@ -223,14 +229,19 @@ def test_emccd_electronic_offset_shifts_support():
     plan = ox.FramePlan(1.0, 4)
     rate = rates([[[0.5]]])
     raw = bound(detector, [[[1.0]]], plan)
-    shifted = bound(detector, [[[3.0]]], plan)
+    shifted = bound(detector, [[[3.0]]], plan, pedestal=2.0)
     mean, variance = detector.mean_and_variance(rate, plan)
     shifted_mean, shifted_variance = detector.mean_and_variance(rate, plan, offset=2.0)
     np.testing.assert_array_equal(mean + 2, shifted_mean)
     np.testing.assert_array_equal(variance, shifted_variance)
-    assert detector.log_prob(raw, rate) == detector.log_prob(shifted, rate, offset=2.0)
-    assert detector.log_prob(raw, rate, offset=2.0) == -np.inf
-    assert detector.log_prob(raw, rate, offset=0.5) == -np.inf
+    assert detector.log_prob(raw, rate) == detector.log_prob(shifted, rate)
+    assert detector.log_prob(shifted, rate, offset=2.0) == detector.log_prob(
+        shifted, rate
+    )
+    with pytest.raises(ValueError, match="offset"):
+        detector.log_prob(shifted, rate, offset=0.5)
+    with pytest.raises(ValueError, match="offset"):
+        detector.log_prob(raw, rate, offset=2.0)
 
 
 @FLOAT64

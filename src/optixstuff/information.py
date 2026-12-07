@@ -47,7 +47,7 @@ class AbstractInformation(eqx.Module):
         """
         raise NotImplementedError("this information operator has no factor")
 
-    def factor_transpose(self, vector) -> tuple[Array, Array]:
+    def factor_transpose(self, vector) -> tuple[Array, Array | None]:
         """Apply the adjoint of the factor.
 
         Args:
@@ -70,12 +70,14 @@ class _DiagonalInformation(AbstractInformation):
         mean_offset: Whitened offset derivative, where defined.
         variance_rate: Rate derivative of log variance divided by sqrt(2).
         status: Trial status with any information-specific domain bits.
+        count_law: Static flag for a count law, which has no offset block.
     """
 
     mean_rate: Array
     mean_offset: Array | None
     variance_rate: Array | None
     status: Array
+    count_law: bool = eqx.field(static=True, default=False)
 
     def factor(self, d_rate, d_offset=None) -> Array:
         """Multiply by the whitened mean and variance derivatives.
@@ -86,7 +88,15 @@ class _DiagonalInformation(AbstractInformation):
 
         Returns:
             Mean component, stacked with the variance component when present.
+
+        Raises:
+            ValueError: If an offset direction is asked of a count law.
         """
+        if self.count_law and d_offset is not None:
+            raise ValueError(
+                "a count law has no offset direction: its pedestal is fixed "
+                "by the binding, so d_offset must be None"
+            )
         mean = _weigh(self.mean_rate, d_rate)
         if self.mean_offset is not None and d_offset is not None:
             mean = mean + _weigh(self.mean_offset, d_offset)
@@ -94,19 +104,22 @@ class _DiagonalInformation(AbstractInformation):
             return mean
         return jnp.stack((mean, _weigh(self.variance_rate, d_rate)))
 
-    def factor_transpose(self, vector) -> tuple[Array, Array]:
+    def factor_transpose(self, vector) -> tuple[Array, Array | None]:
         """Pull factor cotangents back to rate and offset images.
 
         Args:
             vector: Cotangent with the shape returned by factor.
 
         Returns:
-            Rate and offset cotangents.
+            Rate and offset cotangents; the offset cotangent is None for a
+            count law.
         """
         mean = vector if self.variance_rate is None else vector[0]
         rate = _weigh(self.mean_rate, mean)
         if self.variance_rate is not None:
             rate = rate + _weigh(self.variance_rate, vector[1])
+        if self.count_law:
+            return rate, None
         offset = (
             jnp.zeros_like(rate)
             if self.mean_offset is None

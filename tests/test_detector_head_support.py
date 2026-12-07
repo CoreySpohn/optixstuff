@@ -82,14 +82,17 @@ def check_contract(detector, observation, rates, *, key):
         information = detector.information(observation, rates)
         assert isinstance(information, ox.AbstractInformation)
         tangent = jnp.ones_like(observation.observed)
-        assert all(
-            value.shape == tangent.shape for value in information.product(tangent)
-        )
+        rate_part, offset_part = information.product(tangent)
+        assert rate_part.shape == tangent.shape
+        assert (offset_part is None) == detector.count_law
+        assert detector.count_law or offset_part.shape == tangent.shape
         if detector.has_factor:
-            assert all(
-                value.shape == tangent.shape
-                for value in information.factor_transpose(information.factor(tangent))
+            rate_part, offset_part = information.factor_transpose(
+                information.factor(tangent)
             )
+            assert rate_part.shape == tangent.shape
+            assert (offset_part is None) == detector.count_law
+            assert detector.count_law or offset_part.shape == tangent.shape
 
 
 def measurement(detector, values, plan, *, quantity=None, **kwargs):
@@ -107,13 +110,14 @@ def measurement(detector, values, plan, *, quantity=None, **kwargs):
     return ox.ExposureData(image, exposure, **kwargs)
 
 
-def bound(detector, values, plan, *, variance=None, **kwargs):
+def bound(detector, values, plan, *, variance=None, pedestal=None, **kwargs):
     """Bind one exposure, selecting the delivered law when it needs a plane."""
     source = detector.variance_sources[0]
     return detector.bind(
         measurement(detector, values, plan, variance=variance, **kwargs),
         plan,
         variance_source=source,
+        pedestal=pedestal,
     )
 
 

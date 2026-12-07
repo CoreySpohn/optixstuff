@@ -10,7 +10,7 @@ import jax.numpy as jnp
 import jax.scipy.special as jsp
 import numpy as np
 from hwoutils.interpolation import interp_linear
-from hwoutils.leaves import as_float_leaf, require_range
+from hwoutils.leaves import as_float_leaf, is_concrete, require_range
 from hwoutils.precision import float_dtype, require_float64
 from jax.typing import ArrayLike
 from jaxtyping import Array
@@ -105,6 +105,8 @@ class AbstractDetector(eqx.Module):
         aperture_reducible: Whether the calculator can use aperture-summed rates.
         has_information: Whether expected information is available.
         has_factor: Whether the information operator exposes a factor.
+        count_law: Whether the observable lives on a lattice of counts, which
+            has no free offset.
     """
 
     pixel_scale_arcsec: float = eqx.field(static=True, converter=float)
@@ -122,6 +124,7 @@ class AbstractDetector(eqx.Module):
     aperture_reducible: eqx.AbstractClassVar[bool]
     has_information: ClassVar[bool] = False
     has_factor: ClassVar[bool] = False
+    count_law: ClassVar[bool] = False
 
     def __init_subclass__(cls, **kwargs):
         """Require a class that defines the score to declare its information.
@@ -219,7 +222,7 @@ class AbstractDetector(eqx.Module):
             variance=None if rates.variance is None else self.electrons(rates.variance),
             supported=rates.supported,
             static_supported=rates.static_supported,
-            status=rates.status,
+            status=rates._carried_status(),
             **{
                 name: quadrature.integrate(
                     yield_fraction * jnp.broadcast_to(getattr(rates, name), shape)
@@ -229,7 +232,7 @@ class AbstractDetector(eqx.Module):
         )
 
     def bind(
-        self, data, plan, *, variance_source="model", zero_point=None
+        self, data, plan, *, variance_source="model", zero_point=None, pedestal=None
     ) -> Observation:
         """Validate and bind concrete data for one exposure.
 
@@ -239,6 +242,10 @@ class AbstractDetector(eqx.Module):
             variance_source: Model variance or a delivered uncertainty plane.
             zero_point: Optional multiplicative calibration declaring
                 source_quantity, target_quantity and a scalar or per-band scale.
+            pedestal: Concrete electronic pedestal, a scalar or a (W, ny, nx)
+                plane in the observable unit, for a count law. The data minus
+                the pedestal must lie on the count lattice. A continuous law
+                refuses it: give that pedestal as ``offset`` to the score.
 
         Returns:
             Bound observation in the detector observable.
@@ -247,7 +254,7 @@ class AbstractDetector(eqx.Module):
             ValueError: If the quantity, shape, plan or uncertainty is incompatible.
             PrecisionError: If float64 is unavailable.
         """
-        return _bind(self, data, plan, variance_source, zero_point)
+        return _bind(self, data, plan, variance_source, zero_point, pedestal)
 
     def _check_observed(self, observed, valid, plan):
         """Validate the support that can be checked before the trial offset."""
@@ -329,6 +336,9 @@ class AbstractDetector(eqx.Module):
             )
         ):
             raise ValueError("rates spatial shape must match the observation")
+        if self.count_law:
+            _check_count_offset(observation, offset)
+            offset = None
         dtype = float_dtype()
         floored, below, total = _floored_total(rates, valid, dtype)
         observed = jnp.where(valid, observation.observed.astype(dtype), 0.0)
@@ -450,6 +460,53 @@ class AbstractDetector(eqx.Module):
             NotImplementedError: If the detector has no Gaussian whitener.
         """
         raise NotImplementedError("this detector has no Gaussian whitener")
+
+
+def _check_count_offset(observation, offset):
+    """Require a concrete offset equal to the pedestal the binding recorded."""
+    if offset is None:
+        return
+    if not is_concrete(offset):
+        raise ValueError(
+            "a count law takes no traced offset: its pedestal is fixed by "
+            "bind(pedestal=...)"
+        )
+    if observation.pedestal is not None and not is_concrete(observation.pedestal):
+        raise ValueError("an offset cannot be checked against a traced pedestal")
+    given = np.asarray(offset, dtype=np.float64)
+    ndim = observation.observed.ndim
+    if given.ndim == 1 and ndim > 1:
+        given = given.reshape(given.shape + (1,) * (ndim - 1))
+    if np.broadcast_shapes(given.shape, observation.observed.shape) != (
+        observation.observed.shape
+    ):
+        raise ValueError(
+            f"offset of shape {given.shape} would enlarge the observation of "
+            f"shape {observation.observed.shape}; give a scalar, band or image offset"
+        )
+    bound = (
+        np.zeros(())
+        if observation.pedestal is None
+        else np.asarray(observation.pedestal, dtype=np.float64)
+    )
+    try:
+        same = np.array_equal(*np.broadcast_arrays(given, bound))
+    except ValueError:
+        same = False
+    if not same:
+        raise ValueError(
+            f"offset {offset!r} differs from the bound pedestal "
+            f"{None if observation.pedestal is None else bound!r}: a count law "
+            "is scored at the pedestal given to bind"
+        )
+
+
+def _require_concrete_offset(detector, offset):
+    """Refuse a traced offset on a count law."""
+    if detector.count_law and offset is not None and not is_concrete(offset):
+        raise ValueError(
+            f"{type(detector).__name__} is a count law: its offset must be concrete"
+        )
 
 
 def _rate_status(bad):
@@ -670,6 +727,7 @@ class _FrameDetector(AbstractDetector):
             (``spatial`` only when ``sum_bands`` is True).
         """
         _check_electrons(rates)
+        _require_concrete_offset(self, offset)
         if variance is not None:
             raise ValueError("variance is supplied by this detector's model")
 
@@ -747,7 +805,7 @@ class _FrameDetector(AbstractDetector):
             rates.bands,
             "electron",
             planet=_draw_rate(rates, offset),
-            status=rates.status,
+            status=rates._carried_status(),
         )
 
 
@@ -757,12 +815,14 @@ class _PoissonDetector(_FrameDetector):
     Attributes:
         observable: Integrated electron count.
         law: Exact Poisson law.
+        count_law: Electron counts live on a lattice.
         has_information: The Poisson law supplies expected information.
         has_factor: The Poisson law supplies an information factor.
     """
 
     observable: ClassVar[str] = "electron"
     law: ClassVar[Literal["exact"]] = "exact"
+    count_law: ClassVar[bool] = True
     has_information: ClassVar[bool] = True
     has_factor: ClassVar[bool] = True
 
@@ -825,7 +885,7 @@ class _PoissonDetector(_FrameDetector):
         rate_weight = jnp.where(
             use & active_rate, live_time / jnp.sqrt(jnp.where(use, intensity, 1.0)), 0.0
         )
-        return _DiagonalInformation(rate_weight, None, None, status)
+        return _DiagonalInformation(rate_weight, None, None, status, count_law=True)
 
     def fisher_root(self, rates: Rates, plan: FramePlan) -> Array:
         """Return the legacy Poisson Fisher root 2 sqrt(mean).
@@ -1055,6 +1115,7 @@ class IdealDetector(_PoissonDetector):
         Returns:
             Poisson electron counts, shape ``(W, *spatial)``.
         """
+        _require_concrete_offset(self, offset)
         if variance is not None:
             raise ValueError("variance is supplied by this detector's model")
         rate = _draw_rate(rates, offset)
@@ -1217,6 +1278,7 @@ class PoissonDetector(_PoissonDetector):
         Returns:
             Sampled band image in electrons.
         """
+        _require_concrete_offset(self, offset)
         mean, _ = self.mean_and_variance(
             self._draw_rates(rates, offset), plan, variance=variance
         )
@@ -1414,6 +1476,7 @@ class EMCCDDetector(_FrameDetector):
         observable: Number of frames counted at each pixel.
         law: Exact binomial within the probability accuracy domain.
         aperture_reducible: Thresholding acts on each pixel before summation.
+        count_law: Frame counts live on a lattice.
         has_information: The count law supplies expected information.
         has_factor: The count law supplies an information factor.
         em_gain: Mean output electrons per input electron.
@@ -1426,6 +1489,7 @@ class EMCCDDetector(_FrameDetector):
     observable: ClassVar[str] = "counted frame"
     law: ClassVar[Literal["exact"]] = "exact"
     aperture_reducible: ClassVar[bool] = False
+    count_law: ClassVar[bool] = True
     has_information: ClassVar[bool] = True
     has_factor: ClassVar[bool] = True
     em_gain: Array
@@ -1597,6 +1661,7 @@ class EMCCDDetector(_FrameDetector):
         Returns:
             Counted-frame mean and variance.
         """
+        _require_concrete_offset(self, offset)
         if variance is not None:
             raise ValueError("variance is supplied by this detector's model")
         lam, _, frames = self._frame_input(rates, plan)
@@ -1626,6 +1691,7 @@ class EMCCDDetector(_FrameDetector):
         Returns:
             Sampled counts plus the pedestal.
         """
+        _require_concrete_offset(self, offset)
         if variance is not None:
             raise ValueError("variance is supplied by this detector's model")
         lam, _, frames = self._frame_input(rates, plan, sampling=True, offset=offset)
@@ -1704,4 +1770,4 @@ class EMCCDDetector(_FrameDetector):
             jnp.sqrt(frames) * time * slope,
             0.0,
         )
-        return _DiagonalInformation(weight, None, None, status)
+        return _DiagonalInformation(weight, None, None, status, count_law=True)
