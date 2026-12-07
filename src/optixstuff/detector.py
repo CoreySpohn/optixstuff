@@ -111,7 +111,9 @@ class AbstractDetector(eqx.Module):
     Geometry is static because resampling operators and the bound image use
     that geometry. The law consumes band-integrated electron/s per pixel. With a
     ``pixel_response`` installed, the scores accept only detector-frame rates,
-    the output of ``SelectedInstrument.detector_frame``.
+    the output of ``SelectedInstrument.detector_frame``. A subclass that
+    overrides a public score keeps that refusal, which
+    ``check_detector_contract`` in ``optixstuff.testing`` checks.
     Rate and electronic-offset tangents have the shape of the bound image.
 
     Attributes:

@@ -20,6 +20,7 @@ from optixstuff.data import ExposureData
 from optixstuff.detector import AbstractDetector
 from optixstuff.information import AbstractInformation
 from optixstuff.observation import Observation, stack_observations
+from optixstuff.rates import _in_frame
 from optixstuff.status import INFEASIBLE_RATE
 
 __all__ = [
@@ -81,13 +82,25 @@ def _is_concrete(cls):
     return not pending
 
 
+def _same_leaf(a, b) -> bool:
+    """Compare two leaves by shape, dtype and value, NaN matching NaN."""
+    a, b = np.asarray(a), np.asarray(b)
+    inexact = np.issubdtype(a.dtype, np.inexact)
+    return (
+        a.shape == b.shape
+        and a.dtype == b.dtype
+        and np.array_equal(a, b, equal_nan=inexact)
+    )
+
+
 def check_record_subclass(record, base: type) -> None:
     """Check a subclass of an extensible optixstuff record against the field rules.
 
     Every init field the subclass adds to ``base``, or redeclares, must be
-    keyword-only, so a field later added to ``base`` cannot reorder or break the
-    subclass constructor. The record must also rebuild from its own init fields
-    passed by keyword, to an equal record. Run it over one instance of each of
+    keyword-only, both as a field and in a custom constructor, so a field later
+    added to ``base`` cannot reorder or break the subclass constructor. The
+    record must also rebuild from its own init fields passed by keyword, to an
+    equal record (NaN entries match NaN). Run it over one instance of each of
     your subclasses of an optixstuff record.
 
     Args:
@@ -106,15 +119,25 @@ def check_record_subclass(record, base: type) -> None:
         f"{cls.__name__} is not a subclass of {base.__name__}",
     )
     inherited = {field.name: field for field in dataclasses.fields(base)}
+    own = [
+        field
+        for field in dataclasses.fields(cls)
+        if field.init and inherited.get(field.name) is not field
+    ]
+    parameters = inspect.signature(cls.__init__).parameters
     positional = [
         field.name
-        for field in dataclasses.fields(cls)
-        if field.init and not field.kw_only and inherited.get(field.name) is not field
+        for field in own
+        if not field.kw_only
+        or (
+            field.name in parameters
+            and parameters[field.name].kind is not inspect.Parameter.KEYWORD_ONLY
+        )
     ]
     _require(
         not positional,
         f"{cls.__name__} adds or redeclares positional fields {positional}; "
-        "declare them with kw_only=True",
+        "declare them with kw_only=True and keep them keyword-only in __init__",
     )
     values = {
         field.name: getattr(record, field.name)
@@ -127,8 +150,10 @@ def check_record_subclass(record, base: type) -> None:
         raise AssertionError(
             f"{cls.__name__} does not build from its fields by keyword: {error}"
         ) from error
+    rebuilt_leaves, rebuilt_tree = jax.tree_util.tree_flatten(rebuilt)
+    leaves, tree = jax.tree_util.tree_flatten(record)
     _require(
-        bool(eqx.tree_equal(rebuilt, record)),
+        rebuilt_tree == tree and all(map(_same_leaf, rebuilt_leaves, leaves)),
         f"{cls.__name__} built by keyword differs from the record",
     )
 
@@ -172,10 +197,14 @@ def check_detector_contract(
 ) -> None:
     """Exercise a bound exposure through the detector's declared capabilities.
 
+    A detector with a ``pixel_response`` must refuse raw electrons in every
+    score, naming ``detector_frame``; pass it rates in the detector frame.
+
     Args:
         detector: Detector instance from any package.
         observation: Valid bound exposure at an interior point of the law.
-        rates: Band-integrated electron rates for that exposure.
+        rates: Band-integrated electron rates for that exposure, in the detector
+            frame when a pixel response is installed.
         key: JAX random key for the draw.
         require_count_law_declaration: Require the detector or an intermediate
             base to declare count_law explicitly.
@@ -264,6 +293,17 @@ def check_detector_contract(
         if detector.has_factor:
             factored = information.factor_transpose(information.factor(tangent))
             _check_information_shape(factored, tangent, detector.count_law)
+    if detector.pixel_response is not None:
+        raw = _in_frame(rates, "raw")
+        scores = [detector.log_prob, detector.status]
+        if detector.pixels_independent:
+            scores.append(detector.pixel_log_prob)
+        if detector.has_information:
+            scores.append(detector.information)
+        for score in scores:
+            _check_refusal(
+                lambda score=score: score(observation, raw), "detector_frame"
+            )
 
 
 def _check_information_shape(product, tangent, count_law):

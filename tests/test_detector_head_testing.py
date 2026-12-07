@@ -81,6 +81,22 @@ def test_downstream_detector_contract():
     testing.check_likelihood_normalization(
         detector, observation, rate, (jnp.arange(80),)
     )
+    # A pixel response must make every score refuse raw electrons; the toy
+    # delegates its scores to a backend without one, so it does not.
+    response = ox.PixelResponse(ipc_kernel=jnp.zeros((3, 3)).at[1, 1].set(1.0))
+    framed = rates([[[1.8]]], frame="detector")
+    for responsive, refuses in (
+        (make_detector(ox.IdealDetector, pixel_response=response), True),
+        (make_detector(ToyDetector, pixel_response=response, **hardware), False),
+    ):
+        observation = bound(responsive, [[[2.0]]], plan)
+        if refuses:
+            testing.check_detector_contract(responsive, observation, framed, key=key)
+        else:
+            with pytest.raises(AssertionError, match="detector_frame"):
+                testing.check_detector_contract(
+                    responsive, observation, framed, key=key
+                )
     broken = make_detector(BrokenDetector, **hardware)
     with pytest.raises(AssertionError, match="draw shape"):
         testing.check_detector_contract(

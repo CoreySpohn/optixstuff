@@ -79,6 +79,16 @@ class _RedeclaredInformation(ox.AbstractInformation):
     status: Array
 
 
+class _PositionalInitInformation(ox.AbstractInformation):
+    """Keyword-only field that a custom constructor takes positionally."""
+
+    weight: Array = eqx.field(kw_only=True)
+
+    def __init__(self, weight, *, status=0):
+        self.weight = weight
+        self.status = status
+
+
 class _RenamedInformation(ox.AbstractInformation):
     """Keyword-only field behind a constructor that does not name it."""
 
@@ -91,18 +101,24 @@ class _RenamedInformation(ox.AbstractInformation):
 def test_record_subclass_check():
     """Fails if the subclass check passes a positional or unbuildable subclass.
 
-    A keyword-only addition passes. A positional addition, a positional
-    redeclaration of a base field, and a constructor that cannot rebuild the
-    record from its fields by keyword each fail.
+    A keyword-only addition passes, also with NaN probe errors. A positional
+    addition, a positional redeclaration of a base field, a constructor that
+    takes an added field positionally, and a constructor that cannot rebuild
+    the record from its fields by keyword each fail.
     """
     base = _record(jnp.ones(1), jnp.ones((1, 1)), jnp.ones(1))
     fields = {f.name: getattr(base, f.name) for f in dataclasses.fields(base)}
     check_record_subclass(
         _AffineRemainder(**fields, linear_path=True), ox.LinearRemainder
     )
+    nan_errors = fields | {"probe_errors": jnp.full((1, 1), jnp.nan)}
+    check_record_subclass(
+        _AffineRemainder(**nan_errors, linear_path=True), ox.LinearRemainder
+    )
     weight = jnp.ones(2)
     for record, message in (
         (_PositionalInformation(weight), "weight"),
+        (_PositionalInitInformation(weight), "weight"),
         (_RedeclaredInformation(jnp.int32(0), weight=weight), "status"),
         (_RenamedInformation(weight), "by keyword"),
     ):
