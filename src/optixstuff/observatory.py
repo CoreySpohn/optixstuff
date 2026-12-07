@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Mapping
 
 import equinox as eqx
+import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import arcsec2mas
 from hwoutils.provenance import build_stamps, compare_stamps
@@ -18,9 +20,11 @@ from optixstuff.exposure import Exposure, FramePlan, Pointing
 from optixstuff.instrument import Instrument, WarmEmission, train_throughput
 from optixstuff.optical_elements import AbstractOpticalElement, check_element_names
 from optixstuff.pupil import AbstractPupil, check_pupil_matches_frame
+from optixstuff.rates import Rates
 from optixstuff.speckle import AbstractSpeckleField
 from optixstuff.spectral import Band
 from optixstuff.surface import AbstractSurface
+from optixstuff.zero_point import ZeroPoint
 
 __all__ = [
     "Observatory",
@@ -432,6 +436,111 @@ class SelectedInstrument(eqx.Module):
         """The flux scale of the configuration."""
         return self.instrument.flux_scale
 
+    def zero_point(self, band: Band) -> ZeroPoint:
+        """Read the calibration for an observing band.
+
+        Args:
+            band: Wavelength band to calibrate.
+
+        Returns:
+            Zero point installed for the band.
+
+        Raises:
+            ValueError: If the selected configuration has no record for the band.
+        """
+        for record in self.instrument.zero_points:
+            if record.band == band:
+                return record
+        raise ValueError(f"instrument {self.name!r} has no zero point for {band!r}")
+
+    def calibrated_electrons(
+        self,
+        node_images: Mapping[str, Array],
+        node_flux_density: Mapping[str, Array],
+        *,
+        band: Band,
+        thermal_electrons: Array | float | None = None,
+    ) -> Rates:
+        """Apply the band calibration to the unweighted images of sky sources.
+
+        Args:
+            node_images: Fractions of entrance-pupil photons in each pixel at
+                each node, shape (Q, *spatial), keyed by sky component.
+            node_flux_density: Photon/s/m^2/nm at the nodes, shape (Q,), keyed
+                by the same components. Values may be signed.
+            band: Band whose zero point supplies the gains.
+            thermal_electrons: Optional electron/s per pixel, scalar or
+                broadcastable to the output shape. For a thermal-only image,
+                the spatial shape is the detector shape.
+
+        Returns:
+            Band-integrated electron/s in Rates with a leading band axis.
+
+        Raises:
+            ValueError: If calibration is missing, keys differ or are invalid,
+                or component shapes are incompatible with the calibration.
+        """
+        keys = node_images.keys() | node_flux_density.keys()
+        if "thermal" in keys:
+            raise ValueError("thermal emission is not calibrated by the zero point")
+        unknown = keys.difference(Rates.component_names())
+        if unknown:
+            raise ValueError(f"unknown sky components: {sorted(unknown)}")
+        if node_images.keys() != node_flux_density.keys():
+            raise ValueError(
+                "node_images and node_flux_density must have the same keys"
+            )
+        node_gain = self.zero_point(band).node_gain
+        components = {}
+        for name, image in node_images.items():
+            flux = node_flux_density[name]
+            if image.shape[:1] != node_gain.shape or flux.shape != node_gain.shape:
+                raise ValueError(
+                    f"{name} needs {node_gain.size} nodes in both image "
+                    "and flux density"
+                )
+            rate = self.flux_scale * jnp.tensordot(node_gain * flux, image, axes=1)
+            components[name] = rate[None, ...]
+        if thermal_electrons is not None and (
+            not components or jnp.ndim(thermal_electrons)
+        ):
+            shape = (
+                jnp.broadcast_shapes(*(value.shape for value in components.values()))
+                if components
+                else (1, *self.detector.shape)
+            )
+            thermal_electrons = jnp.broadcast_to(thermal_electrons, shape)
+        return self.detector_frame(
+            Rates((band,), "electron", thermal=thermal_electrons, **components)
+        )
+
+    def detector_frame(self, electron_rates: Rates, *, conditions=None) -> Rates:
+        """Accept band-integrated electrons from either calibration route.
+
+        Args:
+            electron_rates: Band-integrated Rates in electron/s.
+            conditions: Optional detector response conditions, currently unsupported.
+
+        Returns:
+            The supplied electron rates.
+
+        Raises:
+            ValueError: If the input is not band-integrated electron rates.
+            NotImplementedError: If detector response conditions are specified.
+        """
+        if (
+            not isinstance(electron_rates, Rates)
+            or electron_rates.carrier != "electron"
+            or electron_rates.spectral
+        ):
+            raise ValueError(
+                "detector_frame requires band-integrated electron Rates; "
+                "the photon route must go through detector.electrons first"
+            )
+        if conditions is not None:
+            raise NotImplementedError("no detector response records are installed yet")
+        return electron_rates
+
     @property
     def pupil_match(self) -> str:
         """``"matched"`` or ``"unverified"``, a display verdict only.
@@ -555,12 +664,13 @@ class SelectedInstrument(eqx.Module):
         each of their non-static fields is one read, so a field added to either
         (or to a subclass) is listed without any consumer being edited. A part
         is read as a whole, so a leaf added to a detector, an element or any
-        other part lies under a listed path. Two parts are not listed. The
-        coronagraph is left to the product, because the children it reads
+        other part lies under a listed path. The coronagraph is left to the
+        product, because the children it reads
         depend on the quadrature it is built for. A disperser the
         configuration lacks forms no dispersed image and reads nothing; the
         other optional parts are listed even when empty, because setting one
         later changes the image. An unset telescope surface is not listed either.
+        Zero points calibrate electron rates after the node images are produced.
 
         Returns:
             Paths from the observatory, in name-key form, in field order:
@@ -571,7 +681,7 @@ class SelectedInstrument(eqx.Module):
         reads += [
             f"{self.owner_path()}.{name}"
             for name in _read_fields(self.instrument)
-            if name != "coronagraph"
+            if name not in ("coronagraph", "zero_points")
         ]
         return tuple(reads)
 
