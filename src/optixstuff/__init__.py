@@ -62,8 +62,7 @@ from optixstuff.instrument import Instrument, WarmEmission
 from optixstuff.linear_remainder import (
     LinearRemainder,
     bracket_tail,
-    measure_remainder,
-    remainder_bound,
+    l2_norm,
     tail_resolved,
 )
 from optixstuff.observation import Observation, stack_observations
@@ -215,14 +214,13 @@ __all__ = [  # noqa: RUF022
     "exposure_time",
     "frames_for_time",
     "hardware_facts",
+    "l2_norm",
     "load_psflet_pack",
-    "measure_remainder",
     "merge_status",
     "moment_rate",
     "per_pixel_rate",
     "performance_curves",
     "quadrature_facts",
-    "remainder_bound",
     "require_selected",
     "require_tiling",
     "save_psflet_pack",

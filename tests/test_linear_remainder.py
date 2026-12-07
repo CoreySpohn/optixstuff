@@ -17,8 +17,7 @@ from optixstuff import (
     OUT_OF_LINEAR_RANGE,
     LinearRemainder,
     bracket_tail,
-    measure_remainder,
-    remainder_bound,
+    l2_norm,
     tail_resolved,
 )
 
@@ -105,13 +104,13 @@ def test_pointwise_taylor_bound(precision):
     rhs = (real**2 + imag**2) / 2 * jnp.exp(jnp.maximum(real, 0))
     basis = jnp.array([[1.0], [1j]], dtype=z.dtype)
     eps = jnp.stack([real, imag], axis=-1)
-    _assert_ulps(remainder_bound(1.0, field, basis, eps), rhs, 8)
+    _assert_ulps(LinearRemainder.pointwise_bound(1.0, field, basis, eps), rhs, 8)
     assert jnp.all(jnp.abs(jnp.exp(z) - 1 - z) <= rhs + ulps(8, rhs))
 
     phase = imag[:, 0]
     rhs_phase = phase**2 / 2
     _assert_ulps(
-        remainder_bound(
+        LinearRemainder.pointwise_bound(
             1.0, field, field[None], phase[:, None], factor=1j, pure_phase=True
         ),
         rhs_phase,
@@ -121,7 +120,7 @@ def test_pointwise_taylor_bound(precision):
     assert jnp.all(exact_phase_error <= rhs_phase + ulps(8, rhs_phase))
 
     with pytest.raises(ValueError):
-        remainder_bound(1.0, jnp.zeros_like(field), basis, eps)
+        LinearRemainder.pointwise_bound(1.0, jnp.zeros_like(field), basis, eps)
 
 
 @vv.case("speckle-contract", "code-verification")
@@ -137,7 +136,7 @@ def test_pointwise_bound_uses_nonzero_field_support(precision):
     basis = jnp.array([[large_exponent, 1.0]], dtype=precision)
     eps = jnp.ones(1, dtype=precision)
     expected = jnp.exp(eps[0]) / 2
-    _assert_ulps(remainder_bound(1.0, field, basis, eps), expected, 8)
+    _assert_ulps(LinearRemainder.pointwise_bound(1.0, field, basis, eps), expected, 8)
 
 
 @vv.case("speckle-contract", "code-verification")
@@ -173,7 +172,9 @@ def test_large_path_gain_keeps_a_small_phase_bound(precision):
     expected = jnp.asarray(gain * phase * phase / 2, dtype=precision)
     assert expected > 0
     _assert_ulps(record.bound(eps), expected, 8)
-    pointwise = remainder_bound(gain, field, field[None], eps, pure_phase=True)
+    pointwise = LinearRemainder.pointwise_bound(
+        gain, field, field[None], eps, pure_phase=True
+    )
     _assert_ulps(pointwise, expected, 8)
     assert record.status(eps, expected / 2) == OUT_OF_LINEAR_RANGE
     assert record.status(eps, expected * 2) == 0
@@ -250,7 +251,7 @@ def test_propagated_residual_is_bounded(pure_phase, precision):
             )
             / field_norm
         )
-        pointwise = remainder_bound(
+        pointwise = LinearRemainder.pointwise_bound(
             path_gain, field, basis, eps, factor=factor, pure_phase=pure_phase
         )
         bound = jax.vmap(record.bound)(eps)
@@ -298,16 +299,14 @@ def test_diagnostic_radius_misses_an_unsampled_direction(precision):
     # The radial certificate has coefficient 9/2, above the maximum 17/8
     # coefficient of the planted quadratic by Cauchy-Schwarz.
     record = _record(field, 3 * bad_direction[:, None], scale)
-    measured = measure_remainder(
+    measured = record.probe(
         exact,
         linear,
-        scale=scale,
         field_norm=jnp.linalg.norm(field),
         tolerance=tolerance,
         radii=radii,
         n_probes=n_probes,
         seed=0,
-        record=record,
     )
     assert measured.suggested_radius == radii[-1]
     eps_bad = measured.suggested_radius * bad_direction
@@ -337,7 +336,7 @@ def test_small_phase_bound_is_sharp(precision, vv_record):
     phase = amplitudes[:, None] * mode
     field_norm = jnp.linalg.norm(field)
     expected = jnp.linalg.norm(field * phase**2, axis=-1) / (2 * field_norm)
-    bound = remainder_bound(
+    bound = LinearRemainder.pointwise_bound(
         1.0, field, mode[None], amplitudes[:, None], factor=1j, pure_phase=True
     )
     _assert_ulps(bound, expected, 8)
@@ -517,16 +516,14 @@ def test_measurement_uses_physical_probes_and_a_holdout(precision):
     tolerance = 1.0001 * expected_errors[:, 0].max()
     record = _record(field, basis, scale)
     options = dict(
-        scale=scale,
         field_norm=field_norm,
         tolerance=tolerance,
         radii=radii,
         n_probes=n_probes,
         seed=0,
         weight=weight,
-        record=record,
     )
-    measured = measure_remainder(exact, linear, **options)
+    measured = record.probe(exact, linear, **options)
     _assert_ulps(measured.probe_radii, jnp.linalg.norm(eps_used, axis=-1), 16)
     _assert_ulps(measured.probe_errors, expected_errors, 16)
     assert measured.suggested_radius == 1.0
@@ -540,30 +537,21 @@ def test_measurement_uses_physical_probes_and_a_holdout(precision):
         measured.exceedance_upper, jnp.asarray(expected_upper, dtype=precision), 8
     )
 
-    rescaled = measure_remainder(
-        exact,
-        linear,
-        **(
-            options
-            | dict(
-                scale=scale * 2,
-                radii=radii / 2,
-                record=_record(field, basis, scale * 2),
-            )
-        ),
+    rescaled = _record(field, basis, scale * 2).probe(
+        exact, linear, **(options | dict(radii=radii / 2))
     )
     _assert_ulps(rescaled.probe_radii, measured.probe_radii, 8)
     _assert_ulps(rescaled.probe_errors, measured.probe_errors, 8)
 
     for invalid in (dict(weight=jnp.zeros_like(weight)), dict(field_norm=0.0)):
         with pytest.raises(ValueError):
-            measure_remainder(exact, linear, **(options | invalid))
+            record.probe(exact, linear, **(options | invalid))
 
     def below_floor(eps):
         return jnp.full_like(field, roundoff(field_norm) / 4)
 
     with pytest.raises(ValueError):
-        measure_remainder(below_floor, linear, **options)
+        record.probe(below_floor, linear, **options)
 
 
 @vv.case("speckle-contract", "code-verification")
@@ -594,3 +582,21 @@ def test_status_and_bound_transformations(precision):
     derivative = jax.grad(record.bound)(eps[0])
     assert jnp.all(jnp.isfinite(derivative))
     _assert_ulps(derivative, jnp.array([0.25, 1.0], dtype=precision), 8)
+
+
+@vv.case("speckle-contract", "code-verification")
+def test_l2_norm_keeps_range_at_extreme_magnitudes(precision):
+    """Fails if the public norm squares before rescaling, overflowing or underflowing.
+
+    Rows (3, 4) scaled by the largest and smallest normal powers of two that keep
+    the norm representable have the exact norm 5 times the scale: rescaling by
+    a power-of-two peak is exact. Two rounding operations allowed.
+
+    Args:
+        precision: Active floating-point test lane.
+    """
+    info = np.finfo(precision)
+    scales = np.array([2.0 ** (info.maxexp - 4), 2.0**info.minexp], dtype=precision)
+    values = jnp.asarray(scales[:, None] * np.array([3.0, 4.0], dtype=precision))
+    _assert_ulps(l2_norm(values, axis=-1), jnp.asarray(5 * scales), 2)
+    _assert_ulps(l2_norm(values[0]), jnp.asarray(5 * scales[0]), 2)

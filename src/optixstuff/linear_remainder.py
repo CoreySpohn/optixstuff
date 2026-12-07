@@ -24,8 +24,20 @@ def _sqrt_at_zero(squared):
 
 
 @eqx.filter_jit
-def _l2_norm(values, axis=None):
-    """Rescale before squaring if the sum of squares may leave normal range."""
+def l2_norm(values: ArrayLike, axis: int | tuple[int, ...] | None = None) -> Array:
+    """Euclidean norm that keeps range when the sum of squares would not.
+
+    Where the peak magnitude along the reduced axes could overflow or underflow
+    once squared, the values are divided by that peak first and the norm is
+    scaled back. The derivative at a zero vector is zero, not NaN.
+
+    Args:
+        values: Real or complex values.
+        axis: Axis or axes to reduce; None reduces all of them.
+
+    Returns:
+        The norm along ``axis``, real, in the dtype of ``abs(values)``.
+    """
     magnitude = jnp.abs(values)
     peak = jnp.max(magnitude, axis=axis, keepdims=True, initial=0)
     limits = jnp.finfo(magnitude.dtype)
@@ -37,58 +49,6 @@ def _l2_norm(values, axis=None):
     )
     squared = jnp.sum((magnitude / scale) ** 2, axis=axis)
     return jnp.squeeze(scale, axis=axis) * _sqrt_at_zero(squared)
-
-
-def remainder_bound(
-    path_gain: ArrayLike,
-    field: ArrayLike,
-    basis: ArrayLike,
-    eps: ArrayLike,
-    *,
-    factor: ArrayLike = 1.0,
-    pure_phase: bool = False,
-) -> Array:
-    """Bound the propagated Taylor remainder for each command proposal.
-
-    Args:
-        path_gain: Product of the subsequent field operator-norm bounds.
-        field: Fixed real or complex input field on the grid.
-        basis: Command basis with shape ``(m, *grid)``.
-        eps: Physical coefficients with shape (..., m).
-        factor: Real or complex multiplier broadcastable to the perturbation.
-        pure_phase: Whether the perturbation is purely imaginary. This is
-            a static argument under JIT.
-
-    Returns:
-        The relative field-error bound per proposal, normalized by the fixed
-        input field norm. The bound also applies after weighting by sqrt(w)
-        for any focal-plane weights w between zero and one.
-
-    Raises:
-        ValueError: If the reference field has zero norm on the host.
-    """
-    magnitude = jnp.abs(field)
-    peak = jnp.max(magnitude, initial=0)
-    if not is_traced(peak) and peak == 0:
-        raise ValueError("reference field must have nonzero norm")
-    normalized_field = magnitude / peak
-
-    z = jnp.asarray(factor) * jnp.tensordot(eps, basis, axes=((-1,), (0,)))
-    # The remainder vanishes at dark input pixels even if exp(z) overflows.
-    z = jnp.where(magnitude == 0, 0, z)
-    path_gain = jnp.asarray(path_gain)
-    half_gain = path_gain / 2
-    if pure_phase:
-        # Fold the gain in before squaring so a small phase keeps its bound.
-        pointwise = jnp.abs(jnp.sqrt(half_gain) * z) ** 2
-        gain = 1
-    else:
-        pointwise = jnp.abs(z) ** 2 * jnp.exp(jnp.maximum(z.real, 0))
-        gain = half_gain
-    grid_axes = tuple(range(-magnitude.ndim, 0))
-    relative = _l2_norm(normalized_field * pointwise, axis=grid_axes)
-    relative = relative / jnp.linalg.norm(normalized_field)
-    return jnp.where(path_gain == 0, 0, gain * relative)
 
 
 class LinearRemainder(eqx.Module):
@@ -144,7 +104,7 @@ class LinearRemainder(eqx.Module):
         Returns:
             The scaled norm for each proposal.
         """
-        return _l2_norm(eps / self.scale, axis=-1)
+        return l2_norm(eps / self.scale, axis=-1)
 
     def bound(self, eps: ArrayLike) -> Array:
         """Bound the relative field error in the worst direction.
@@ -237,6 +197,62 @@ class LinearRemainder(eqx.Module):
         delta = jnp.asarray(delta)
         return delta * (2 * jnp.asarray(region_norm) + delta)
 
+    @staticmethod
+    def pointwise_bound(
+        path_gain: ArrayLike,
+        field: ArrayLike,
+        basis: ArrayLike,
+        eps: ArrayLike,
+        *,
+        factor: ArrayLike = 1.0,
+        pure_phase: bool = False,
+    ) -> Array:
+        """Bound the propagated Taylor remainder for each command proposal.
+
+        Unlike :meth:`bound`, which bounds the worst direction from the row
+        gain, this evaluates the remainder pixel by pixel on the field grid for
+        the given coefficients.
+
+        Args:
+            path_gain: Product of the subsequent field operator-norm bounds.
+            field: Fixed real or complex input field on the grid.
+            basis: Command basis with shape ``(m, *grid)``.
+            eps: Physical coefficients with shape (..., m).
+            factor: Real or complex multiplier broadcastable to the perturbation.
+            pure_phase: Whether the perturbation is purely imaginary. This is
+                a static argument under JIT.
+
+        Returns:
+            The relative field-error bound per proposal, normalized by the fixed
+            input field norm. The bound also applies after weighting by sqrt(w)
+            for any focal-plane weights w between zero and one.
+
+        Raises:
+            ValueError: If the reference field has zero norm on the host.
+        """
+        magnitude = jnp.abs(field)
+        peak = jnp.max(magnitude, initial=0)
+        if not is_traced(peak) and peak == 0:
+            raise ValueError("reference field must have nonzero norm")
+        normalized_field = magnitude / peak
+
+        z = jnp.asarray(factor) * jnp.tensordot(eps, basis, axes=((-1,), (0,)))
+        # The remainder vanishes at dark input pixels even if exp(z) overflows.
+        z = jnp.where(magnitude == 0, 0, z)
+        path_gain = jnp.asarray(path_gain)
+        half_gain = path_gain / 2
+        if pure_phase:
+            # Fold the gain in before squaring so a small phase keeps its bound.
+            pointwise = jnp.abs(jnp.sqrt(half_gain) * z) ** 2
+            gain = 1
+        else:
+            pointwise = jnp.abs(z) ** 2 * jnp.exp(jnp.maximum(z.real, 0))
+            gain = half_gain
+        grid_axes = tuple(range(-magnitude.ndim, 0))
+        relative = l2_norm(normalized_field * pointwise, axis=grid_axes)
+        relative = relative / jnp.linalg.norm(normalized_field)
+        return jnp.where(path_gain == 0, 0, gain * relative)
+
     @classmethod
     def from_basis(
         cls,
@@ -274,7 +290,7 @@ class LinearRemainder(eqx.Module):
         dtype = jnp.result_type(field.real, factored_basis.real, 1.0)
         scale = jnp.asarray(scale, dtype=dtype)
         scaled_basis = factored_basis * scale.reshape((-1,) + (1,) * field.ndim)
-        row_gain = jnp.max(_l2_norm(scaled_basis, axis=0))
+        row_gain = jnp.max(l2_norm(scaled_basis, axis=0))
         return cls(
             command_law=command_law,
             bounded=bounded,
@@ -288,6 +304,110 @@ class LinearRemainder(eqx.Module):
             probe_errors=jnp.empty((0, 0), dtype=dtype),
             suggested_radius=jnp.zeros((), dtype=dtype),
             exceedance_upper=jnp.ones((), dtype=dtype),
+        )
+
+    def probe(
+        self,
+        exact: Callable[[Array], Array],
+        linear: Callable[[Array], Array],
+        *,
+        field_norm: ArrayLike,
+        tolerance: ArrayLike,
+        radii: ArrayLike,
+        n_probes: int,
+        seed: int,
+        weight: ArrayLike | None = None,
+    ) -> "LinearRemainder":
+        """Measure field residuals and assess the suggested radius on held-out draws.
+
+        Probe directions are drawn in scaled command coordinates and converted
+        to physical coefficients with this record's ``scale``.
+
+        Args:
+            exact: Map from physical coefficients of shape (m,) to the exact field.
+            linear: Map from physical coefficients of shape (m,) to the linear field.
+            field_norm: Fixed positive reference norm of the input field.
+            tolerance: Allowed relative field error for choosing the suggested radius.
+            radii: One-dimensional array of radii in scaled command coordinates.
+            n_probes: Number of directions in each of the selection and holdout sets.
+            seed: JAX seed for selection. The holdout uses seed + 1.
+            weight: Optional field-grid weights in [0, 1]. Defaults to unit weights.
+
+        Returns:
+            This record with physical probe norms, relative errors, the largest
+            passing scaled radius (zero if none), and a 95 percent
+            Clopper-Pearson upper bound on the held-out exceedance probability.
+            A nonfinite probe or held-out error sets the probe status to
+            NONFINITE and returns a radius of zero and an upper bound of one.
+
+        Raises:
+            ValueError: If the reference norm or probe count is nonpositive, a
+                radius or weight is invalid, weights are all zero, or a residual
+                at a measured radius is below the precision floor.
+        """
+        require_range("field_norm", field_norm, 0, open_low=True)
+        require_range("radii", radii, 0)
+        if n_probes <= 0:
+            raise ValueError("n_probes must be positive")
+        sqrt_weight = 1.0
+        if weight is not None:
+            require_range("weight", weight, 0, 1)
+            sqrt_weight = jnp.sqrt(jnp.asarray(weight))
+            if not jnp.any(sqrt_weight):
+                raise ValueError("weight must contain a positive value")
+
+        scale = self.scale
+        radii = jnp.asarray(radii, dtype=scale.dtype)
+        floor = roundoff(field_norm)
+
+        def sample_directions(key):
+            normal = jax.random.normal(key, (n_probes, scale.size), dtype=scale.dtype)
+            return (normal / jnp.linalg.norm(normal, axis=-1, keepdims=True)) * scale
+
+        def residual(eps):
+            return l2_norm(sqrt_weight * (exact(eps) - linear(eps)))
+
+        directions = sample_directions(jax.random.key(seed))
+        proposals = directions[:, None, :] * radii[None, :, None]
+        residuals = jax.vmap(jax.vmap(residual))(proposals)
+        if jnp.any(residuals < floor):
+            raise ValueError("probe residual is below the precision floor")
+        errors = residuals / field_norm
+        passing = jnp.max(errors, axis=0) <= tolerance
+        suggested_radius = jnp.max(jnp.where(passing, radii, 0), initial=0)
+
+        holdout = sample_directions(jax.random.key(seed + 1)) * suggested_radius
+        holdout_residuals = jax.vmap(residual)(holdout)
+        holdout_errors = holdout_residuals / field_norm
+        finite_holdout = jnp.isfinite(holdout_errors)
+        # A fallback zero radius is used when no measured radius passes.
+        if jnp.any(passing) and jnp.any(finite_holdout & (holdout_residuals < floor)):
+            raise ValueError("holdout residual is below the precision floor")
+        if jnp.all(finite_holdout) and jnp.all(jnp.isfinite(errors)):
+            k = int(jnp.count_nonzero(holdout_errors > tolerance))
+            upper = 1.0 if k == n_probes else beta.ppf(0.95, k + 1, n_probes - k)
+            probe_status = 0
+        else:
+            suggested_radius = jnp.zeros_like(suggested_radius)
+            upper = 1.0
+            probe_status = NONFINITE
+
+        return eqx.tree_at(
+            lambda r: (
+                r.probe_radii,
+                r.probe_errors,
+                r.suggested_radius,
+                r.exceedance_upper,
+                r.probe_status,
+            ),
+            self,
+            (
+                l2_norm(proposals, axis=-1),
+                errors,
+                suggested_radius,
+                jnp.asarray(upper, dtype=scale.dtype),
+                jnp.int32(probe_status),
+            ),
         )
 
 
@@ -324,108 +444,3 @@ def tail_resolved(p_tail_requested: ArrayLike, p_out: ArrayLike) -> Array:
         Boolean array indicating where the out-of-range budget is met.
     """
     return jnp.asarray(p_out) <= jnp.asarray(p_tail_requested) / 10
-
-
-def measure_remainder(
-    exact: Callable[[Array], Array],
-    linear: Callable[[Array], Array],
-    *,
-    scale: ArrayLike,
-    field_norm: ArrayLike,
-    tolerance: ArrayLike,
-    radii: ArrayLike,
-    n_probes: int,
-    seed: int,
-    weight: ArrayLike | None = None,
-    record: LinearRemainder,
-) -> LinearRemainder:
-    """Measure field residuals and assess the suggested radius on held-out draws.
-
-    Args:
-        exact: Map from physical coefficients of shape (m,) to the exact field.
-        linear: Map from physical coefficients of shape (m,) to the linear field.
-        scale: Physical command scale for each of the m modes.
-        field_norm: Fixed positive reference norm of the input field.
-        tolerance: Allowed relative field error for choosing the suggested radius.
-        radii: One-dimensional array of radii in scaled command coordinates.
-        n_probes: Number of directions in each of the selection and holdout sets.
-        seed: JAX seed for selection. The holdout uses seed + 1.
-        weight: Optional field-grid weights in [0, 1]. Defaults to unit weights.
-        record: Analytic bound record to augment with the measurements.
-
-    Returns:
-        The record with physical probe norms, relative errors, the largest
-        passing scaled radius (zero if none), and a 95 percent Clopper-Pearson
-        upper bound on the held-out exceedance probability. A nonfinite
-        probe or held-out error sets the probe status to NONFINITE and
-        returns a radius of zero and an upper bound of one.
-
-    Raises:
-        ValueError: If the reference norm or probe count is nonpositive, a
-            radius or weight is invalid, weights are all zero, or a residual
-            at a measured radius is below the precision floor.
-    """
-    require_range("field_norm", field_norm, 0, open_low=True)
-    require_range("radii", radii, 0)
-    if n_probes <= 0:
-        raise ValueError("n_probes must be positive")
-    sqrt_weight = 1.0
-    if weight is not None:
-        require_range("weight", weight, 0, 1)
-        sqrt_weight = jnp.sqrt(jnp.asarray(weight))
-        if not jnp.any(sqrt_weight):
-            raise ValueError("weight must contain a positive value")
-
-    scale = jnp.asarray(scale, dtype=record.scale.dtype)
-    radii = jnp.asarray(radii, dtype=scale.dtype)
-    floor = roundoff(field_norm)
-
-    def sample_directions(key):
-        normal = jax.random.normal(key, (n_probes, scale.size), dtype=scale.dtype)
-        return (normal / jnp.linalg.norm(normal, axis=-1, keepdims=True)) * scale
-
-    def residual(eps):
-        return _l2_norm(sqrt_weight * (exact(eps) - linear(eps)))
-
-    directions = sample_directions(jax.random.key(seed))
-    proposals = directions[:, None, :] * radii[None, :, None]
-    residuals = jax.vmap(jax.vmap(residual))(proposals)
-    if jnp.any(residuals < floor):
-        raise ValueError("probe residual is below the precision floor")
-    errors = residuals / field_norm
-    passing = jnp.max(errors, axis=0) <= tolerance
-    suggested_radius = jnp.max(jnp.where(passing, radii, 0), initial=0)
-
-    holdout = sample_directions(jax.random.key(seed + 1)) * suggested_radius
-    holdout_residuals = jax.vmap(residual)(holdout)
-    holdout_errors = holdout_residuals / field_norm
-    finite_holdout = jnp.isfinite(holdout_errors)
-    # A fallback zero radius is used when no measured radius passes.
-    if jnp.any(passing) and jnp.any(finite_holdout & (holdout_residuals < floor)):
-        raise ValueError("holdout residual is below the precision floor")
-    if jnp.all(finite_holdout) and jnp.all(jnp.isfinite(errors)):
-        k = int(jnp.count_nonzero(holdout_errors > tolerance))
-        upper = 1.0 if k == n_probes else beta.ppf(0.95, k + 1, n_probes - k)
-        probe_status = 0
-    else:
-        suggested_radius = jnp.zeros_like(suggested_radius)
-        upper = 1.0
-        probe_status = NONFINITE
-
-    return eqx.tree_at(
-        lambda r: (
-            r.probe_radii,
-            r.probe_errors,
-            r.suggested_radius,
-            r.exceedance_upper,
-            r.probe_status,
-        ),
-        record,
-        (
-            _l2_norm(proposals, axis=-1),
-            errors,
-            suggested_radius,
-            jnp.asarray(upper, dtype=scale.dtype),
-            jnp.int32(probe_status),
-        ),
-    )

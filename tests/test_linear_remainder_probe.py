@@ -26,16 +26,14 @@ def _measure(precision, *, nan_holdout):
         error = 0.25 * eps**2
         return jnp.where(eps > 0, jnp.nan, error) if nan_holdout else error
 
-    return ox.measure_remainder(
+    return _record(scale, scale[None], scale).probe(
         exact,
         jnp.zeros_like,
-        scale=scale,
         field_norm=1.0,
         tolerance=0.5,
         radii=jnp.array([0.5, 1.0], dtype=precision),
         n_probes=1,
         seed=42,  # Negative selection and positive holdout in both lanes.
-        record=_record(scale, scale[None], scale),
     )
 
 
@@ -72,16 +70,14 @@ def test_clean_probe_bytes(precision):
 
 def _measure_two_modes(exact, *, seed, n_probes, radii):
     scale = jnp.ones(2)
-    return ox.measure_remainder(
+    return _record(scale, jnp.ones((2, 1)), scale).probe(
         exact,
         jnp.zeros_like,
-        scale=scale,
         field_norm=1.0,
         tolerance=0.5,
         radii=jnp.asarray(radii),
         n_probes=n_probes,
         seed=seed,
-        record=_record(scale, jnp.ones((2, 1)), scale),
     )
 
 
