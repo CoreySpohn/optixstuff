@@ -162,18 +162,30 @@ class FocalResponse(eqx.Module):
                     f"remainder covers {self.remainder.scale.shape} modes; "
                     f"G has {n_modes}"
                 )
+            if self.remainder.wavelength_domain_nm.shape != (2,):
+                raise ValueError("remainder wavelength_domain_nm must be (low, high)")
+            require_range("remainder scale", self.remainder.scale, 0, open_low=True)
         if self.tolerance is not None:
             if self.tolerance.ndim:
                 raise ValueError("tolerance must be scalar")
             require_range("tolerance", self.tolerance, 0)
         nodes = self.wavelength_nodes_nm
-        if nodes is not None and (
-            nodes.ndim != 1
-            or (self.e_nom.ndim == 3 and nodes.shape != self.e_nom.shape[:1])
-        ):
-            raise ValueError(
-                "wavelength_nodes_nm must be one node per wavelength of the table"
-            )
+        if nodes is not None:
+            if nodes.ndim != 1 or (
+                self.e_nom.ndim == 3 and nodes.shape != self.e_nom.shape[:1]
+            ):
+                raise ValueError(
+                    "wavelength_nodes_nm must be one node per wavelength of the table"
+                )
+            require_range("wavelength_nodes_nm", nodes, 0, open_low=True)
+            if (
+                self.e_nom.ndim == 2
+                and nodes.size > 1
+                and self.sampled_wavelength_nm is None
+            ):
+                raise ValueError(
+                    "a single-plane slice of a table needs sampled_wavelength_nm"
+                )
         if self.sampled_wavelength_nm is not None and (
             self.sampled_wavelength_nm.ndim or self.e_nom.ndim != 2
         ):
@@ -617,7 +629,8 @@ class LinearSpeckleField(AbstractSpeckleField):
         """
         dtype = self._working_dtype(wavelength_nm, elapsed_s)
         wavelengths = jnp.asarray(wavelength_nm, dtype=dtype)
-        eps = self.coefficients(elapsed_s=jnp.asarray(elapsed_s, dtype=dtype))
+        times = jnp.asarray(elapsed_s, dtype=dtype)
+        eps = self.coefficients(elapsed_s=times)
         # Contract densities first to avoid a per-realization copy of G.
         pixel_scale = self.response._pixel_amplitude_scale()
         e_nom = self.response.e_nom * pixel_scale
@@ -641,7 +654,9 @@ class LinearSpeckleField(AbstractSpeckleField):
             reconstruction="band_limited",
         )
         domain = self.response.wavelength_status(wavelengths)
-        command = self.response.command_status(eps)
+        # A trajectory can map a nonfinite time to finite coefficients.
+        timing = jnp.where(jnp.isfinite(times), jnp.int32(0), jnp.int32(NONFINITE))
+        command = self.response.command_status(eps) | timing
         status = domain.reshape(domain.shape + (1,) * command.ndim) | command
         return SpeckleRealization(image, status)
 

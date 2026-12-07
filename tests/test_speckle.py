@@ -562,8 +562,9 @@ def test_construction_and_optical_path(linear_speckle):
     """Fails if abstractness, ingredient geometry or optional path wiring breaks.
 
     Structural assertions are exact; malformed fields must fail at construction,
-    including a remainder record for another number of modes, a negative or
-    vector tolerance and misshaped wavelength nodes.
+    including a remainder record for another number of modes, with an infinite
+    scale or a one-sided domain, a negative or vector tolerance, misshaped or
+    NaN wavelength nodes, and a slice of a table with no sampled wavelength.
     """
     field = linear_speckle
     for cls in [ox.AbstractSpeckleField, ox.LinearSpeckleField]:
@@ -587,7 +588,11 @@ def test_construction_and_optical_path(linear_speckle):
         {"tolerance": -1.0},
         {"tolerance": [0.1, 0.2]},
         {"wavelength_nodes_nm": jnp.ones((1, 2))},
+        {"wavelength_nodes_nm": jnp.array([500.0, jnp.nan])},
+        {"wavelength_nodes_nm": jnp.array([500.0, 600.0])},
         {"sampled_wavelength_nm": jnp.ones(2)},
+        {"remainder": replace(_bounded_record(), scale=jnp.array([jnp.inf, jnp.inf]))},
+        {"remainder": replace(_bounded_record(), wavelength_domain_nm=[500.0])},
     ]:
         with pytest.raises(ValueError):
             replace(field, response=replace(field.response, **changes))
@@ -640,18 +645,27 @@ def _bounded_record(n_modes=2):
     )
 
 
+class _HeldSpeckle(SinusoidalSpeckle):
+    """Holds its offset at every time, so a NaN time gives finite coefficients."""
+
+    def coefficients(self, *, elapsed_s):
+        return jnp.broadcast_to(self.offset_nm, (*jnp.shape(elapsed_s), 2))
+
+
 def test_realization_carries_the_linear_range_word(linear_speckle):
     """Fails if a realization omits, inverts or misplaces its linear-range word.
 
     A response with no remainder record is unbounded, so every realization
     reports OUT_OF_LINEAR_RANGE. With a bounded record (the bound is the
-    squared norm of the displacement, 0.0030 at 0.25 s and 0.0065 at 0.75 s),
-    a tolerance of 0.004 reports zero at 0.25 s on the record's node, and the
-    range bit at 0.75 s or off the node; the record leaves the numbers alone. A
-    NaN coefficient adds NONFINITE, and nothing else when the record covers the
-    wavelength.
-    ``realize_average`` combines the words of every sample, and ``broadened``
-    the words of every node in a band. Exact.
+    squared norm of the displacement: 0.0030 at 0.25 s, 0.0065 at 0.75 s and
+    0.0054 at 1.25 s), a tolerance of 0.006 reports zero at 0.25 s on the
+    record's node, and the range bit at 0.75 s or off the node, in a
+    (wavelength, time) word of unequal axes; the record leaves the numbers
+    alone. A NaN coefficient, a NaN time a trajectory maps to finite
+    coefficients, or a NaN pixel from finite coefficients adds NONFINITE.
+    ``realize_average`` combines the words of every sample and ``broadened``
+    the words of every node in a band, whichever sample or node is out of
+    range. Exact.
     """
     field = linear_speckle
     times = jnp.array([0.25, 0.75])
@@ -660,24 +674,42 @@ def test_realization_carries_the_linear_range_word(linear_speckle):
     assert missing.status.dtype == jnp.int32
     np.testing.assert_array_equal(missing.status, [ox.OUT_OF_LINEAR_RANGE] * 2)
 
-    response = replace(field.response, remainder=_bounded_record(), tolerance=0.004)
+    response = replace(field.response, remainder=_bounded_record(), tolerance=0.006)
     bounded = replace(field, response=response)
-    inside = bounded.realize(wavelength_nm=jnp.array([500.0, 600.0]), elapsed_s=times)
-    np.testing.assert_array_equal(
-        inside.status, [[0, ox.OUT_OF_LINEAR_RANGE], [ox.OUT_OF_LINEAR_RANGE] * 2]
+    out = ox.OUT_OF_LINEAR_RANGE
+    inside = bounded.realize(
+        wavelength_nm=jnp.array([500.0, 600.0, 700.0]), elapsed_s=times
     )
+    np.testing.assert_array_equal(inside.status, [[0, out], [out, out], [out, out]])
     np.testing.assert_array_equal(inside.image.data[0], missing.image.data)
 
-    for nan_field, range_bit in ((field, ox.OUT_OF_LINEAR_RANGE), (bounded, 0)):
+    for nan_field, range_bit in ((field, out), (bounded, 0)):
         nan = replace(nan_field, offset_nm=jnp.array([jnp.nan, 0.0]))
         assert nan.realize(wavelength_nm=500.0).status == ox.NONFINITE | range_bit
+    held = _HeldSpeckle(
+        response,
+        offset_nm=field.offset_nm,
+        amplitude_nm=field.amplitude_nm,
+        angular_frequency_per_s=field.angular_frequency_per_s,
+        epoch=field.epoch,
+    )
+    np.testing.assert_array_equal(
+        held.realize(wavelength_nm=500.0, elapsed_s=jnp.array([0.0, jnp.nan])).status,
+        [0, ox.NONFINITE],
+    )
+    dark = replace(response, e_nom=response.e_nom.at[0, 0].set(jnp.nan))
+    pixel = replace(bounded, response=dark).realize(wavelength_nm=500.0, elapsed_s=0.25)
+    assert pixel.status == ox.NONFINITE
 
-    average = bounded.realize_average(wavelength_nm=500.0, exposure_s=1.0, n_sub=2)
-    assert average.status == ox.OUT_OF_LINEAR_RANGE
+    for start in (0.0, 0.5):  # the out-of-range sample last, then first
+        average = bounded.realize_average(
+            wavelength_nm=500.0, exposure_s=1.0, start_elapsed_s=start, n_sub=2
+        )
+        assert average.status == out
     first = bounded.realize_average(wavelength_nm=500.0, exposure_s=0.5, n_sub=1)
     assert first.status == 0
-    nodes = jnp.array([[500.0, 501.0]])
-    band = Quadrature((Band(499.0, 502.0),), nodes, jnp.ones((1, 2)))
-    broad = bounded.broadened(quadrature=band, elapsed_s=0.25)
-    np.testing.assert_array_equal(broad.status, [ox.OUT_OF_LINEAR_RANGE])
-    assert broad.image.leading_axes == ("band",)
+    for nodes in ([[499.0, 500.0]], [[500.0, 501.0]]):
+        band = Quadrature((Band(498.0, 502.0),), jnp.array(nodes), jnp.ones((1, 2)))
+        broad = bounded.broadened(quadrature=band, elapsed_s=0.25)
+        np.testing.assert_array_equal(broad.status, [out])
+        assert broad.image.leading_axes == ("band",)
