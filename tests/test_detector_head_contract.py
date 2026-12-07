@@ -1,7 +1,6 @@
 """Detector head capabilities, binding, endpoints and trial status."""
 
 from dataclasses import replace
-from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -41,6 +40,13 @@ def test_h1_documented_implementors():
 def test_h1_detector_contract(name):
     """Exercise the public API on every discovered detector."""
     cls = getattr(ox, name)
+    # Every concrete class states its law family: a declared class variable.
+    assert isinstance(cls.count_law, bool)
+    assert any(
+        "count_law" in vars(base)
+        for base in cls.__mro__[:-1]
+        if base is not ox.AbstractDetector
+    )
     detector = make_detector(cls, **detector_cases()[cls])
     plan = ox.FramePlan(1.0, 2)
     variance = jnp.full((1, 1, 1), 2.0)
@@ -177,7 +183,13 @@ def test_h11_direction_of_score(name):
     center = 2 if name == "DeliveredVarianceDetector" else 4
     offset = 1.0
     observed = np.array([[[center, center + 1, center + 2]]], dtype=float)
-    obs = bound(detector, observed, plan, variance=jnp.ones_like(rate))
+    obs = bound(
+        detector,
+        observed,
+        plan,
+        variance=jnp.ones_like(rate),
+        pedestal=offset if detector.count_law else None,
+    )
     grad = jax.grad(
         lambda x: detector.pixel_log_prob(obs, rates(x), offset=offset).sum()
     )(rate)
@@ -223,14 +235,19 @@ def test_emccd_electronic_offset_shifts_support():
     plan = ox.FramePlan(1.0, 4)
     rate = rates([[[0.5]]])
     raw = bound(detector, [[[1.0]]], plan)
-    shifted = bound(detector, [[[3.0]]], plan)
+    shifted = bound(detector, [[[3.0]]], plan, pedestal=2.0)
     mean, variance = detector.mean_and_variance(rate, plan)
     shifted_mean, shifted_variance = detector.mean_and_variance(rate, plan, offset=2.0)
     np.testing.assert_array_equal(mean + 2, shifted_mean)
     np.testing.assert_array_equal(variance, shifted_variance)
-    assert detector.log_prob(raw, rate) == detector.log_prob(shifted, rate, offset=2.0)
-    assert detector.log_prob(raw, rate, offset=2.0) == -np.inf
-    assert detector.log_prob(raw, rate, offset=0.5) == -np.inf
+    assert detector.log_prob(raw, rate) == detector.log_prob(shifted, rate)
+    assert detector.log_prob(shifted, rate, offset=2.0) == detector.log_prob(
+        shifted, rate
+    )
+    with pytest.raises(ValueError, match="offset"):
+        detector.log_prob(shifted, rate, offset=0.5)
+    with pytest.raises(ValueError, match="offset"):
+        detector.log_prob(raw, rate, offset=2.0)
 
 
 @FLOAT64
@@ -316,10 +333,14 @@ def test_h21_status_vmap_lanes(cls):
     assert np.all(np.asarray(grads)[[0, 2]] != 0)
 
 
+RAMP_DEFERRED = "Slope variance and physical draws wait for RampDetector"
+
+
 @pytest.mark.parametrize("row", ["R1", "R2"])
-@pytest.mark.skip(reason="RampDetector deferred")
+@pytest.mark.xfail(strict=True, raises=NotImplementedError, reason=RAMP_DEFERRED)
 def test_deferred_ramp_detector(row):
     """Reserve the slope-variance and physical-draw checks."""
+    raise NotImplementedError(f"deferred: {RAMP_DEFERRED}")
 
 
 @FLOAT64
@@ -334,40 +355,6 @@ def test_h1_widens_and_broadcasts_rate_components():
         local_zodi=jnp.array(-(2**24), dtype=jnp.float32),
     )
     assert detector.log_prob(observation, rate) == -2.0
-
-
-@FLOAT64
-def test_h17_calibration_and_provenance():
-    """A zero point converts data and variance and becomes part of their stamps."""
-    detector = make_detector(ox.DeliveredVarianceDetector, (1, 2))
-    plan = ox.FramePlan(1.0, 2)
-    data = measurement(
-        detector,
-        [[[2.0, np.nan]]],
-        plan,
-        quantity="adu/s",
-        variance=[[[3.0, np.nan]]],
-        valid=[[[True, False]]],
-    )
-    zero_point = SimpleNamespace(
-        source_quantity="adu/s", target_quantity="electron/s", scale=[2.0]
-    )
-    first = detector.bind(
-        data, plan, variance_source="delivered", zero_point=zero_point
-    )
-    second = detector.bind(
-        data, plan, variance_source="delivered", zero_point=zero_point
-    )
-    assert first.built_at == second.built_at
-    np.testing.assert_array_equal(first.observed, [[[4.0, 0.0]]])
-    np.testing.assert_array_equal(first.variance, [[[12.0, 1.0]]])
-    np.testing.assert_array_equal(data.variance, [[[3.0, np.nan]]])
-    zero_point.scale = 3.0
-    third = detector.bind(
-        data, plan, variance_source="delivered", zero_point=zero_point
-    )
-    assert dict(first.built_at)["zero_point"] != dict(third.built_at)["zero_point"]
-    assert dict(first.built_at)["data"] == dict(third.built_at)["data"]
 
 
 @FLOAT64
@@ -387,16 +374,32 @@ def test_h21_vmap_independently_bound_observations():
     np.testing.assert_array_max_ulp(mapped, expected, maxulp=4)
 
 
-@pytest.mark.skip(reason="Photomancy stage selection deferred")
+H20_DEFERRED = "Fit-stage selection waits for the downstream Photomancy fitting library"
+
+
+@pytest.mark.xfail(strict=True, raises=NotImplementedError, reason=H20_DEFERRED)
 def test_h20_stage_selection():
     """Reserve the stage selection check for the fit consumer."""
+    raise NotImplementedError(f"deferred: {H20_DEFERRED}")
 
 
-@pytest.mark.skip(reason="EMCCD flux coverage requires the photomancy ImageTerm")
+H22_DEFERRED = (
+    "Repeated-exposure flux coverage waits for the downstream Photomancy ImageTerm"
+)
+
+
+@pytest.mark.xfail(strict=True, raises=NotImplementedError, reason=H22_DEFERRED)
 def test_h22_emccd_flux_coverage():
     """Reserve repeated-exposure fitted flux coverage."""
+    raise NotImplementedError(f"deferred: {H22_DEFERRED}")
 
 
-@pytest.mark.skip(reason="Cross-library migration deferred")
+H24_DEFERRED = (
+    "Seven-library migration waits for consumers to adopt the new detector contract"
+)
+
+
+@pytest.mark.xfail(strict=True, raises=NotImplementedError, reason=H24_DEFERRED)
 def test_h24_detector_migration():
     """Reserve the seven-library migration check."""
+    raise NotImplementedError(f"deferred: {H24_DEFERRED}")

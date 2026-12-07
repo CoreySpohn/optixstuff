@@ -20,13 +20,17 @@ def _legendre_rule(order):
 
 
 def _poisson_masses(mean, cut):
-    """Return masses through cut, retaining the rate derivative at zero."""
+    """Return masses through cut, keeping every Taylor term at an empty register."""
     n = jnp.arange(cut + 1, dtype=mean.dtype)
     x = mean[..., None]
-    positive = x > 0
-    masses = jnp.exp(n * jnp.log(jnp.where(positive, x, 1.0)) - x - jsp.gammaln(n + 1))
-    # The linear term also sets the right derivative at an empty register.
-    return jnp.where(positive, masses, jnp.where(n == 0, jnp.exp(-x), (n == 1) * x))
+    large = x > 1
+    masses = jnp.exp(n * jnp.log(jnp.where(large, x, 1.0)) - x - jsp.gammaln(n + 1))
+    # At small x, differentiating exp(n log(x)) twice cancels terms of
+    # order 1/x for n=1. The running product x^n / n! has no such terms,
+    # and its factors are bounded by one throughout this branch.
+    y = jnp.where(large, 0.0, x)
+    terms = jnp.concatenate((jnp.ones_like(y), y / jnp.maximum(n[1:], 1.0)), axis=-1)
+    return jnp.where(large, masses, jnp.exp(-y) * jnp.cumprod(terms, axis=-1))
 
 
 def _gamma_tails(x, cut):
@@ -107,15 +111,33 @@ def _read_integral(threshold, sigma, cut, order):
     )
 
 
+def _scaled_log(value):
+    """Log of a positive value whose derivatives stay finite when it is tiny.
+
+    The value is multiplied by its own detached reciprocal before the log, so
+    the squared reciprocal that reverse and forward differentiation form for a
+    plain log never underflows at a probability of 1e-175 or less.
+    """
+    reciprocal = jax.lax.stop_gradient(1.0 / value)
+    return jnp.log(value * reciprocal) - jnp.log(reciprocal)
+
+
 def _log_fraction(mass, other):
     """Log of a normalized positive sum, preserving log masses near zero."""
     safe = jnp.where(mass > 0, mass, 1.0)
     total = jnp.where(mass + other > 0, mass + other, 1.0)
-    log_small = jnp.log(safe) - jnp.log(total)
+    log_small = _scaled_log(safe) - _scaled_log(total)
     large = mass >= other
     # In the inactive branch reverse AD must not form 0 / tiny_mass**2.
     log_large = -jnp.log1p(jnp.where(large, other, 0.0) / jnp.where(large, safe, 1.0))
     return jnp.where(mass > 0, jnp.where(mass < other, log_small, log_large), -jnp.inf)
+
+
+def _subnormal(value):
+    """Exponent-field test that survives flush-to-zero comparisons."""
+    bits = jax.lax.bitcast_convert_type(value, jnp.int64)
+    magnitude = bits & jnp.int64(0x7FFFFFFFFFFFFFFF)
+    return (magnitude != 0) & (magnitude < jnp.int64(0x0010000000000000))
 
 
 @partial(jax.jit, static_argnames=("cut", "order", "accuracy"))
@@ -187,4 +209,95 @@ def count_logs(lam, threshold, sigma, cut, order, accuracy):
         & (lam > 0)
         & ((empty < precision.tiny) | (accuracy < 8 * precision.eps))
     )
-    return log_hit, log_miss, jnp.where(simple, analytic_failed, failed & ~forced_miss)
+    # A subnormal rate compares equal to zero on flushing hardware, so its
+    # hit probability would be certified as exactly zero. Refuse it.
+    unresolved = _subnormal(lam)
+    return (
+        log_hit,
+        log_miss,
+        unresolved | jnp.where(simple, analytic_failed, failed & ~forced_miss),
+    )
+
+
+_STIRLING = (
+    1.0 / 12.0,
+    -1.0 / 360.0,
+    1.0 / 1260.0,
+    -1.0 / 1680.0,
+    1.0 / 1188.0,
+)
+
+
+def _stirling_error(n):
+    """Log n! - log(sqrt(2 pi n) (n / e)^n), by series above 15 and exactly below."""
+    small = n <= 15.0
+    safe = jnp.where(small, 15.5, n)
+    inverse = 1.0 / safe
+    square = inverse * inverse
+    series = inverse * sum(
+        coefficient * square**power for power, coefficient in enumerate(_STIRLING)
+    )
+    exact_n = jnp.where(small, n, 1.0)
+    exact = (
+        jsp.gammaln(exact_n + 1.0)
+        - (exact_n + 0.5) * jnp.log(exact_n)
+        + exact_n
+        - 0.5 * np.log(2 * np.pi)
+    )
+    return jnp.where(small, exact, series)
+
+
+def _deviance(x, mean, log_mean):
+    """X log(x / mean) + mean - x, by series where the two are close.
+
+    The far branch takes ``log_mean`` so that a mean far below the count never
+    forms the quotient, whose derivative overflows.
+    """
+    close = jnp.abs(x - mean) < 0.1 * (x + mean)
+    safe_x = jnp.where(close, x, 1.0)
+    safe_mean = jnp.where(close, mean, 1.0)
+    v = (safe_x - safe_mean) / (safe_x + safe_mean)
+    square = v * v
+    series = (safe_x - safe_mean) * v
+    term = 2.0 * safe_x * v
+    for j in range(1, 14):
+        term = term * square
+        series = series + term / (2 * j + 1)
+    far_x = jnp.where(close, 1.0, x)
+    far_mean = jnp.where(close, 1.0, mean)
+    far_log_mean = jnp.where(close, 0.0, log_mean)
+    far = far_x * (jnp.log(far_x) - far_log_mean) + far_mean - far_x
+    return jnp.where(close, series, far)
+
+
+def binomial_log_mass(count, frames, log_p, log_q):
+    """Log binomial mass from the saddle-point form, stable at long exposures.
+
+    The mass is exp(-N KL) times a Stirling prefactor. The deviance terms
+    cancel at the mode where the plain sum of a log coefficient and two weighted
+    logs loses the whole value: 1e-12 at 2000 frames, order one beyond 1e16.
+
+    Args:
+        count: Whole number of hit frames, at least two and at most frames - 2.
+        frames: Whole number of frames.
+        log_p: Log hit probability per frame.
+        log_q: Log miss probability per frame.
+
+    Returns:
+        Log mass of the interior counts. Entries with a smaller count or miss
+        count, or with a probability below 1e-300, are not meaningful.
+    """
+    misses = frames - count
+    p, q = jnp.exp(log_p), jnp.exp(log_q)
+    log_frames = jnp.log(frames)
+    saddle = (
+        _stirling_error(frames)
+        - _stirling_error(count)
+        - _stirling_error(misses)
+        - _deviance(count, frames * p, log_frames + log_p)
+        - _deviance(misses, frames * q, log_frames + log_q)
+    )
+    prefactor = 0.5 * (
+        jnp.log(frames) - jnp.log(count) - jnp.log(misses) - np.log(2 * np.pi)
+    )
+    return saddle + prefactor

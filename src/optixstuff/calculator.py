@@ -136,7 +136,7 @@ def _statistics(rates, detector, frame_time_s, post_processing):
         + (exozodi * _like(electrons.exozodi, b.shape)) ** 2
     )
     shot = electrons if electrons.variance is None else electrons.variance
-    excess_noise_factor_sq = getattr(detector, "excess_noise_factor_sq", 1.0)
+    excess_noise_factor_sq = detector.excess_noise_factor_sq
     planet_variance = excess_noise_factor_sq * _like(shot.planet, b.shape)
     # m = 1 adds exactly zero, leaving the detector variance unchanged.
     factor = _per_band(post_processing.background_variance_factor, b.ndim)

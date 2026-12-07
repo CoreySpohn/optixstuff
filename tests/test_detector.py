@@ -39,6 +39,7 @@ def test_statistics_require_band_integration(precision):
         "electron",
         "model",
         (),
+        quad.bands,
     )
     for evaluate in (
         lambda r: detector.log_prob(observation, r),

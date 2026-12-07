@@ -475,7 +475,7 @@ class SelectedInstrument(eqx.Module):
 
         Args:
             node_images: Fractions of entrance-pupil photons in each pixel at
-                each node, shape (Q, *spatial), keyed by sky component.
+                each node, shape ``(Q, *spatial)``, keyed by sky component.
             node_flux_density: Photon/s/m^2/nm at the nodes, shape (Q,), keyed
                 by the same components. Values may be signed.
             band: Band whose zero point supplies the gains.

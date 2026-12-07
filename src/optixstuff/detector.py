@@ -1,6 +1,7 @@
 """One photon-to-electron contract for detector statistics and sampling."""
 
 import abc
+from functools import partial
 from math import isfinite
 from typing import ClassVar, Literal, final
 
@@ -10,12 +11,12 @@ import jax.numpy as jnp
 import jax.scipy.special as jsp
 import numpy as np
 from hwoutils.interpolation import interp_linear
-from hwoutils.leaves import as_float_leaf, require_range
+from hwoutils.leaves import as_float_leaf, is_concrete, require_range
 from hwoutils.precision import float_dtype, require_float64
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
-from optixstuff._emccd import count_logs
+from optixstuff._emccd import _subnormal, binomial_log_mass, count_logs
 from optixstuff._offset import as_offset_mas_leaf
 from optixstuff.exposure import FramePlan
 from optixstuff.grids import PixelGrid
@@ -26,7 +27,6 @@ from optixstuff.rates import (
     Rates,
     _component_shape,
     _floored_total,
-    floor_rate,
 )
 from optixstuff.spectral import Knots, as_knots
 from optixstuff.status import HEAD_ACCURACY, INFEASIBLE_RATE
@@ -58,7 +58,7 @@ def _check_electrons(rates):
         )
 
 
-def _per_pixel_rate(rates):
+def _per_pixel_rate(rates, dtype=None):
     """Total electron/s of per-pixel rates, the only kind draw can sample.
 
     The total is floored at zero; a total below the floor raises, because a
@@ -67,7 +67,7 @@ def _per_pixel_rate(rates):
     _check_electrons(rates)
     if rates.n_pix is not None or rates.variance is not None:
         raise ValueError("draw samples per-pixel rates, not a weighted aperture")
-    rate, bad = _floored_total(rates)
+    rate, bad, _ = _floored_total(rates, dtype=dtype)
     return eqx.error_if(
         rate,
         bad,
@@ -75,6 +75,15 @@ def _per_pixel_rate(rates):
         "peak: the band rule under-resolves the scene. Declare a break at the "
         "edge with breaks_nm, or raise order.",
     )
+
+
+def _moment_total(rates, dtype=None):
+    """Sum rate components for moments, widening to the requested precision.
+
+    Moments describe the rates as given. Scoring and sampling floor a total
+    that rounding left slightly negative, and refuse one beyond the floor.
+    """
+    return _floored_total(rates, dtype=dtype)[2]
 
 
 class AbstractDetector(eqx.Module):
@@ -97,6 +106,8 @@ class AbstractDetector(eqx.Module):
         aperture_reducible: Whether the calculator can use aperture-summed rates.
         has_information: Whether expected information is available.
         has_factor: Whether the information operator exposes a factor.
+        count_law: Whether the observable lives on a lattice of counts, which
+            has no free offset.
     """
 
     pixel_scale_arcsec: float = eqx.field(static=True, converter=float)
@@ -114,6 +125,41 @@ class AbstractDetector(eqx.Module):
     aperture_reducible: eqx.AbstractClassVar[bool]
     has_information: ClassVar[bool] = False
     has_factor: ClassVar[bool] = False
+    count_law: ClassVar[bool] = False
+
+    def __init_subclass__(cls, **kwargs):
+        """Require a class that defines the score to declare its information.
+
+        A subclass that changes the law must not inherit the parent's
+        expected-information operator, so the class that defines any scoring
+        method states ``has_information`` and ``has_factor`` itself.
+
+        Args:
+            **kwargs: Class keywords, passed to the parent.
+
+        Raises:
+            TypeError: If the class overrides the score without declaring both.
+        """
+        super().__init_subclass__(**kwargs)
+        scoring = (
+            "log_prob",
+            "pixel_log_prob",
+            "_pixel_score",
+            "_score_terms",
+            "_joint_score",
+        )
+        defined = [name for name in scoring if name in cls.__dict__]
+        missing = [
+            flag
+            for flag in ("has_information", "has_factor")
+            if defined and flag not in cls.__dict__
+        ]
+        if missing:
+            raise TypeError(
+                f"{cls.__name__} defines {', '.join(defined)} and must declare "
+                f"{' and '.join(missing)} in its own class body: the inherited "
+                "expected information belongs to the parent's law"
+            )
 
     def __check_init__(self):
         """Validate host geometry and detector window transmission."""
@@ -193,7 +239,7 @@ class AbstractDetector(eqx.Module):
         )
 
     def bind(
-        self, data, plan, *, variance_source="model", zero_point=None
+        self, data, plan, *, variance_source="model", zero_point=None, pedestal=None
     ) -> Observation:
         """Validate and bind concrete data for one exposure.
 
@@ -201,8 +247,15 @@ class AbstractDetector(eqx.Module):
             data: Measured exposure with a band image and validity mask.
             plan: Integration plan of the detector's declared type.
             variance_source: Model variance or a delivered uncertainty plane.
-            zero_point: Optional multiplicative calibration declaring
-                source_quantity, target_quantity and a scalar or per-band scale.
+            zero_point: Optional ``optixstuff.ZeroPoint`` for data delivered
+                as a surface brightness per steradian. The planes convert
+                through ``ZeroPoint.from_data`` to electron/s, and the
+                observation records the zero point's stamps and a digest of
+                its conversion value. Nothing else is accepted.
+            pedestal: Concrete electronic pedestal, a scalar or a (W, ny, nx)
+                plane in the observable unit, for a count law. The data minus
+                the pedestal must lie on the count lattice. A continuous law
+                refuses it: give that pedestal as ``offset`` to the score.
 
         Returns:
             Bound observation in the detector observable.
@@ -211,7 +264,7 @@ class AbstractDetector(eqx.Module):
             ValueError: If the quantity, shape, plan or uncertainty is incompatible.
             PrecisionError: If float64 is unavailable.
         """
-        return _bind(self, data, plan, variance_source, zero_point)
+        return _bind(self, data, plan, variance_source, zero_point, pedestal)
 
     def _check_observed(self, observed, valid, plan):
         """Validate the support that can be checked before the trial offset."""
@@ -243,10 +296,7 @@ class AbstractDetector(eqx.Module):
         Returns:
             Observable mean and variance.
         """
-        # Preserve the unbound entry point for transformed forward functions.
-        return self.mean_and_variance(
-            rates, plan, offset=offset, variance=variance, sum_bands=sum_bands
-        )
+        raise NotImplementedError("a detector must implement mean_and_variance")
 
     @abc.abstractmethod
     def draw(
@@ -264,8 +314,7 @@ class AbstractDetector(eqx.Module):
         Returns:
             Sampled band image.
         """
-        # Preserve the unbound entry point for transformed forward functions.
-        return self.draw(key, rates, plan, offset=offset, variance=variance)
+        raise NotImplementedError("a detector must implement draw")
 
     def _scoring_inputs(self, observation, rates, offset):
         """Prepare finite inputs and per-pixel rate status for a bound exposure."""
@@ -273,6 +322,18 @@ class AbstractDetector(eqx.Module):
         require_float64("Detector log density")
         if rates.n_pix is not None or rates.variance is not None:
             raise ValueError("an observation requires per-pixel rates")
+        if observation.observable != self.observable:
+            raise ValueError(
+                f"observation holds {observation.observable!r} but "
+                f"{type(self).__name__} scores {self.observable!r}"
+            )
+        if observation.variance_source not in self.variance_sources:
+            raise ValueError(
+                f"observation variance_source {observation.variance_source!r} is "
+                f"not accepted by {type(self).__name__}"
+            )
+        if tuple(rates.bands) != tuple(observation.bands):
+            raise ValueError("rates bands must be the observation's bands")
         valid = observation.valid
         if len(rates.bands) != valid.shape[0]:
             raise ValueError("rates band axis must match the observation")
@@ -285,23 +346,26 @@ class AbstractDetector(eqx.Module):
             )
         ):
             raise ValueError("rates spatial shape must match the observation")
-        dtype = float_dtype()
-        components = [
-            jnp.where(
-                valid, _align_band(getattr(rates, name), valid.ndim).astype(dtype), 0.0
+        if self.count_law:
+            _check_count_offset(observation, offset)
+            offset = None
+        elif observation.pedestal is not None:
+            raise ValueError(
+                f"{type(self).__name__} scores a continuous law but the "
+                "observation was bound with a count pedestal"
             )
-            for name in rates.component_names()
-        ]
-        total = sum(components)
-        magnitude = sum(jnp.abs(component) for component in components)
-        finite = jnp.isfinite(total) & jnp.isfinite(magnitude)
-        scale = jnp.max(jnp.where(finite, magnitude, 0), axis=(1, 2), keepdims=True)
-        floored, below = floor_rate(jnp.where(finite, total, 0), scale)
-        bad = below | ~finite
+        dtype = float_dtype()
+        floored, below, total = _floored_total(rates, valid, dtype)
         observed = jnp.where(valid, observation.observed.astype(dtype), 0.0)
         offset = jnp.asarray(0.0 if offset is None else offset, dtype=dtype)
-        offset = jnp.where(valid, _align_band(offset, valid.ndim), 0.0)
-        bad = bad | ~jnp.isfinite(offset) | ~jnp.isfinite(observed)
+        offset = _align_band(offset, valid.ndim)
+        if jnp.broadcast_shapes(offset.shape, valid.shape) != valid.shape:
+            raise ValueError(
+                f"offset of shape {offset.shape} would enlarge the observation of "
+                f"shape {valid.shape}; give a scalar, band or image offset"
+            )
+        offset = jnp.where(valid, offset, 0.0)
+        bad = below | ~jnp.isfinite(offset) | ~jnp.isfinite(observed)
         return (
             Rates(rates.bands, "electron", planet=floored, status=rates.status),
             jnp.where(bad, 0.0, observed),
@@ -325,13 +389,21 @@ class AbstractDetector(eqx.Module):
         valid = observation.valid
         return jnp.where(valid, density, 0.0), jnp.where(valid, status | law_status, 0)
 
+    def _joint_score(self, observation, rates, offset):
+        """Reduce the valid pixel scores and their status into one trial."""
+        density, status = self._score_terms(observation, rates, offset)
+        total = jnp.where(jnp.any(observation.valid), jnp.sum(density), 0.0)
+        return total, rates.status | jnp.bitwise_or.reduce(status, axis=None)
+
     def log_prob(self, observation, rates, *, offset=None) -> Array:
         """Return the float64 joint log density or mass of the valid pixels.
 
         Args:
             observation: Bound exposure.
             rates: Band-integrated Rates in electron/s per pixel.
-            offset: Electronic term in the observable unit.
+            offset: Electronic term in the observable unit (electrons or counted
+                frames). A count law accepts only a concrete value equal to the
+                pedestal given to ``bind``, or None.
 
         Returns:
             Scalar joint score, or negative infinity at a trial wall.
@@ -339,20 +411,21 @@ class AbstractDetector(eqx.Module):
         Raises:
             NotImplementedError: If a joint-pixel subclass omits its own score.
         """
-        density, status = self._score_terms(observation, rates, offset)
-        usable = (rates.status == 0) & jnp.all(status == 0)
-        total = jnp.sum(density)
-        return jnp.where(
-            jnp.any(observation.valid), jnp.where(usable, total, -jnp.inf), 0.0
-        )
+        total, status = self._joint_score(observation, rates, offset)
+        return jnp.where(status == 0, total, -jnp.inf)
 
     def pixel_log_prob(self, observation, rates, *, offset=None) -> Array:
         """Return one log density or mass per pixel for an independent law.
 
+        The detector judges its own status bits per pixel, while an upstream
+        status word, a per-proposal scalar, applies to every pixel.
+
         Args:
             observation: Bound exposure.
             rates: Band-integrated Rates in electron/s per pixel.
-            offset: Electronic term in the observable unit.
+            offset: Electronic term in the observable unit (electrons or counted
+                frames). A count law accepts only a concrete value equal to the
+                pedestal given to ``bind``, or None.
 
         Returns:
             Pixel scores with zero at masked pixels.
@@ -371,13 +444,15 @@ class AbstractDetector(eqx.Module):
         Args:
             observation: Bound exposure.
             rates: Band-integrated Rates in electron/s per pixel.
-            offset: Electronic term in the observable unit.
+            offset: Electronic term in the observable unit (electrons or counted
+                frames). A count law accepts only a concrete value equal to the
+                pedestal given to ``bind``, or None.
 
         Returns:
             Int32 scalar, zero for a trial within the scoring domain.
         """
-        _, status = self._score_terms(observation, rates, offset)
-        return rates.status | jnp.bitwise_or.reduce(status, axis=None)
+        _, status = self._joint_score(observation, rates, offset)
+        return status
 
     def information(self, observation, rates, *, offset=None) -> AbstractInformation:
         """Return the local expected-information operator, where supported.
@@ -413,6 +488,55 @@ class AbstractDetector(eqx.Module):
         raise NotImplementedError("this detector has no Gaussian whitener")
 
 
+def _check_count_offset(observation, offset):
+    """Require a concrete offset equal to the pedestal the binding recorded."""
+    if offset is None:
+        return
+    if not is_concrete(offset):
+        raise ValueError(
+            "a count law takes no traced offset: its pedestal is fixed by "
+            "bind(pedestal=...)"
+        )
+    given = np.asarray(offset, dtype=np.float64)
+    ndim = observation.observed.ndim
+    if given.ndim == 1 and ndim > 1:
+        given = given.reshape(given.shape + (1,) * (ndim - 1))
+    if np.broadcast_shapes(given.shape, observation.observed.shape) != (
+        observation.observed.shape
+    ):
+        raise ValueError(
+            f"offset of shape {given.shape} would enlarge the observation of "
+            f"shape {observation.observed.shape}; give a scalar, band or image offset"
+        )
+    if observation.pedestal is not None and not is_concrete(observation.pedestal):
+        # The bound pedestal is a traced argument of the caller's jit, so only
+        # the shape and concreteness of the offset can be checked here.
+        return
+    bound = (
+        np.zeros(())
+        if observation.pedestal is None
+        else np.asarray(observation.pedestal, dtype=np.float64)
+    )
+    try:
+        same = np.array_equal(*np.broadcast_arrays(given, bound))
+    except ValueError:
+        same = False
+    if not same:
+        raise ValueError(
+            f"offset {offset!r} differs from the bound pedestal "
+            f"{None if observation.pedestal is None else bound!r}: a count law "
+            "is scored at the pedestal given to bind"
+        )
+
+
+def _require_concrete_offset(detector, offset):
+    """Refuse a traced offset on a count law."""
+    if detector.count_law and offset is not None and not is_concrete(offset):
+        raise ValueError(
+            f"{type(detector).__name__} is a count law: its offset must be concrete"
+        )
+
+
 def _rate_status(bad):
     """Encode an infeasible-rate predicate as int32."""
     return jnp.where(bad, jnp.int32(INFEASIBLE_RATE), jnp.int32(0))
@@ -440,9 +564,9 @@ def _offset_mean(mean, offset):
     return mean + offset
 
 
-def _draw_rate(rates, offset):
+def _draw_rate(rates, offset, dtype=None):
     """Repeat a rate where an offset image is specified per pixel."""
-    rate = _per_pixel_rate(rates)
+    rate = _per_pixel_rate(rates, dtype=dtype)
     return rate if offset is None else _broadcast_offset(rate, offset)[0]
 
 
@@ -613,7 +737,7 @@ class _FrameDetector(AbstractDetector):
         For a weighted aperture, the rates are summed with w and
         ``rates.variance`` with w**2, each with its own sum of weights in
         ``n_pix``. Without variance rates the variance follows the mean
-        rates; variance rates without ``n_pix`` use the mean's pixel count.
+        rates; variance rates require ``n_pix``.
         F2 scales source, dark and CIC variance. Read noise adds independent
         per-frame variance. With ``sum_bands=True``, sum axis
         zero only, returning ``spatial`` (a scalar for aperture rates).
@@ -631,6 +755,12 @@ class _FrameDetector(AbstractDetector):
             (``spatial`` only when ``sum_bands`` is True).
         """
         _check_electrons(rates)
+        _require_concrete_offset(self, offset)
+        if rates.variance is not None and rates.n_pix is None:
+            raise ValueError(
+                "variance rates describe a weighted aperture and need n_pix; "
+                "per-pixel rates carry no separate variance record"
+            )
         if variance is not None:
             raise ValueError("variance is supplied by this detector's model")
 
@@ -639,7 +769,7 @@ class _FrameDetector(AbstractDetector):
         read = self.read_noise_e_rms
         excess = self.excess_noise_factor_sq
         valid_charge = jnp.isfinite(dark) & jnp.isfinite(cic)
-        valid_variance = jnp.isfinite(read) & jnp.isfinite(excess)
+        valid_variance = jnp.isfinite(read**2) & jnp.isfinite(excess)
         # Keep the transpose of moment arithmetic finite on rejected trials.
         dark = jnp.where(valid_charge, dark, jnp.zeros_like(dark))
         cic = jnp.where(valid_charge, cic, jnp.zeros_like(cic))
@@ -659,13 +789,13 @@ class _FrameDetector(AbstractDetector):
             counts = (rate + pixels * dark) * live_time + (pixels * cic * frames)
             return counts
 
-        total = rates.total()
+        total = _moment_total(rates)
         n_pix = _per_band_pixels(rates.n_pix, total)
         mean = poisson_counts(total, n_pix)
         variance_pixels = n_pix
         shot_variance = mean
         if rates.variance is not None:
-            shot_total = rates.variance.total()
+            shot_total = _moment_total(rates.variance, dtype=mean.dtype)
             if rates.variance.n_pix is not None:
                 variance_pixels = _per_band_pixels(rates.variance.n_pix, shot_total)
             shot_variance = poisson_counts(shot_total, variance_pixels)
@@ -718,10 +848,16 @@ class _PoissonDetector(_FrameDetector):
     Attributes:
         observable: Integrated electron count.
         law: Exact Poisson law.
+        count_law: Electron counts live on a lattice.
+        has_information: The Poisson law supplies expected information.
+        has_factor: The Poisson law supplies an information factor.
     """
 
     observable: ClassVar[str] = "electron"
     law: ClassVar[Literal["exact"]] = "exact"
+    count_law: ClassVar[bool] = True
+    has_information: ClassVar[bool] = True
+    has_factor: ClassVar[bool] = True
 
     def __check_init__(self):
         """Reject noise terms outside the Poisson law."""
@@ -782,7 +918,7 @@ class _PoissonDetector(_FrameDetector):
         rate_weight = jnp.where(
             use & active_rate, live_time / jnp.sqrt(jnp.where(use, intensity, 1.0)), 0.0
         )
-        return _DiagonalInformation(rate_weight, None, None, status)
+        return _DiagonalInformation(rate_weight, None, None, status, count_law=True)
 
     def fisher_root(self, rates: Rates, plan: FramePlan) -> Array:
         """Return the legacy Poisson Fisher root 2 sqrt(mean).
@@ -800,27 +936,77 @@ class _PoissonDetector(_FrameDetector):
         return jnp.where(positive, root, 0.0)
 
 
+def _gaussian_value_and_slopes(observed, mean, variance, model_variance):
+    """Evaluate the log density and its local mean and variance derivatives."""
+    sigma = jnp.sqrt(variance)
+    residual = observed - mean
+    # Opposite-sign observations and means can overflow before scaling.
+    z = jnp.where(
+        jnp.isfinite(residual), residual / sigma, observed / sigma - mean / sigma
+    )
+    penalty = (0.5 * z) * z
+    term = -penalty - 0.5 * (jnp.log(2.0 * jnp.pi) + jnp.log(variance))
+    mean_slope = z / sigma
+    variance_slope = (penalty - 0.5) / variance
+    bad = ~jnp.isfinite(term) | ~jnp.isfinite(mean_slope)
+    # A delivered variance is fixed while fitting rates and offsets.
+    if model_variance:
+        bad |= ~jnp.isfinite(variance_slope)
+    return (
+        jnp.where(bad, -jnp.inf, term),
+        jnp.where(bad, 0.0, mean_slope),
+        jnp.where(bad | ~jnp.isfinite(variance_slope), 0.0, variance_slope),
+    )
+
+
+@partial(jax.custom_jvp, nondiff_argnums=(3,))
+def _gaussian_log_density(observed, mean, variance, model_variance):
+    """Return the pixel value, with negative infinity marking a numerical wall."""
+    return _gaussian_value_and_slopes(observed, mean, variance, model_variance)[0]
+
+
+@_gaussian_log_density.defjvp
+def _gaussian_log_density_jvp(model_variance, primals, tangents):
+    """Use finite local coefficients before applying a tangent or cotangent."""
+    term, mean_slope, variance_slope = _gaussian_value_and_slopes(
+        *primals, model_variance
+    )
+    d_observed, d_mean, d_variance = tangents
+    return term, mean_slope * (d_mean - d_observed) + variance_slope * d_variance
+
+
 class _GaussianDetector(_FrameDetector):
     """Independent Gaussian scoring shared by modeled and delivered laws.
 
     Attributes:
         observable: Integrated electrons for the modeled frame law.
+        count_law: The Gaussian law is continuous, so its offset is free.
+        has_information: The Gaussian law supplies expected information.
+        has_factor: The Gaussian law supplies an information factor.
     """
 
     observable: ClassVar[str] = "electron"
+    count_law: ClassVar[bool] = False
+    has_information: ClassVar[bool] = True
+    has_factor: ClassVar[bool] = True
 
     def _gaussian_moments(self, observation, rates, observed, offset):
-        """Get the scoring mean, safe variance and a variance/mean wall."""
+        """Get the scoring mean, safe variance and a variance/mean wall.
+
+        Discarded pixels get a unit variance so that no operand of the score,
+        or of its transpose, is formed from their placeholder values.
+        """
         mean, variance = self.mean_and_variance(
             rates, observation.plan, variance=observation.variance
         )
         mean = mean.astype(observed.dtype) + offset
         variance = variance.astype(observed.dtype)
         bad = ~jnp.isfinite(mean) | ~jnp.isfinite(variance) | (variance <= 0)
+        keep = observation.valid & ~bad
         return (
-            jnp.where(bad, 0.0, mean),
-            jnp.where(bad, 1.0, variance),
-            _rate_status(bad),
+            jnp.where(keep, mean, 0.0),
+            jnp.where(keep, variance, 1.0),
+            _rate_status(bad & observation.valid),
         )
 
     def _pixel_score(self, observation, rates, observed, offset):
@@ -828,10 +1014,16 @@ class _GaussianDetector(_FrameDetector):
         mean, variance, status = self._gaussian_moments(
             observation, rates, observed, offset
         )
-        term = -0.5 * (observed - mean) ** 2 / variance - 0.5 * jnp.log(
-            2.0 * jnp.pi * variance
+        term = _gaussian_log_density(
+            observed, mean, variance, observation.variance_source == "model"
         )
-        return term, status
+        bad = ~jnp.isfinite(term)
+        return jnp.where(bad, 0.0, term), status | _rate_status(bad)
+
+    def _joint_score(self, observation, rates, offset):
+        """Flag sums beyond the finite range while preserving each pixel score."""
+        total, status = super()._joint_score(observation, rates, offset)
+        return total, status | _rate_status(~jnp.isfinite(total))
 
     def information(self, observation, rates, *, offset=None) -> AbstractInformation:
         """Return information including the covariance derivative of the law.
@@ -1002,6 +1194,7 @@ class IdealDetector(_PoissonDetector):
         Returns:
             Poisson electron counts, shape ``(W, *spatial)``.
         """
+        _require_concrete_offset(self, offset)
         if variance is not None:
             raise ValueError("variance is supplied by this detector's model")
         rate = _draw_rate(rates, offset)
@@ -1164,6 +1357,7 @@ class PoissonDetector(_PoissonDetector):
         Returns:
             Sampled band image in electrons.
         """
+        _require_concrete_offset(self, offset)
         mean, _ = self.mean_and_variance(
             self._draw_rates(rates, offset), plan, variance=variance
         )
@@ -1219,6 +1413,9 @@ class DeliveredVarianceDetector(_GaussianDetector):
 
     Conditioning treats the variance as fixed. This is an approximation
     when the pipeline estimates the variance from the measured counts.
+    Given electron rates and delivered variance, the score is independent of
+    QE, survival fraction, registration, read time, dark current, clock-induced
+    charge, read noise and excess noise factor.
 
     Attributes:
         observable: Static choice of electron/s (default) or electron.
@@ -1302,7 +1499,7 @@ class DeliveredVarianceDetector(_GaussianDetector):
         _check_electrons(rates)
         if variance is None:
             raise ValueError("DeliveredVarianceDetector requires variance")
-        mean = rates.total()
+        mean = _moment_total(rates)
         if self.observable == "electron":
             live_time, _ = plan._for_bands(rates.bands, mean.ndim, mean)
             mean = mean * live_time
@@ -1361,6 +1558,9 @@ class EMCCDDetector(_FrameDetector):
         observable: Number of frames counted at each pixel.
         law: Exact binomial within the probability accuracy domain.
         aperture_reducible: Thresholding acts on each pixel before summation.
+        count_law: Frame counts live on a lattice.
+        has_information: The count law supplies expected information.
+        has_factor: The count law supplies an information factor.
         em_gain: Mean output electrons per input electron.
         threshold_e: Strict count threshold in output electrons.
         accuracy: Static relative error budget for both frame probabilities.
@@ -1371,6 +1571,9 @@ class EMCCDDetector(_FrameDetector):
     observable: ClassVar[str] = "counted frame"
     law: ClassVar[Literal["exact"]] = "exact"
     aperture_reducible: ClassVar[bool] = False
+    count_law: ClassVar[bool] = True
+    has_information: ClassVar[bool] = True
+    has_factor: ClassVar[bool] = True
     em_gain: Array
     threshold_e: Array
     accuracy: float = eqx.field(static=True)
@@ -1402,6 +1605,11 @@ class EMCCDDetector(_FrameDetector):
             **hardware: Frame detector QE, registration, timing, dark current,
                 input CIC and output read noise settings.
         """
+        if "excess_noise_factor_sq" in hardware:
+            raise TypeError(
+                "EMCCDDetector fixes excess_noise_factor_sq at 2, the ideal "
+                "register value, and does not accept it"
+            )
         super().__init__(
             pixel_scale_arcsec=pixel_scale_arcsec,
             shape=shape,
@@ -1462,21 +1670,45 @@ class EMCCDDetector(_FrameDetector):
         )
         return log_p, log_q, failed | ~ok | ~hardware_ok
 
+    def _unresolved_source(self, rates, total):
+        """Detect a tiny source whose lost components may exceed its budget."""
+        subnormal = jnp.asarray(False)
+        for name in rates.component_names():
+            component = getattr(rates, name)
+            if component.dtype == float_dtype():
+                subnormal |= _align_band(_subnormal(component), total.ndim)
+        # Each flushed component can lose up to the smallest normal rate.
+        # A source safely larger than that combined error remains resolved.
+        bound = len(rates.component_names()) * jnp.finfo(total.dtype).tiny
+        return subnormal & (jnp.abs(total) * self.accuracy <= bound)
+
+    def _scoring_inputs(self, observation, rates, offset):
+        """Check the raw source bits before the scoring total loses subnormals."""
+        prepared, observed, offset, bits, active = super()._scoring_inputs(
+            observation, rates, offset
+        )
+        unresolved = self._unresolved_source(rates, prepared.planet)
+        bits = bits | jnp.where(unresolved, jnp.int32(HEAD_ACCURACY), jnp.int32(0))
+        return prepared, observed, offset, bits, active
+
     def _frame_input(self, rates, plan, *, sampling=False, offset=None):
         """Apply dark current during collection and input CIC once per frame."""
         _check_electrons(rates)
         require_float64("EMCCD count law")
         if rates.n_pix is not None or rates.variance is not None:
             raise ValueError("EMCCD thresholding requires per-pixel rates")
-        rates = jax.tree.map(
-            lambda x: x.astype(float_dtype()) if eqx.is_inexact_array(x) else x, rates
+        dtype = float_dtype()
+        rate = (
+            _draw_rate(rates, offset, dtype=dtype)
+            if sampling
+            else _moment_total(rates, dtype=dtype)
         )
-        rate = _draw_rate(rates, offset) if sampling else rates.total()
         _, frames = plan._for_bands(rates.bands, rate.ndim, rate)
         time = _align_band(plan.frame_time_s.astype(rate.dtype), rate.ndim)
         lam = (
             rate + self.dark_current_e_per_pixel_s
         ) * time + self.clock_induced_charge_e_per_pixel_frame
+        lam = jnp.where(self._unresolved_source(rates, rate), jnp.nan, lam)
         return lam, time, frames
 
     def _pixel_score(self, observation, rates, observed, offset):
@@ -1487,13 +1719,11 @@ class EMCCDDetector(_FrameDetector):
         support = (observed == count + offset) & (count >= 0) & (count <= frames)
         count = jnp.where(support, count, 0.0)
         misses = frames - count
-        # C(N, k) = 1 / [r B(r, N-r+1)], r=min(k,N-k). This avoids
-        # differencing two large log factorials for nearly saturated pixels.
+        # C(N, k) = 1 / [r B(r, N-r+1)], r=min(k,N-k), for the cases where a
+        # probability is too small for the saddle-point form, which needs
+        # both frame probabilities as numbers.
         r = jnp.minimum(count, misses)
         safe_r = jnp.where(r > 0, r, 1.0)
-        # Log factorials are accurate at modest frame counts. Use log beta
-        # at long exposures, where subtracting them can lose the whole mass
-        # of a small number of missed frames.
         log_choose = jnp.where(
             frames < 4096,
             jsp.gammaln(frames + 1) - jsp.gammaln(count + 1) - jsp.gammaln(misses + 1),
@@ -1502,11 +1732,24 @@ class EMCCDDetector(_FrameDetector):
         log_choose = jnp.where(
             r == 0, 0.0, jnp.where(r == 1, jnp.log(frames), log_choose)
         )
-        value = (
+        direct = (
             log_choose
             + count * jnp.where(count > 0, log_p, 0.0)
             + misses * jnp.where(misses > 0, log_q, 0.0)
         )
+        # Away from the end counts the saddle-point mass has no cancellation.
+        # Either probability near the underflow threshold keeps the direct sum,
+        # which has none to lose there.
+        interior = (r >= 2) & (log_p > -690.0) & (log_q > -690.0)
+        safe_count = jnp.where(interior, count, 2.0)
+        safe_frames = jnp.where(interior, frames, 4.0)
+        saddle = binomial_log_mass(
+            safe_count,
+            safe_frames,
+            jnp.where(interior, log_p, -1.0),
+            jnp.where(interior, log_q, -1.0),
+        )
+        value = jnp.where(interior, saddle, direct)
         return jnp.where(support, value, -jnp.inf), jnp.where(
             failed, jnp.int32(HEAD_ACCURACY), jnp.int32(0)
         )
@@ -1526,15 +1769,18 @@ class EMCCDDetector(_FrameDetector):
         Returns:
             Counted-frame mean and variance.
         """
+        _require_concrete_offset(self, offset)
         if variance is not None:
             raise ValueError("variance is supplied by this detector's model")
         lam, _, frames = self._frame_input(rates, plan)
-        log_p, log_q, _ = self.count_log_probabilities(lam)
+        log_p, log_q, failed = self.count_log_probabilities(lam)
         # exp(log_p) alone loses the right derivative at the empty-register
         # atom. The miss log resolves small hit probabilities down to zero.
         p = jnp.where(log_p < log_q, -jnp.expm1(log_q), jnp.exp(log_p))
-        mean = _offset_mean(frames * p, offset)
-        variance = frames * p * jnp.exp(log_q)
+        # Where scoring sets HEAD_ACCURACY the probabilities are unresolved, so
+        # the moments are undefined rather than an ordinary-looking number.
+        mean = _offset_mean(jnp.where(failed, jnp.nan, frames * p), offset)
+        variance = jnp.where(failed, jnp.nan, frames * p * jnp.exp(log_q))
         variance = jnp.broadcast_to(_align_band(variance, mean.ndim), mean.shape)
         if sum_bands:
             return mean.sum(axis=0), variance.sum(axis=0)
@@ -1553,17 +1799,19 @@ class EMCCDDetector(_FrameDetector):
         Returns:
             Sampled counts plus the pedestal.
         """
+        _require_concrete_offset(self, offset)
         if variance is not None:
             raise ValueError("variance is supplied by this detector's model")
         lam, _, frames = self._frame_input(rates, plan, sampling=True, offset=offset)
-        log_p, log_q, _ = self.count_log_probabilities(lam)
+        log_p, log_q, failed = self.count_log_probabilities(lam)
         # Sample the rarer outcome to retain misses even when exp(log_p)
-        # rounds to unity.
+        # rounds to unity. Unresolved probabilities draw NaN, as the moments
+        # are NaN there and scoring reports HEAD_ACCURACY.
         misses = log_q < log_p
-        rare = jax.random.binomial(
-            key, frames, jnp.exp(jnp.minimum(log_q, log_p)), dtype=float_dtype()
-        )
-        return _offset_mean(jnp.where(misses, frames - rare, rare), offset)
+        rare_p = jnp.where(failed, 0.5, jnp.exp(jnp.minimum(log_q, log_p)))
+        rare = jax.random.binomial(key, frames, rare_p, dtype=float_dtype())
+        count = jnp.where(misses, frames - rare, rare)
+        return _offset_mean(jnp.where(failed, jnp.nan, count), offset)
 
     def simulate_frames(self, key, lam):
         """Simulate physical register outputs and threshold one frame per entry.
@@ -1630,4 +1878,4 @@ class EMCCDDetector(_FrameDetector):
             jnp.sqrt(frames) * time * slope,
             0.0,
         )
-        return _DiagonalInformation(weight, None, None, status)
+        return _DiagonalInformation(weight, None, None, status, count_law=True)

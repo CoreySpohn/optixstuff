@@ -7,7 +7,7 @@ import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_leaf, is_traced
-from hwoutils.numerics import COARSEST
+from hwoutils.precision import like
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
@@ -97,6 +97,13 @@ class Rates(eqx.Module):
         static_supported: Boolean flag of the same shape for every product but
             the speckle field, or None when the record does not distinguish.
         status: Int32 scalar with upstream trial status bits.
+
+    Every operation that builds a Rates from Rates carries the bitwise or of
+    their status words, the nested ``variance`` record included; the
+    constructor itself folds the nested word into the outer one. The word is
+    an integer leaf: differentiate with ``eqx.filter_grad`` or
+    ``eqx.filter_jvp``, which skip it. ``jax.grad`` over a Rates raises
+    because an integer leaf cannot be differentiated.
     """
 
     planet: Array
@@ -196,6 +203,8 @@ class Rates(eqx.Module):
         self.n_pix = None if n_pix is None else _strong_rate(n_pix, dtype)
         self.variance = variance
         self.status = jnp.asarray(status, dtype=jnp.int32)
+        if variance is not None:
+            self.status = self.status | variance.status
         self.supported = None if supported is None else jnp.asarray(supported, bool)
         self.static_supported = (
             None if static_supported is None else jnp.asarray(static_supported, bool)
@@ -329,7 +338,7 @@ class Rates(eqx.Module):
         Raises:
             ValueError: If source components have incompatible axes.
         """
-        total, bad = _floored_total(self)
+        total, bad, _ = _floored_total(self)
         variance = self.variance
         if variance is not None:
             variance, bad_variance = variance.floor()
@@ -420,7 +429,7 @@ RATE_FLOOR_RTOL = 1e-4
 
 
 def rate_below_floor(rate: ArrayLike, scale: ArrayLike) -> Array:
-    """Test the detector's negative-rate domain on the shared float32 grid.
+    """Test the detector's negative-rate domain in the operands' precision.
 
     Args:
         rate: Total rate, any shape.
@@ -430,8 +439,9 @@ def rate_below_floor(rate: ArrayLike, scale: ArrayLike) -> Array:
     Returns:
         True where the rate is more negative than the allowed fraction of the peak.
     """
-    rate = jnp.asarray(rate, dtype=COARSEST)
-    scale = jnp.asarray(scale, dtype=COARSEST)
+    rate, scale = jnp.asarray(rate), jnp.asarray(scale)
+    dtype = jnp.promote_types(jnp.result_type(rate, scale), jnp.float32)
+    rate, scale = rate.astype(dtype), scale.astype(dtype)
     return rate < -RATE_FLOOR_RTOL * scale
 
 
@@ -465,17 +475,48 @@ def floor_rate(rate: ArrayLike, scale: ArrayLike) -> tuple[Array, Array]:
     return jnp.where(rate < 0, jnp.zeros_like(rate), rate), bad
 
 
-def _floored_total(rates: Rates):
-    """Total rate floored at zero against its frame peak, and the flag beyond it.
+def _floored_total(rates: Rates, valid=None, dtype=None):
+    """Widened total rate floored at zero against its frame peak, with its flags.
 
-    The frame peak is the largest summed absolute component rate over the
-    spatial axes of each band; a read with no spatial axes is its own frame.
+    The frame peak is the largest sum of absolute components over each
+    band's spatial axes. An empty frame has zero peak. A read without
+    spatial axes is its own frame. ``valid`` zeros discarded pixels before
+    the sum and the peak. Nonfinite totals and magnitudes are flagged.
+
+    Components accumulate at their common floating precision, at least
+    float32. Callers can request a wider sum with ``dtype``.
+
+    Args:
+        rates: Record whose components share the band-integrated axes.
+        valid: Optional boolean image selecting the pixels that count.
+        dtype: Minimum floating precision of the sum.
+
+    Returns:
+        Floored total, the flag for a rate beyond the floor or not finite, and
+        the unfloored total.
     """
-    total = rates.total()
-    magnitude = jnp.broadcast_to(
-        sum(jnp.abs(getattr(rates, name)) for name in rates.component_names()),
-        total.shape,
+    dtype = jnp.result_type(
+        *(getattr(rates, name) for name in _COMPONENTS),
+        jnp.float32 if dtype is None else dtype,
     )
-    spatial = tuple(range(1, total.ndim))
-    scale = jnp.max(magnitude, axis=spatial, keepdims=True) if spatial else magnitude
-    return floor_rate(total, scale)
+    shape = _component_shape(rates) if valid is None else valid.shape
+    ndim = len(shape)
+    components = []
+    precision = jnp.zeros((), dtype=dtype)
+    for name in rates.component_names():
+        value = like(getattr(rates, name), precision)
+        if value.ndim == 1 and ndim > 1:
+            value = value.reshape(value.shape + (1,) * (ndim - 1))
+        value = jnp.broadcast_to(value, shape)
+        components.append(
+            value if valid is None else jnp.where(valid, value, jnp.zeros_like(value))
+        )
+    total = sum(components)
+    magnitude = sum(jnp.abs(component) for component in components)
+    finite = jnp.isfinite(total) & jnp.isfinite(magnitude)
+    magnitude = jnp.where(finite, magnitude, jnp.zeros_like(magnitude))
+    spatial = tuple(range(1, ndim))
+    scale = jnp.max(magnitude, axis=spatial, keepdims=True, initial=0)
+    safe = jnp.where(finite, total, jnp.zeros_like(total))
+    bad = rate_below_floor(safe, scale) | ~finite
+    return jnp.where(safe < 0, jnp.zeros_like(safe), safe), bad, total

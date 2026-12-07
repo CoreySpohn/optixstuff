@@ -45,7 +45,14 @@ from optixstuff.discrepancy import (
 )
 from optixstuff.disperser import AbstractDisperser, LensletDisperser
 from optixstuff.exposure import Exposure, FramePlan, Pointing, RampPlan, frames_for_time
-from optixstuff.grids import Image, Measure, PixelGrid
+from optixstuff.grids import (
+    PLANE_QUANTITIES,
+    Image,
+    Measure,
+    PixelGrid,
+    plane_power,
+    plane_unit,
+)
 from optixstuff.information import AbstractInformation
 from optixstuff.instrument import Instrument, WarmEmission
 from optixstuff.linear_remainder import (
@@ -110,7 +117,7 @@ from optixstuff.zero_point import ReferenceAperture, ZeroPoint, check_zero_point
 # Keep the PSFlet origin constant next to the pack class.
 __all__ = [  # noqa: RUF022
     "DEFAULT_APERTURE_RULE",
-    "OUT_OF_LINEAR_RANGE",
+    "PLANE_QUANTITIES",
     "AbstractCoronagraph",
     "AbstractDetector",
     "AbstractDiscrepancy",
@@ -160,6 +167,8 @@ __all__ = [  # noqa: RUF022
     "PerformanceCurves",
     "PixelDiscrepancy",
     "PixelGrid",
+    "plane_power",
+    "plane_unit",
     "Pointing",
     "PoissonDetector",
     "PostProcessing",

@@ -84,7 +84,10 @@ def _dense_from_law(name, observation, base, hardware):
 def test_h6_dense_expected_information(name, record_property):
     """Use the dense law on the retained covariance and mixed image directions."""
     detector, observation, base, hardware = _case(name)
-    information = detector.information(observation, rates(base), offset=1.0)
+    counts = detector.count_law
+    information = detector.information(
+        observation, rates(base), offset=None if counts else 1.0
+    )
     size = base.size
     basis = np.eye(2 * size)
     rng = np.random.default_rng(615)
@@ -92,6 +95,12 @@ def test_h6_dense_expected_information(name, record_property):
 
     def product(direction):
         d_rate, d_offset = direction.reshape((2, *base.shape))
+        if counts:
+            # A count law has no offset block: the direction is refused, and
+            # the dense reference has zero offset rows and columns.
+            rate_part, none = information.product(d_rate)
+            assert none is None
+            return jnp.stack((rate_part, jnp.zeros_like(rate_part))).ravel()
         return jnp.stack(information.product(d_rate, d_offset)).ravel()
 
     result = np.asarray(jax.jit(jax.vmap(product))(directions))
@@ -114,15 +123,22 @@ def test_h7_factor_consistency_and_adjoint(name, record_property):
     information = detector.information(observation, rates(base))
     rng = np.random.default_rng(716)
     d_rate, d_offset = rng.normal(size=(2, *base.shape))
+    counts = detector.count_law
+    if counts:
+        d_offset = None
     factor = information.factor(d_rate, d_offset)
     transposed = information.factor_transpose(factor)
-    np.testing.assert_array_max_ulp(
-        information.product(d_rate, d_offset), transposed, maxulp=2
-    )
+    product = information.product(d_rate, d_offset)
+    assert (product[1] is None) == (transposed[1] is None) == counts
+    np.testing.assert_array_max_ulp(product[0], transposed[0], maxulp=2)
+    if not counts:
+        np.testing.assert_array_max_ulp(product[1], transposed[1], maxulp=2)
     vector = rng.normal(size=factor.shape)
     cot_rate, cot_offset = information.factor_transpose(vector)
     left = np.vdot(vector, factor)
-    right = np.vdot(d_rate, cot_rate) + np.vdot(d_offset, cot_offset)
+    right = np.vdot(d_rate, cot_rate)
+    if not counts:
+        right = right + np.vdot(d_offset, cot_offset)
     scale = np.dot(np.abs(vector).ravel(), np.abs(factor).ravel())
     ulp = np.spacing(scale)
     error_ulps = abs(left - right) / ulp
