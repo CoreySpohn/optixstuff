@@ -943,7 +943,9 @@ class _PoissonDetector(_FrameDetector):
         rate_weight = jnp.where(
             use & active_rate, live_time / jnp.sqrt(jnp.where(use, intensity, 1.0)), 0.0
         )
-        return _DiagonalInformation(rate_weight, None, None, status, count_law=True)
+        return _DiagonalInformation(
+            rate_weight, None, None, status=status, count_law=True
+        )
 
     def fisher_root(self, rates: Rates, plan: FramePlan) -> Array:
         """Return the legacy Poisson Fisher root 2 sqrt(mean).
@@ -1094,7 +1096,7 @@ class _GaussianDetector(_FrameDetector):
             jnp.where(use_rate, d_mean * inverse_sigma, 0.0),
             inverse_sigma,
             variance_rate,
-            status,
+            status=status,
         )
 
     def whiten(self, observation, residual, rates, *, offset=None) -> Array:
@@ -1919,4 +1921,4 @@ class EMCCDDetector(_FrameDetector):
             jnp.sqrt(frames) * time * slope,
             0.0,
         )
-        return _DiagonalInformation(weight, None, None, status, count_law=True)
+        return _DiagonalInformation(weight, None, None, status=status, count_law=True)

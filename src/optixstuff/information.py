@@ -15,7 +15,21 @@ def _weigh(weight, tangent):
 
 
 class AbstractInformation(eqx.Module):
-    """Expected information of one scoring law evaluated at a fixed base."""
+    """Expected information of one scoring law evaluated at a fixed base.
+
+    Attributes:
+        status: Int32 scalar trial word at the base, zero when the operator
+            records no bits. Keyword-only, so a subclass may add positional
+            fields; a subclass inherits this field rather than redeclaring it.
+    """
+
+    status: Array = eqx.field(default=0, converter=jnp.int32, kw_only=True)
+
+    def __check_init__(self):
+        """Require an int32 scalar trial word."""
+        status = self.status
+        if getattr(status, "dtype", None) != jnp.int32 or jnp.shape(status) != ():
+            raise ValueError("status must be an int32 scalar trial word")
 
     def product(self, d_rate, d_offset=None) -> tuple[Array, Array]:
         """Apply the symmetric positive semidefinite information operator.
@@ -69,14 +83,12 @@ class _DiagonalInformation(AbstractInformation):
         mean_rate: Whitened rate derivative of the mean.
         mean_offset: Whitened offset derivative, where defined.
         variance_rate: Rate derivative of log variance divided by sqrt(2).
-        status: Trial status with any information-specific domain bits.
         count_law: Static flag for a count law, which has no offset block.
     """
 
     mean_rate: Array
     mean_offset: Array | None
     variance_rate: Array | None
-    status: Array
     count_law: bool = eqx.field(static=True, default=False)
 
     def factor(self, d_rate, d_offset=None) -> Array:

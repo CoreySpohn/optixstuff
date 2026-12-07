@@ -148,3 +148,20 @@ def test_gaussian_whitener(name):
     np.testing.assert_array_max_ulp(
         whitened, np.where(observation.valid, 2.0, 0.0), maxulp=2
     )
+
+
+class _BareInformation(ox.AbstractInformation):
+    """An operator that declares no word of its own."""
+
+
+def test_information_declares_its_status_word():
+    """Fails if an operator that declares no word lacks a clean int32 scalar status.
+
+    Consumers read ``operator.status`` directly, so the base must supply zero
+    and refuse a word that is not a scalar.
+    """
+    word = _BareInformation().status
+    assert word.dtype == jnp.int32 and word.shape == () and word == 0
+    assert _BareInformation(status=ox.INFEASIBLE_RATE).status == ox.INFEASIBLE_RATE
+    with pytest.raises(ValueError, match="scalar"):
+        _BareInformation(status=jnp.zeros(2, dtype=jnp.int32))
