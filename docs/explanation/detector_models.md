@@ -280,6 +280,11 @@ All detector classes accept an optional `PixelResponse`. Its
 `subpixel_kernel(oversample)` supplies the diffusion weights for pixel integration.
 On the detector grid, `SelectedInstrument.detector_frame` applies per-pixel gain
 followed by inter-pixel coupling. Electronic offsets are read through `detector_offset`.
+The coupling is a zero-padded 3 by 3 correlation, so charge that couples across
+the frame edge is lost there. A supplied per-pixel variance passes through the
+squared taps, which is exact for each pixel's marginal variance when the input
+pixels are independent. The correlation that coupling creates between
+neighbouring pixels is not represented, and the heads score pixels as independent.
 
 ### The yield call
 

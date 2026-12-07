@@ -537,8 +537,11 @@ class SelectedInstrument(eqx.Module):
         rate at (y + i - 1, x + j - 1). The central tap is (1, 1). Rates
         outside the frame are zero, so charge can leave through the edges.
         Independent input variances acquire the squared gain followed by
-        correlation with the elementwise squared taps. When variance is absent,
-        the detector computes its model variance from the coupled mean.
+        correlation with the elementwise squared taps, which is exact for each
+        output pixel's marginal variance. The covariance coupling creates between
+        neighbouring pixels is not represented, and heads score pixels as
+        independent. When variance is absent, the detector computes its model
+        variance from the coupled mean.
         Electronic offsets are available separately through detector_offset.
 
         Args:
