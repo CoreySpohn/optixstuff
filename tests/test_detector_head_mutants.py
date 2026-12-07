@@ -1,0 +1,101 @@
+"""The shipped contract checks reject deliberately broken detectors."""
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from test_detector_head_support import bound, make_detector, rates
+from test_detector_head_testing import ToyDetector
+
+import optixstuff as ox
+from optixstuff import testing
+
+pytestmark = pytest.mark.float64_only(
+    reason="observation binding and likelihood use float64"
+)
+
+
+class WrongNormalization(ToyDetector):
+    """Add a constant to every score."""
+
+    has_information = False
+    has_factor = False
+
+    def log_prob(self, observation, rates, **kwargs):
+        return super().log_prob(observation, rates, **kwargs) + 0.05
+
+
+class WrongVariance(ToyDetector):
+    """Report twice the variance of the law that draws."""
+
+    def mean_and_variance(self, rates, plan, **kwargs):
+        mean, variance = super().mean_and_variance(rates, plan, **kwargs)
+        return mean, 2 * variance
+
+
+class IgnoresUpstreamStatus(ToyDetector):
+    """Drop the status word that arrives with the rates."""
+
+    has_information = False
+    has_factor = False
+
+    def status(self, observation, rates, **kwargs):
+        return super().status(
+            observation, eqx.tree_at(lambda r: r.status, rates, jnp.int32(0)), **kwargs
+        )
+
+
+def _toy(cls):
+    return make_detector(cls, backend=make_detector(ox.IdealDetector))
+
+
+def _lanes(cls):
+    detector = _toy(cls)
+    observation = bound(detector, [[[1.0]]], ox.FramePlan(1.0, 2))
+    images = jnp.array([[[[1.0]]], [[[-1.0]]], [[[2.0]]], [[[2.0]]]])
+    word = ox.OUT_OF_CALIBRATION_DOMAIN | ox.OUT_OF_LINEAR_RANGE
+    return (
+        detector,
+        observation,
+        rates,
+        images,
+        jnp.array([0, 0, 0, word], dtype=jnp.int32),
+        [0, ox.INFEASIBLE_RATE, 0, word],
+    )
+
+
+def test_unbroken_toy_passes_every_check():
+    testing.check_status_lanes(*_lanes(ToyDetector))
+
+
+def test_wrong_normalization_fails():
+    detector = _toy(WrongNormalization)
+    observation = bound(detector, [[[2.0]]], ox.FramePlan(1.0, 2))
+    with pytest.raises(AssertionError, match="normalization"):
+        testing.check_likelihood_normalization(
+            detector, observation, rates([[[1.8]]]), (np.arange(80),)
+        )
+
+
+def _moments(detector):
+    return testing.check_draw_moments(
+        detector,
+        rates([[[1.8]]]),
+        ox.FramePlan(1.0, 2),
+        key=jax.random.key(5),
+        draw_count=2**17,
+        mean_tail_level=1e-6,
+        variance_tail_level=1e-6,
+    )
+
+
+def test_wrong_variance_fails():
+    _moments(_toy(ToyDetector))
+    with pytest.raises(AssertionError, match="block variance"):
+        _moments(_toy(WrongVariance))
+
+
+def test_status_dropped_across_lanes_fails():
+    with pytest.raises(AssertionError):
+        testing.check_status_lanes(*_lanes(IgnoresUpstreamStatus))
