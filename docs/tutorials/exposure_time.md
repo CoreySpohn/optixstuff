@@ -351,7 +351,7 @@ not a yield estimate. What carries over is the arithmetic.
 
 {func}`optixstuff.exposure_time` takes the rates, the detector, the target, the frame time
 and the post-processing record, and returns an {class}`optixstuff.ExposureTime`: a time in
-seconds and a flag saying whether the target is reachable. {func}`optixstuff.snr` is its inverse.
+seconds, a flag saying whether the target is reachable, and the status word of the rates. {func}`optixstuff.snr` is its inverse.
 
 ```{code-cell} ipython3
 result = ox.exposure_time(

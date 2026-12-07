@@ -2,6 +2,7 @@
 
 import equinox as eqx
 import ineedvalidation as vv
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -227,3 +228,125 @@ def test_calculator_carries_pixel_response_coupling(precision):
             ox.snr(rates, hardware, 1.0, **kwargs)
     electrons = selected.detector_frame(raw)
     assert ox.snr(electrons, selected, 1.0, **kwargs).tobytes() == snr.tobytes()
+
+
+UNVERIFIED_WORDS = (
+    ox.NO_LINEAR_BOUND,
+    ox.OUT_OF_LINEAR_RANGE | ox.OUT_OF_CALIBRATION_DOMAIN,
+)
+FATAL_WORDS = (ox.NONFINITE, ox.NO_LINEAR_BOUND | ox.HEAD_ACCURACY, 1 << 6)
+POLICY_KWARGS = dict(
+    frame_time_s=10.0,
+    post_processing=ox.PostProcessing(background_variance_factor=1.0),
+)
+
+
+def _flagged(word):
+    """The calculator's photon fixture with ``word`` as its trial status."""
+    return eqx.tree_at(lambda r: r.status, _rates(), jnp.int32(word))
+
+
+@vv.case("detector-readout", "code-verification")
+def test_calculator_reads_status_without_selected_instrument():
+    """Fails if a bare detector lets a flagged record give a finite result.
+
+    The calculator once read the word only through a selected instrument, so
+    flagged rates given with the detector alone, as an exposure-time
+    calculator passes them, produced a finite S/N and a reachable time.
+    Exact.
+    """
+    detector = _detector()
+    for word in (ox.HEAD_ACCURACY, ox.NO_LINEAR_BOUND):
+        rates = _flagged(word)
+        assert np.isnan(ox.snr(rates, detector, 100.0, **POLICY_KWARGS)).all()
+        solved = ox.exposure_time(rates, detector, 5.0, **POLICY_KWARGS)
+        assert not solved.valid.any()
+        assert np.isnan(solved.time_s).all()
+
+
+@vv.case("detector-readout", "code-verification")
+def test_snr_unverified_policy():
+    """Fails if allow admits a fatal bit or changes the number it admits.
+
+    Under reject every nonzero word gives NaN. Under allow an unverified word
+    gives the S/N of the clean record, bit for bit, and a fatal word, alone
+    or beside unverified bits, still gives NaN. A misspelled policy raises.
+    Exact.
+    """
+    detector = _detector()
+    clean = ox.snr(_rates(), detector, 100.0, **POLICY_KWARGS)
+    assert np.isfinite(clean).all()
+    for word in UNVERIFIED_WORDS + FATAL_WORDS:
+        rates = _flagged(word)
+        assert np.isnan(ox.snr(rates, detector, 100.0, **POLICY_KWARGS)).all()
+        allowed = ox.snr(rates, detector, 100.0, unverified="allow", **POLICY_KWARGS)
+        if word in UNVERIFIED_WORDS:
+            assert allowed.tobytes() == clean.tobytes()
+        else:
+            assert np.isnan(allowed).all()
+    with pytest.raises(ValueError, match="unverified"):
+        ox.snr(_rates(), detector, 100.0, unverified="warn", **POLICY_KWARGS)
+
+
+@vv.case("detector-readout", "code-verification")
+def test_exposure_time_unverified_policy():
+    """Fails if a policy drops the word or admits a fatal bit.
+
+    Reject gives NaN and ``valid`` False for any nonzero word; allow gives the
+    clean time and validity, bit for bit, for an unverified word and NaN for a
+    fatal one. ``ExposureTime.status`` carries the word under both policies.
+    Exact.
+    """
+    detector = _detector()
+    clean = ox.exposure_time(_rates(), detector, 5.0, **POLICY_KWARGS)
+    assert clean.valid.all() and clean.status == 0
+    for word in UNVERIFIED_WORDS + FATAL_WORDS:
+        rates = _flagged(word)
+        rejected = ox.exposure_time(rates, detector, 5.0, **POLICY_KWARGS)
+        allowed = ox.exposure_time(
+            rates, detector, 5.0, unverified="allow", **POLICY_KWARGS
+        )
+        assert rejected.status == allowed.status == word
+        assert not rejected.valid.any() and np.isnan(rejected.time_s).all()
+        if word in UNVERIFIED_WORDS:
+            assert allowed.time_s.tobytes() == clean.time_s.tobytes()
+            assert allowed.valid.all()
+        else:
+            assert not allowed.valid.any() and np.isnan(allowed.time_s).all()
+
+
+@vv.case("detector-readout", "code-verification")
+@pytest.mark.parametrize("selected", [False, True], ids=["bare", "selected"])
+def test_calculator_policy_lanes(selected):
+    """Fails if a policy leaks across vmap lanes or depends on the hardware type.
+
+    Under ``jit(vmap)`` over one clean, one unverified and one fatal word,
+    each lane takes its own outcome, with a bare detector and with a selected
+    instrument that has no pixel records. Exact.
+    """
+    detector = _detector()
+    hardware = detector
+    if selected:
+        hardware = ox.Observatory(
+            make_telescope(), (ox.Instrument("imager", detector=detector),)
+        ).select("imager")
+    words = jnp.asarray([0, ox.NO_LINEAR_BOUND, ox.NONFINITE], dtype=jnp.int32)
+    clean = ox.exposure_time(_rates(), hardware, 5.0, **POLICY_KWARGS)
+    for policy, admitted in (("reject", [True, False, False]), ("allow", [1, 1, 0])):
+
+        def solve(word, policy=policy):
+            rates = eqx.tree_at(lambda r: r.status, _rates(), word)
+            return ox.exposure_time(
+                rates, hardware, 5.0, unverified=policy, **POLICY_KWARGS
+            )
+
+        lanes = eqx.filter_jit(jax.vmap(solve))(words)
+        np.testing.assert_array_equal(lanes.status, words)
+        np.testing.assert_array_equal(lanes.valid[:, 0], np.asarray(admitted, bool))
+        for lane, ok in enumerate(admitted):
+            if ok:
+                np.testing.assert_allclose(
+                    lanes.time_s[lane], clean.time_s, rtol=float(ulps(4, 1.0))
+                )
+            else:
+                assert np.isnan(lanes.time_s[lane]).all()

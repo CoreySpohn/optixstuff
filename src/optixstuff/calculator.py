@@ -13,6 +13,7 @@ from ``Instrument.warm_emission``, and the stray-light companions are zero.
 """
 
 from collections.abc import Mapping
+from typing import Literal
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -24,7 +25,7 @@ from optixstuff.detector import AbstractDetector
 from optixstuff.exposure import FramePlan
 from optixstuff.observatory import SelectedInstrument, _pixel_records
 from optixstuff.rates import Rates
-from optixstuff.status import merge_status
+from optixstuff.status import merge_status, status_ok
 
 
 class PostProcessing(eqx.Module):
@@ -77,8 +78,9 @@ class ExposureTime(eqx.Module):
     """Continuous live seconds reaching a target S/N, one value per band.
 
     ``valid`` is False where no time reaches the target: the planet rate is at
-    or below the residual floor, the rates are not finite, or the read is not
-    ``Rates.supported``. ``time_s`` is
+    or below the residual floor, the rates are not finite, the read is not
+    ``Rates.supported``, or the status word is not admitted by the
+    ``unverified`` policy of the call. ``time_s`` is
     NaN there, so an unreachable target cannot be summed or scheduled as a
     zero-cost one; mask on ``valid`` first. Round to whole
     frames with ``optixstuff.frames_for_time(time_s, frame_time_s)``.
@@ -87,10 +89,13 @@ class ExposureTime(eqx.Module):
         time_s: Continuous live seconds reaching the target S/N, shape (W,), NaN
             where unreachable.
         valid: Boolean, shape (W,), True where ``time_s`` is a reachable time.
+        status: Int32 trial word of the electron rates the time was computed
+            from. An ``unverified="allow"`` call keeps its unverified bits here.
     """
 
     time_s: Array
     valid: Array
+    status: Array
 
 
 def _per_band(value, ndim):
@@ -110,7 +115,7 @@ def _like(value, shape):
 
 
 def _statistics(rates, hardware, frame_time_s, post_processing, conditions):
-    """Return the planet rate, variance rate, squared floor and support mask."""
+    """Return the planet rate, variance rate, squared floor, support and word."""
     selected = isinstance(hardware, SelectedInstrument)
     detector = hardware.detector if selected else hardware
     if not detector.aperture_reducible:
@@ -157,14 +162,17 @@ def _statistics(rates, hardware, frame_time_s, post_processing, conditions):
     # m = 1 adds exactly zero, leaving the detector variance unchanged.
     factor = _per_band(post_processing.background_variance_factor, b.ndim)
     b = b + (factor - 1.0) * (b - planet_variance)
-    supported = rates.supported
-    if selected:
-        status = electrons.status
-        if electrons.variance is not None:
-            status = merge_status(status, electrons.variance.status)
-        frame_valid = status == 0
-        supported = frame_valid if supported is None else supported & frame_valid
-    return _like(electrons.planet, b.shape), b, floor_sq, supported
+    status = merge_status(
+        electrons.status,
+        None if electrons.variance is None else electrons.variance.status,
+    )
+    return _like(electrons.planet, b.shape), b, floor_sq, rates.supported, status
+
+
+def _admitted(supported, status, unverified, shape):
+    """Combine the support flag and the policy on the word into one mask."""
+    ok = jnp.broadcast_to(status_ok(status, unverified=unverified), shape)
+    return ok if supported is None else ok & _like(supported, shape)
 
 
 def snr(
@@ -175,6 +183,7 @@ def snr(
     frame_time_s: ArrayLike,
     post_processing: PostProcessing,
     conditions: Mapping[str, ArrayLike] | None = None,
+    unverified: Literal["reject", "allow"] = "reject",
 ) -> Array:
     """Return S/N per band, shape (W,), after ``time_s`` live seconds.
 
@@ -195,14 +204,19 @@ def snr(
     ``rates.supported`` False, whatever finite rates it holds. Rate fields
     may carry trailing batch axes after the band axis.
 
+    The status word of the electron rates, the nested variance record
+    included, is read for every kind of ``detector``. A fatal bit gives NaN
+    under either policy; an unverified bit (``optixstuff.UNVERIFIED_BITS``)
+    gives NaN under ``unverified="reject"`` and the number of the model under
+    ``"allow"``.
+
     Args:
         rates: Rates in photon/s/nm or electron/s. A pixel response requires
             per-pixel photon rates and gives a result per detector pixel.
         detector: Detector supplying yield and count variance, or a selected
             instrument that also applies pixel records to photon inputs.
             Electron inputs with pixel records or a pixel response installed
-            must be in the detector frame. A nonzero
-            status on the selected instrument's electron rates gives NaN S/N.
+            must be in the detector frame.
         time_s: Live seconds, scalar or shape (W,).
         frame_time_s: Seconds per frame, scalar or shape (W,); CIC and read noise
             accrue once per frame.
@@ -210,6 +224,8 @@ def snr(
             subtraction.
         conditions: Exposure coordinates for pixel records on a selected
             instrument, used with photon inputs.
+        unverified: ``"reject"`` (default) or ``"allow"``, keyword-only and
+            static; see :func:`optixstuff.status_ok`.
 
     Returns:
         S/N per band, shape (W,), plus any trailing batch axes of the rates.
@@ -218,22 +234,18 @@ def snr(
         ValueError: If conditions are supplied without both photon rates
             and a selected instrument, the detector cannot reduce apertures, or
             pixel records or a pixel response are installed and the electrons
-            that reach the statistics are raw.
+            that reach the statistics are raw, or ``unverified`` is neither
+            ``"reject"`` nor ``"allow"``.
     """
-    p, b, floor_sq, supported = _statistics(
+    p, b, floor_sq, supported, status = _statistics(
         rates, detector, frame_time_s, post_processing, conditions
     )
     time_s = _per_band(time_s, p.ndim)
     variance = b * time_s + floor_sq * time_s**2
     # Only an exact zero is replaced; a NaN variance propagates.
     result = p * time_s / jnp.sqrt(jnp.where(variance == 0, 1, variance))
-    return (
-        result
-        if supported is None
-        else jnp.where(
-            _like(supported, result.shape), result, result.dtype.type(jnp.nan)
-        )
-    )
+    admitted = _admitted(supported, status, unverified, result.shape)
+    return jnp.where(admitted, result, result.dtype.type(jnp.nan))
 
 
 def exposure_time(
@@ -244,6 +256,7 @@ def exposure_time(
     frame_time_s: ArrayLike,
     post_processing: PostProcessing,
     conditions: Mapping[str, ArrayLike] | None = None,
+    unverified: Literal["reject", "allow"] = "reject",
 ) -> ExposureTime:
     """Return the continuous live time reaching each band's target S/N.
 
@@ -255,7 +268,10 @@ def exposure_time(
     A positive target with ``p <= target_snr sqrt(f2)`` cannot be reached at
     any time: ``valid`` is False and ``time_s`` is NaN. The same holds for
     rates that are not finite and for a read with ``rates.supported`` False. A
-    nonpositive target needs zero time, except on an unsupported read.
+    nonpositive target needs zero time, except on an unsupported read. The
+    status word is read as in :func:`snr`: a word the policy does not admit
+    gives NaN and ``valid`` False, and ``ExposureTime.status`` carries the
+    word under either policy.
 
     Args:
         rates: Rates in photon/s/nm or electron/s. A pixel response requires
@@ -263,8 +279,7 @@ def exposure_time(
         detector: Detector supplying yield and count variance, or a selected
             instrument that also applies pixel records to photon inputs.
             Electron inputs with pixel records or a pixel response installed
-            must be in the detector frame. A nonzero
-            status on the selected instrument's electron rates gives an invalid time.
+            must be in the detector frame.
         target_snr: Target S/N, scalar or shape (W,).
         frame_time_s: Seconds per frame, scalar or shape (W,); CIC and read noise
             accrue once per frame.
@@ -272,17 +287,21 @@ def exposure_time(
             subtraction.
         conditions: Exposure coordinates for pixel records on a selected
             instrument, used with photon inputs.
+        unverified: ``"reject"`` (default) or ``"allow"``, keyword-only and
+            static; see :func:`optixstuff.status_ok`.
 
     Returns:
-        Live seconds per band and the mask of bands where the target is reachable.
+        Live seconds per band, the mask of bands where the target is
+        reachable, and the status word.
 
     Raises:
         ValueError: If conditions are supplied without both photon rates
             and a selected instrument, the detector cannot reduce apertures, or
             pixel records or a pixel response are installed and the electrons
-            that reach the statistics are raw.
+            that reach the statistics are raw, or ``unverified`` is neither
+            ``"reject"`` nor ``"allow"``.
     """
-    p, b, floor_sq, supported = _statistics(
+    p, b, floor_sq, supported, status = _statistics(
         rates, detector, frame_time_s, post_processing, conditions
     )
     target_snr = _per_band(target_snr, p.ndim)
@@ -301,8 +320,7 @@ def exposure_time(
     valid = reachable | trivial
     zero, nan = time_s.dtype.type(0), time_s.dtype.type(jnp.nan)
     time_s = jnp.where(trivial, zero, jnp.where(reachable, time_s, nan))
-    if supported is not None:
-        supported = _like(supported, time_s.shape)
-        valid = valid & supported
-        time_s = jnp.where(supported, time_s, nan)
-    return ExposureTime(time_s, valid)
+    admitted = _admitted(supported, status, unverified, time_s.shape)
+    valid = valid & admitted
+    time_s = jnp.where(admitted, time_s, nan)
+    return ExposureTime(time_s, valid, status)
