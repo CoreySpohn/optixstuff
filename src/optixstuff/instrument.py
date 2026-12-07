@@ -178,6 +178,11 @@ class Instrument(eqx.Module):
             raise TypeError(
                 "discrepancies must contain only AbstractDiscrepancy records"
             )
+        if any(
+            record.certificate is not None and record.certificate.mode != "disjoint"
+            for record in self.discrepancies
+        ):
+            raise NotImplementedError("hierarchical calibration is reserved")
 
     def check_bands(self, bands, *, selected, allow_wide_bands=False) -> None:
         """Check the observing bands against the installed coronagraph product.

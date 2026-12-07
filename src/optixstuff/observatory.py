@@ -20,7 +20,7 @@ from optixstuff.detector import (
     AbstractDetector,
     _align_band,
 )
-from optixstuff.discrepancy import PixelDiscrepancy
+from optixstuff.discrepancy import FieldDiscrepancy, PixelDiscrepancy
 from optixstuff.disperser import AbstractDisperser
 from optixstuff.exposure import Exposure, FramePlan, Pointing
 from optixstuff.instrument import Instrument, WarmEmission, train_throughput
@@ -549,8 +549,9 @@ class SelectedInstrument(eqx.Module):
                 a response is applied to incompatible rate geometry, or an
                 offset is installed with a count-law detector.
             NotImplementedError: If responses would need to transform a
-                variance rate record, or conditions use an unsupported type
-                with no installed pixel records.
+                variance rate record, conditions use an unsupported type
+                with no installed pixel records, or a record carries a
+                hierarchical certificate.
         """
         if (
             not isinstance(electron_rates, Rates)
@@ -561,11 +562,7 @@ class SelectedInstrument(eqx.Module):
                 "detector_frame requires band-integrated electron Rates; "
                 "the photon route must go through detector.electrons first"
             )
-        records = tuple(
-            record
-            for record in self.instrument.discrepancies
-            if isinstance(record, PixelDiscrepancy)
-        )
+        records = _pixel_records(self.instrument)
         variance = electron_rates.variance
         if not records:
             if conditions is not None and not isinstance(conditions, Mapping):
@@ -590,7 +587,7 @@ class SelectedInstrument(eqx.Module):
                     raise ValueError(
                         "conditions are required for named calibration domains"
                     )
-                inside = record.domain.contains(conditions)
+                inside = record.covers(conditions)
                 if inside.shape != ():
                     raise ValueError("conditions must describe one exposure")
                 status = merge_status(
@@ -603,7 +600,7 @@ class SelectedInstrument(eqx.Module):
                     )
                 local = 1 + record.map
                 status = merge_status(
-                    status, jnp.where(jnp.any(local <= 0), INFEASIBLE_RATE, 0)
+                    status, jnp.where(jnp.all(local > 0), 0, INFEASIBLE_RATE)
                 )
                 placed = lax.dynamic_update_slice(
                     jnp.ones(shape, dtype=local.dtype), local, record.origin_yx
@@ -612,6 +609,8 @@ class SelectedInstrument(eqx.Module):
 
         if gain is None:
             return eqx.tree_at(lambda rates: rates.status, electron_rates, status)
+        usable = jnp.all(jnp.isfinite(gain) & (gain > 0))
+        status = merge_status(status, jnp.where(usable, 0, INFEASIBLE_RATE))
         if electron_rates.n_pix is not None:
             raise ValueError("pixel responses require per-pixel rates")
         spatial = _component_shape(electron_rates)[1:]
@@ -653,8 +652,8 @@ class SelectedInstrument(eqx.Module):
                 detector uses a count law.
         """
         offset = None
-        for record in self.instrument.discrepancies:
-            if isinstance(record, PixelDiscrepancy) and record.kind == "offset":
+        for record in _pixel_records(self.instrument):
+            if record.kind == "offset":
                 detector = self.detector
                 _check_offset_law(detector)
                 shape = detector.shape
@@ -795,7 +794,8 @@ class SelectedInstrument(eqx.Module):
         configuration lacks forms no dispersed image and reads nothing; the
         other optional parts are listed even when empty, because setting one
         later changes the image. An unset telescope surface is not listed either.
-        Zero points and discrepancy records act after node image formation.
+        Zero points and pixel records act after node image formation; field
+        records change the optical path and read as one ``discrepancies`` entry.
 
         Returns:
             Paths from the observatory, in name-key form, in field order:
@@ -803,12 +803,28 @@ class SelectedInstrument(eqx.Module):
         """
         telescope = self.owner_path("telescope")
         reads = [f"{telescope}.{name}" for name in _read_fields(self.telescope)]
+        discrepancies = self.instrument.discrepancies
         reads += [
             f"{self.owner_path()}.{name}"
             for name in _read_fields(self.instrument)
             if name not in ("coronagraph", "zero_points", "discrepancies")
         ]
+        if any(isinstance(item, FieldDiscrepancy) for item in discrepancies):
+            reads.append(f"{self.owner_path()}.discrepancies")
         return tuple(reads)
+
+
+def _pixel_records(instrument: Instrument) -> tuple[PixelDiscrepancy, ...]:
+    """Installed pixel records, refusing any certificate that is not executable."""
+    records = tuple(
+        record
+        for record in instrument.discrepancies
+        if isinstance(record, PixelDiscrepancy)
+    )
+    for record in records:
+        if record.certificate is not None and record.certificate.mode != "disjoint":
+            raise NotImplementedError("hierarchical calibration is reserved")
+    return records
 
 
 def _check_offset_law(detector: AbstractDetector) -> None:

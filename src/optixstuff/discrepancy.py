@@ -30,6 +30,8 @@ from optixstuff.spectral import Band
 if TYPE_CHECKING:
     from optixstuff.observatory import SelectedInstrument
 
+MIN_FOLDS = 3
+
 
 class CalibrationDomain(eqx.Module):
     """A calibrated region in the affine span of the training conditions.
@@ -61,13 +63,15 @@ class CalibrationDomain(eqx.Module):
     def __check_init__(self):
         """Check compatible geometry, finite coordinates and calibration identity."""
         d = len(self.names)
-        if any(name.startswith("log10_stellar_rate") for name in self.names):
+        if any("stellar_rate" in name for name in self.names):
             if not self.zero_point:
-                raise ValueError("log10_stellar_rate coordinates require a zero_point")
+                raise ValueError("stellar_rate coordinates require a zero_point")
         if self.span.ndim != 2 or self.span.shape[0] != d or self.span.shape[1] > d:
             raise ValueError("span must have shape (d, k) with k <= d")
         if self.normals.ndim != 2 or self.normals.shape[1] != self.span.shape[1]:
             raise ValueError("normals must have shape (f, k)")
+        if self.span.shape[1] and self.normals.shape[0] <= self.span.shape[1]:
+            raise ValueError("a bounded hull of rank k needs at least k + 1 facets")
         if self.training_points.ndim != 2 or self.training_points.shape[1] != d:
             raise ValueError("training_points must have shape (n, d)")
         shapes = {
@@ -127,7 +131,7 @@ class CalibrationDomain(eqx.Module):
         projected = (scaled @ span.astype(dtype)) @ normals.astype(dtype).T
         offsets = np.maximum(offsets, projected.max(axis=0))
         offsets = offsets + np.abs(normals @ span.T) @ margin
-        return cls(
+        domain = cls(
             names,
             scale,
             origin,
@@ -139,6 +143,12 @@ class CalibrationDomain(eqx.Module):
             points,
             zero_point=zero_point,
         )
+        if names and not bool(jnp.all(domain.contains(domain.training_points))):
+            raise ValueError(
+                "the construction precision cannot represent the training points "
+                "inside their own domain; use float64 or a larger off_span_tolerance"
+            )
+        return domain
 
     def contains(self, point: ArrayLike | Mapping[str, ArrayLike]) -> Array:
         """Test membership, including the boundary, without host value checks.
@@ -179,6 +189,32 @@ class CalibrationDomain(eqx.Module):
             )
         return inside
 
+    def contains_training(self, point: ArrayLike | Mapping[str, ArrayLike]) -> Array:
+        """Test membership in the margin boxes around the training points alone.
+
+        This is the coverage of a certificate that does not license
+        interpolation.
+
+        Args:
+            point: Array with final axis d, or a coordinate mapping with
+                broadcastable values.
+
+        Returns:
+            Boolean membership for each point, over its leading axes.
+
+        Raises:
+            ValueError: If a named coordinate is missing or the array lacks
+                the required final axis.
+        """
+        if not self.names:
+            shape = () if isinstance(point, Mapping) else jnp.shape(point)[:-1]
+            return jnp.ones(shape, dtype=bool)
+        point = _point_array(point, self.names, xp=jnp)
+        point = point.astype(jnp.result_type(self.training_points, self.scale))
+        return jnp.all(jnp.isfinite(point), axis=-1) & _within_training_margin(
+            point, self.training_points, self.scale, self.margin, xp=jnp
+        )
+
     @property
     def digest(self) -> str:
         """Return the provenance digest of the geometry and coordinate metadata."""
@@ -211,8 +247,8 @@ def _fit_hull(points, scale, tolerance):
     """Build the affine span and its ungrown facet equations in float64."""
     origin = points.mean(axis=0)
     scaled = (points - origin) / scale
-    _, singular, directions = np.linalg.svd(scaled, full_matrices=False)
-    rank = min(np.count_nonzero(singular > tolerance), len(points) - 1)
+    _, _, directions = np.linalg.svd(scaled, full_matrices=False)
+    rank = _affine_rank(scaled, directions, tolerance, len(points) - 1)
     # A full span needs no rotation. This also avoids rounding the coordinates
     # before the facet dot product.
     span = np.eye(scaled.shape[1]) if rank == scaled.shape[1] else directions[:rank].T
@@ -230,6 +266,20 @@ def _fit_hull(points, scale, tolerance):
             raise ValueError("cannot fit a hull to degenerate training points") from exc
         normals, offsets = equations[:, :-1], -equations[:, -1]
     return origin, span, normals, offsets
+
+
+def _affine_rank(scaled, directions, tolerance, limit):
+    """Fewest principal directions that leave every row within the tolerance.
+
+    Judging each row's residual distance, not the singular values, keeps the
+    rank independent of repeated rows and keeps every training row on the span.
+    """
+    for rank in range(min(limit, len(directions)) + 1):
+        kept = directions[:rank]
+        residual = scaled - (scaled @ kept.T) @ kept
+        if np.max(np.linalg.norm(residual, axis=1), initial=0.0) <= tolerance:
+            return rank
+    return min(limit, len(directions))
 
 
 def _point_array(point, names, *, xp):
@@ -265,8 +315,11 @@ def _contains_scaled(point, span, normals, offsets, tolerance, *, xp, margin=0.0
 
 def _within_training_margin(point, training, scale, margin, *, xp):
     """Test whether any training row covers the point with its margin box."""
-    distance = xp.abs((training - point[..., None, :]) / scale)
-    return xp.any(xp.all(distance <= margin, axis=-1), axis=-1)
+    point = point[..., None, :]
+    distance = xp.abs((training - point) / scale)
+    magnitude = xp.maximum(xp.abs(training), xp.abs(point)) / scale
+    slack = 4 * xp.finfo(distance.dtype).eps * magnitude
+    return xp.any(xp.all(distance <= margin + slack, axis=-1), axis=-1)
 
 
 def eligible_holdouts(points, *, names, scale, off_span_tolerance) -> tuple[bool, ...]:
@@ -342,7 +395,8 @@ class Certificate:
     Attributes:
         mode: Calibration mode. Hierarchical calibration is reserved.
         trained_on: Identities of exposures used to train the record.
-        law: Bound detector class stamp.
+        law: Digest from discrepancy_law of the detector class, its parameters
+            and the variance source.
         masks: Digest of the wavelength-dependent scoring mask.
         zero_point: Digest of the installed zero point.
         forward: Build stamps of the forward model used for calibration.
@@ -483,7 +537,10 @@ class AbstractDiscrepancy(eqx.Module, strict=eqx.StrictConfig(force_abstract=Tru
     def digest(self) -> str:
         """Digest the correction scope and prior, independent of live coefficients."""
         facts = dict(
-            basis=self.basis, prior_mean=self.prior_mean, prior_root=self.prior_root
+            basis=self.basis,
+            basis_type=f"{type(self.basis).__module__}.{type(self.basis).__qualname__}",
+            prior_mean=self.prior_mean,
+            prior_root=self.prior_root,
         )
         for name in (
             "kind",
@@ -505,6 +562,30 @@ class AbstractDiscrepancy(eqx.Module, strict=eqx.StrictConfig(force_abstract=Tru
                     return UNKNOWN
             facts[name] = value
         return stamp_tree(facts, label="record")
+
+    @property
+    def interpolates(self) -> bool:
+        """Whether the certificate licenses conditions between the training points.
+
+        A record without a certificate is a training record and keeps the hull.
+        """
+        cert = self.certificate
+        return cert is None or len(cert.folds) >= MIN_FOLDS
+
+    def covers(self, conditions) -> Array:
+        """Test exposure conditions against the domain the certificate licenses.
+
+        Args:
+            conditions: Exposure coordinates, as for CalibrationDomain.contains.
+
+        Returns:
+            Traced boolean membership: the hull with its margin when the
+            certificate licenses interpolation, the training margin boxes alone
+            otherwise.
+        """
+        if self.interpolates:
+            return self.domain.contains(conditions)
+        return self.domain.contains_training(conditions)
 
     @property
     def map(self) -> Array:
@@ -618,6 +699,10 @@ class FieldDiscrepancy(AbstractDiscrepancy, strict=True):
             raise ValueError(
                 "the entrance pupil is defined by the wavefront parameters"
             )
+        if self.stage == "entrance_pupil":
+            raise ValueError(
+                "the entrance pupil is defined by the wavefront parameters"
+            )
         if self.frame not in ("mask", "post_mask_pupil"):
             raise ValueError("field frame must be 'mask' or 'post_mask_pupil'")
         if self.law not in ("transmission", "opd"):
@@ -680,12 +765,37 @@ class PixelDiscrepancy(AbstractDiscrepancy, strict=True):
         _check_record(self)
 
 
-def _zero_point_label(record, selected, band):
+def discrepancy_law(selected: "SelectedInstrument", observation: Observation) -> str:
+    """Digest the detector class, its parameters and the variance source.
+
+    Args:
+        selected: View whose detector scores the exposure.
+        observation: Bound observation of the exposure.
+
+    Returns:
+        The value a certificate stores in `law`, or UNKNOWN when the
+        observation does not record its detector class.
+    """
+    detector_class = dict(observation.built_at).get("detector_class", UNKNOWN)
+    if detector_class == UNKNOWN:
+        return UNKNOWN
+    facts = dict(
+        detector_class=detector_class,
+        variance_source=observation.variance_source,
+        detector=selected.detector,
+    )
+    return stamp_tree(facts, label="discrepancy_law")
+
+
+def _zero_point_label(record, selected, observation, band):
     """Check the recorded radiometric scale against the selected band."""
     if band is None:
         return "unverified:zero_point"
+    if band not in observation.bands:
+        return "band"
     try:
-        current = stamp_tree(selected.zero_point(band), label="zero_point")
+        zero_point = selected.zero_point(band)
+        current = stamp_tree(zero_point, label="zero_point")
     except ValueError:
         return "unverified:zero_point"
     if current == UNKNOWN:
@@ -694,12 +804,17 @@ def _zero_point_label(record, selected, band):
         record.domain.zero_point and record.domain.zero_point != current
     ):
         return "zero_point"
+    if any(label == "zero_point_conversion" for label, _ in observation.built_at):
+        try:
+            observation.check_zero_point(zero_point)
+        except StampMismatchError:
+            return "zero_point"
     return None
 
 
 def _forward_label(expected, forward):
     """Check all forward stamps through the provenance comparison API."""
-    if forward is None:
+    if forward is None or not expected:
         return "unverified:forward"
     try:
         missing = check_stamps(expected, forward, what="discrepancy forward model")
@@ -716,7 +831,7 @@ def _domain_label(domain, folds, conditions):
         return "unverified:domain"
     if any(np.ndim(conditions[name]) != 0 for name in domain.names):
         raise ValueError("calibration conditions must be scalar")
-    if folds:
+    if len(folds) >= MIN_FOLDS:
         inside = domain.contains(conditions)
     else:
         training = np.asarray(domain.training_points)
@@ -763,6 +878,11 @@ def check_discrepancy(
         ValueError: If the role is unknown, conditions are nonscalar, or
             science has an empty estimand request or a failed or unverifiable fact.
         NotImplementedError: If the certificate uses hierarchical calibration.
+
+    Interpolation between training conditions needs at least MIN_FOLDS eligible
+    folds; with fewer, only the margin boxes around the training points are
+    covered. A training exposure is recognized by the digest of its data or by
+    its full binding stamp.
     """
     cert = record.certificate
     if cert is not None and cert.mode == "hierarchical":
@@ -777,16 +897,22 @@ def check_discrepancy(
         valid = observation.valid
         scored = np.asarray(valid).any(axis=0)
         footprint = np.asarray(record.footprint)
-        law = dict(observation.built_at).get("detector_class", UNKNOWN)
+        law = discrepancy_law(selected, observation)
+        exposure = dict(observation.built_at).get("data", UNKNOWN)
         accepted = {
             (item.kind, item.definition) for item in cert.estimands if item.accepted
         }
         labels += tuple(
             label
             for label in (
-                "scored_in_training"
-                if stamp_value(observation.built_at) in cert.trained_on
-                else None,
+                "unverified:exposure"
+                if exposure == UNKNOWN
+                else (
+                    "scored_in_training"
+                    if exposure in cert.trained_on
+                    or stamp_value(observation.built_at) in cert.trained_on
+                    else None
+                ),
                 "record" if cert.record != record.digest else None,
                 "footprint"
                 if cert.footprint != stamp_value(record.footprint)
@@ -797,7 +923,7 @@ def check_discrepancy(
                 if law == UNKNOWN
                 else ("law" if law != cert.law else None),
                 "masks" if cert.masks != stamp_value(valid) else None,
-                _zero_point_label(record, selected, band),
+                _zero_point_label(record, selected, observation, band),
                 _forward_label(cert.forward, forward),
                 *(
                     f"estimand:{kind}:{definition}"

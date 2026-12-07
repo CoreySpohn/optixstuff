@@ -41,6 +41,7 @@ from optixstuff.discrepancy import (
     IndexBasis,
     PixelDiscrepancy,
     check_discrepancy,
+    discrepancy_law,
     eligible_holdouts,
 )
 from optixstuff.disperser import AbstractDisperser, LensletDisperser
@@ -201,6 +202,7 @@ __all__ = [  # noqa: RUF022
     "check_pupil_forms",
     "check_pupil_matches_frame",
     "check_zero_point",
+    "discrepancy_law",
     "eligible_holdouts",
     "exposure_time",
     "frames_for_time",

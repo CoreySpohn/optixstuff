@@ -22,6 +22,7 @@ STELLAR = "log10_stellar_rate_e_per_s"
 CONFIGURATION = "imager"
 ESTIMAND = ("point", "planet")
 FORWARD = build_stamps(optics="reference")
+FOLDS = (("east-dither", 0.0), ("central-dither", 0.0), ("west-dither", 0.0))
 
 
 def _array(value, precision):
@@ -208,7 +209,12 @@ def test_stacked_pixel_corrections(precision):
         )
         _assert_ulps(view.detector_frame(rates).planet, expected, precision, n=0)
         _assert_ulps(view.detector_offset(), [[0.25, 1.5, -0.25]], precision, n=0)
-        assert view.image_reads() == _selected(head=ox.GaussianDetector).image_reads()
+        plain = _selected(head=ox.GaussianDetector).image_reads()
+        assert view.image_reads() == (*plain, f"{view.owner_path()}.discrepancies")
+        pixels_only = _selected(
+            *records, offset, other_offset, head=ox.GaussianDetector
+        )
+        assert pixels_only.image_reads() == plain
     assert _selected(field).detector_frame(rates) is rates
 
 
@@ -523,13 +529,13 @@ def certified(precision):
     certificate = ox.Certificate(
         mode="disjoint",
         trained_on=("other-exposure",),
-        law=dict(observation.built_at)["detector_class"],
+        law=ox.discrepancy_law(selected, observation),
         masks=stamp_value(observation.valid),
         zero_point=stamp_tree(zero_point),
         forward=FORWARD,
         record=record.digest,
         footprint=stamp_value(record.footprint),
-        folds=(("central-dither", 0.0),),
+        folds=FOLDS,
         budgets=(0.9, 0.1),
         estimands=(ox.EstimandResult(*ESTIMAND, 1.0, (1.0, 0.9, 1.1), True),),
         source_free=(1, 3, 0.0),
@@ -724,7 +730,7 @@ def test_certificate_without_folds(certified):
 
 @vv.case("observatory", "code-verification")
 @pytest.mark.float64_only(reason="Observation.bind requires float64")
-@pytest.mark.parametrize("folds", [(), (("central-dither", 0.0),)])
+@pytest.mark.parametrize("folds", [(), FOLDS])
 def test_certificate_requires_scalar_conditions(certified, folds):
     """Fails if an array condition is reduced or raises an ambiguous diagnostic.
 
@@ -1196,3 +1202,372 @@ def test_detector_frame_merges_variance_status(precision, with_offset):
     assert output.variance.status == ox.HEAD_ACCURACY
     np.testing.assert_array_equal(output.variance.total(), variance.total())
     np.testing.assert_array_equal(output.planet, rates.planet)
+
+
+@vv.case("detector-readout", "code-verification")
+def test_coefficient_leaf_transforms(precision):
+    """Fails if jit, vmap or grad cannot see the shared coefficient leaf.
+
+    The summed electron rate is linear in the coefficient: 161 + 4.5 c, from the
+    pixel totals 41, 46 and 74 and the gains 1, 1 + c / 2 and 1 - c / 4.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    record = _record(precision)
+    rates = _rates(precision)
+
+    def total(coefficients):
+        view = _selected(replace(record, coefficients=coefficients))
+        return view.detector_frame(rates).total().sum()
+
+    one = _array([1], precision)
+    assert jax.grad(total)(one)[0] == 4.5
+    cases = _array([[0], [1], [2], [-2]], precision)
+    np.testing.assert_array_equal(
+        jax.jit(jax.vmap(total))(cases), [161, 165.5, 170, 152]
+    )
+
+    indexed = replace(
+        record,
+        basis=ox.IndexBasis([[0, 0], [0, 1]], _array([0.5, -2], precision)),
+        coefficients=_array([1, 1], precision),
+        prior_mean=_array([0, 0], precision),
+        prior_root=_array(np.zeros((2, 0)), precision),
+    )
+
+    def image_sum(coefficients):
+        return replace(indexed, coefficients=coefficients).map.sum()
+
+    np.testing.assert_array_equal(jax.grad(image_sum)(indexed.coefficients), [0.5, -2])
+    batch = _array([[2, 1], [0, 3]], precision)
+    np.testing.assert_array_equal(jax.jit(jax.vmap(image_sum))(batch), [-1, -6])
+
+
+def _hand_triangle(margin=(0.0, 0.0)):
+    return ox.CalibrationDomain.from_points(
+        [[0, 0], [1, 0], [0, 1]],
+        names=(AXIS, "pointing_y_arcsec"),
+        scale=(1, 1),
+        margin=margin,
+        off_span_tolerance=1e-5,
+    )
+
+
+@vv.case("observatory", "code-verification")
+def test_hull_facets_against_a_hand_triangle(precision):
+    """Fails if the hull is a bounding box or a margin face is not oblique.
+
+    The legs lie on x = 0 and y = 0 and the hypotenuse on x + y = 1. A margin of
+    (0.25, 0.125) moves the hypotenuse to x + y = 1.375, and the legs by the
+    margin along each axis.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    query = _array(
+        [[0.75, 0.75], [0.5, 0.5], [0.25, 0.25], [0.25, 0.8], [0.8, 0.25]], precision
+    )
+    plain = jax.jit(jax.vmap(_hand_triangle().contains))(query)
+    np.testing.assert_array_equal(plain, [False, True, True, False, False])
+    grown = _hand_triangle((0.25, 0.125))
+    query = _array(
+        [[0.5, 0.75], [0.5, 0.9], [-0.25, 0.5], [-0.3, 0.5], [0.5, -0.125]], precision
+    )
+    np.testing.assert_array_equal(
+        jax.jit(jax.vmap(grown.contains))(query), [True, False, True, False, True]
+    )
+
+
+@vv.case("observatory", "code-verification")
+def test_domain_rank_ignores_repeated_rows(precision):
+    """Fails if repeating training rows changes which directions the span keeps.
+
+    Two points 0.1 apart span a line when the tolerance is 0.02 and a single
+    covered point when it is 0.08, whatever the number of repeats.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    for tolerance, rank, inside in ((0.02, 1, True), (0.08, 0, False)):
+        for repeats in (1, 4, 16):
+            domain = ox.CalibrationDomain.from_points(
+                [[0.0], [0.1]] * repeats,
+                names=(AXIS,),
+                scale=(1.0,),
+                margin=(0.0,),
+                off_span_tolerance=tolerance,
+            )
+            assert domain.span.shape == (1, rank)
+            assert bool(domain.contains(_array([0.05], precision))) == inside
+
+
+@vv.case("observatory", "code-verification")
+def test_domain_rejects_unrepresentable_training(precision):
+    """Fails if a domain that rejects its own training rows is built silently.
+
+    A float32 domain cannot hold coordinates near 2000 to within 1e-7.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    build = lambda: ox.CalibrationDomain.from_points(  # noqa: E731
+        [[1000.0, 2000.0], [1000.1, 2000.3], [1000.2, 2000.6]],
+        names=(AXIS, "pointing_y_arcsec"),
+        scale=(1.0, 1.0),
+        margin=(0.0, 0.0),
+        off_span_tolerance=1e-7,
+    )
+    if precision == jnp.float32:
+        with pytest.raises(ValueError, match="precision"):
+            build()
+    else:
+        domain = build()
+        assert bool(jnp.all(domain.contains(domain.training_points)))
+
+
+@vv.case("observatory", "code-verification")
+def test_domain_geometry_validation(precision):
+    """Fails if a hull without facets, or a linear stellar rate, is accepted.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    with pytest.raises(ValueError, match="facets"):
+        replace(_domain(), normals=jnp.empty((0, 1)), offsets=jnp.empty(0))
+    with pytest.raises(ValueError, match="zero_point"):
+        _domain([[1.0], [2.0]], names=("stellar_rate_e_per_s",))
+
+
+@vv.case("observatory", "code-verification")
+def test_rank_zero_margin_box_includes_its_face(precision):
+    """Fails if rounding of the offset puts a point on the box face outside.
+
+    The point -1.07 lies exactly 0.9 scaled units from 0.1 with scale 1.3.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    domain = ox.CalibrationDomain.from_points(
+        [[0.1]], names=(AXIS,), scale=(1.3,), margin=(0.9,), off_span_tolerance=1e-5
+    )
+    query = _array([[-1.07], [-1.08]], precision)
+    np.testing.assert_array_equal(
+        jax.jit(jax.vmap(domain.contains))(query), [True, False]
+    )
+
+
+@vv.case("observatory", "code-verification")
+def test_field_record_refuses_the_entrance_pupil_stage(precision):
+    """Fails if the wavefront parameters' own stage is accepted by stage name.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    with pytest.raises(ValueError, match="wavefront"):
+        ox.FieldDiscrepancy(
+            frame="post_mask_pupil",
+            stage="entrance_pupil",
+            law="opd",
+            **_record_fields(precision),
+        )
+
+
+@vv.case("observatory", "code-verification")
+@pytest.mark.float64_only(reason="Observation.bind requires float64")
+@pytest.mark.parametrize("folds", [(), FOLDS[:1], FOLDS[:2], FOLDS])
+def test_few_folds_license_training_conditions_only(precision, certified, folds):
+    """Fails if fewer than three folds interpolate on either route.
+
+    The domain spans -1 to 1 with no margin. The point 0 lies between the two
+    training points and is covered only with three eligible folds, on the host
+    check and on the traced status word alike.
+
+    Args:
+        precision: Active floating-point dtype.
+        certified: Matching record, view, observation and conditions.
+        folds: Eligible folds in the certificate.
+    """
+    record = certified[0]
+    record = replace(record, certificate=replace(record.certificate, folds=folds))
+    view = _selected(record)
+    status = jax.jit(
+        jax.vmap(
+            lambda x: (
+                view.detector_frame(_rates(precision), conditions={AXIS: x}).status
+            )
+        )
+    )(_array([-1.0, 0.0, 1.0, 2.0], precision))
+    covered = len(folds) >= 3
+    outside = ox.OUT_OF_CALIBRATION_DOMAIN
+    np.testing.assert_array_equal(status, [0, 0 if covered else outside, 0, outside])
+    selected, observation, options = certified[1:]
+    options["conditions"] = {AXIS: 0.0}
+    labels = ox.check_discrepancy(
+        record, selected, observation, (ESTIMAND,), role="training", **options
+    )
+    assert labels == (() if covered else ("domain",))
+
+
+@vv.case("observatory", "code-verification")
+@pytest.mark.float64_only(reason="Observation.bind requires float64")
+def test_rebinding_an_exposure_keeps_its_identity(certified):
+    """Fails if a new pedestal on the same data escapes the training guard.
+
+    Args:
+        certified: Matching record, view, observation and conditions.
+    """
+    record, selected, observation, options = certified
+    again = bound(selected.detector, [[[1, 2, 3]]], observation.plan, pedestal=1.0)
+    assert dict(again.built_at)["data"] == dict(observation.built_at)["data"]
+    assert stamp_value(again.built_at) != stamp_value(observation.built_at)
+    trained = (dict(observation.built_at)["data"],)
+    record = replace(
+        record, certificate=replace(record.certificate, trained_on=trained)
+    )
+    labels = ox.check_discrepancy(
+        record, selected, again, (ESTIMAND,), role="training", **options
+    )
+    assert labels == ("scored_in_training",)
+
+
+@vv.case("observatory", "code-verification")
+@pytest.mark.float64_only(reason="Observation.bind requires float64")
+def test_certificate_binds_detector_parameters(precision, certified):
+    """Fails if two detectors of one class share a certificate law.
+
+    Args:
+        precision: Active floating-point dtype.
+        certified: Matching record, view, observation and conditions.
+    """
+    record, selected, observation, options = certified
+    zero_point = selected.zero_point(BANDS[0])
+    quiet = _selected(zero_point=zero_point, head=ox.GaussianDetector)
+    noisy = _selected(
+        zero_point=zero_point,
+        head=lambda **kw: ox.GaussianDetector(**kw, read_noise_e_rms=20.0),
+    )
+    views = [
+        (view, bound(view.detector, [[[1, 2, 3]]], observation.plan))
+        for view in (quiet, noisy)
+    ]
+    law = ox.discrepancy_law(*views[0])
+    assert law != ox.discrepancy_law(*views[1])
+    record = replace(record, certificate=replace(record.certificate, law=law))
+    kwargs = dict(role="training", **options)
+    assert ox.check_discrepancy(record, *views[0], (ESTIMAND,), **kwargs) == ()
+    assert ox.check_discrepancy(record, *views[1], (ESTIMAND,), **kwargs) == ("law",)
+
+
+@vv.case("observatory", "code-verification")
+@pytest.mark.float64_only(reason="Observation.bind requires float64")
+def test_certificate_requires_band_and_forward_facts(certified):
+    """Fails if a foreign band or an empty forward stamp set certifies.
+
+    Args:
+        certified: Matching record, view, observation and conditions.
+    """
+    record, selected, observation, options = certified
+    foreign = replace(observation, bands=(ox.Band(900.0, 1000.0),))
+    check = lambda *args, **kw: ox.check_discrepancy(  # noqa: E731
+        record, selected, args[0], (ESTIMAND,), role="training", **kw
+    )
+    assert check(foreign, **options) == ("band",)
+    empty = replace(record, certificate=replace(record.certificate, forward=()))
+    labels = ox.check_discrepancy(
+        empty,
+        selected,
+        observation,
+        (ESTIMAND,),
+        role="training",
+        **(options | {"forward": ()}),
+    )
+    assert labels == ("unverified:forward",)
+
+
+@vv.case("observatory", "code-verification")
+def test_hierarchical_records_cannot_be_installed(precision):
+    """Fails if a hierarchical certificate reaches an instrument or a detector call.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    certificate = ox.Certificate(
+        mode="hierarchical",
+        trained_on=(),
+        law="",
+        masks="",
+        zero_point="",
+        forward=(),
+        record="",
+        footprint="",
+        folds=(),
+        budgets=(1.0, 0.0),
+        estimands=(),
+        source_free=(0, 0, 0.0),
+    )
+    record = replace(_record(precision), certificate=certificate)
+    with pytest.raises(NotImplementedError, match="hierarchical"):
+        _selected(record)
+    installed = ox.Instrument(
+        CONFIGURATION,
+        detector=ox.GaussianDetector(pixel_scale_arcsec=0.1, shape=SHAPE),
+        discrepancies=[_record(precision)],
+    )
+    object.__setattr__(installed, "discrepancies", (record,))
+    bypass = ox.Observatory(make_telescope(), (installed,)).select(CONFIGURATION)
+    for call in (
+        lambda: bypass.detector_frame(_rates(precision)),
+        lambda: bypass.detector_offset(),
+    ):
+        with pytest.raises(NotImplementedError, match="hierarchical"):
+            call()
+
+
+@vv.case("detector-readout", "code-verification")
+@pytest.mark.parametrize("gains", [(float("nan"), 0.0), (1e30, 1e30)])
+def test_nonfinite_gain_sets_the_status(precision, gains):
+    """Fails if a NaN or overflowing combined gain leaves a clean status word.
+
+    The NaN arrives through a traced coefficient, which no host check sees. Two
+    finite float32 gains of 1e30 overflow when multiplied.
+
+    Args:
+        precision: Active floating-point dtype.
+        gains: Coefficient pair applied to the two corrected pixels.
+    """
+    record = _record(precision, correction=(1.0, 0.0))
+    two = replace(record, origin_yx=(0, 1))
+    view = _selected(record, two)
+
+    def status(coefficient):
+        changed = replace(record, coefficients=_array([1], precision) * coefficient)
+        return _selected(changed, changed).detector_frame(_rates(precision)).status
+
+    big = 1e30 if precision == jnp.float32 else 1e200
+    coefficient = jnp.asarray(gains[0] if gains[0] != gains[0] else big)
+    assert jax.jit(status)(coefficient) == ox.INFEASIBLE_RATE
+    assert view.detector_frame(_rates(precision)).status == 0
+
+
+@vv.case("detector-readout", "code-verification")
+def test_variance_status_merges_distinct_upstream_words(precision):
+    """Fails if a rebuild keeps only one of two different upstream words.
+
+    The top-level and the variance words are set after construction, so the
+    expected OR is not already present in the input.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    rates = _rates(precision, variance=_rates(precision))
+    rates = eqx.tree_at(
+        lambda item: (item.status, item.variance.status),
+        rates,
+        (jnp.int32(ox.OUT_OF_LINEAR_RANGE), jnp.int32(ox.HEAD_ACCURACY)),
+        is_leaf=lambda x: x is None or isinstance(x, int),
+    )
+    assert rates.status == ox.OUT_OF_LINEAR_RANGE
+    view = _selected(head=ox.GaussianDetector)
+    out = view.detector_frame(rates)
+    assert out.status == ox.OUT_OF_LINEAR_RANGE | ox.HEAD_ACCURACY
