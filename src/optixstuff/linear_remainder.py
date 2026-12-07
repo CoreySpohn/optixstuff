@@ -55,7 +55,7 @@ def remainder_bound(
     Args:
         path_gain: Product of the subsequent field operator-norm bounds.
         field: Fixed real or complex input field on the grid.
-        basis: Command basis with shape (m, *grid).
+        basis: Command basis with shape ``(m, *grid)``.
         eps: Physical coefficients with shape (..., m).
         factor: Real or complex multiplier broadcastable to the perturbation.
         pure_phase: Whether the perturbation is purely imaginary. This is
@@ -251,7 +251,7 @@ class LinearRemainder(eqx.Module):
             pure_phase: Whether the perturbation is purely imaginary.
             path_gain: Product of the subsequent field operator-norm bounds.
             field: Reference input field on the grid.
-            basis: Command basis with shape (m, *grid).
+            basis: Command basis with shape ``(m, *grid)``.
             scale: Physical command scale for each of the m modes.
             factor: Real or complex multiplier broadcastable over the field grid.
             wavelength_domain_nm: Lower and upper wavelengths in nm.
