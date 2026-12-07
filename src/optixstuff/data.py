@@ -14,11 +14,12 @@ from hwoutils.precision import float_dtype, like
 from hwoutils.provenance import Stamps, build_stamps
 
 from optixstuff.exposure import Exposure
-from optixstuff.grids import Image, SkyOrientation
+from optixstuff.grids import PLANE_QUANTITIES, Image, SkyOrientation
 
 ELECTRON_COUNT_QUANTITIES = ("electron", "electrons")
 """Image quantity spellings that name electron counts."""
 
+_VARIANCE, _STANDARD_DEVIATION = PLANE_QUANTITIES[1:]
 _AXES = ("draw", "event")
 _LEADING_AXES = (("band",), ("event", "band"), ("draw", "band"), (*_AXES, "band"))
 
@@ -117,7 +118,7 @@ class ExposureData(eqx.Module):
         self.exposure = exposure
         if variance is not None and standard_deviation is not None:
             raise ValueError("supply variance or standard_deviation, not both")
-        kind = "variance" if standard_deviation is None else "standard_deviation"
+        kind = _VARIANCE if standard_deviation is None else _STANDARD_DEVIATION
         uncertainty = variance if standard_deviation is None else standard_deviation
         if isinstance(uncertainty, Image):
             if uncertainty.quantity != kind:
@@ -148,7 +149,7 @@ class ExposureData(eqx.Module):
             self.built_at = tuple(
                 sorted(
                     self.built_at
-                    + build_stamps(variance_derived_from="standard_deviation")
+                    + build_stamps(variance_derived_from=_STANDARD_DEVIATION)
                 )
             )
         self.flags = None if flags is None else jnp.asarray(flags)

@@ -1,7 +1,6 @@
 """Detector head capabilities, binding, endpoints and trial status."""
 
 from dataclasses import replace
-from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -356,40 +355,6 @@ def test_h1_widens_and_broadcasts_rate_components():
         local_zodi=jnp.array(-(2**24), dtype=jnp.float32),
     )
     assert detector.log_prob(observation, rate) == -2.0
-
-
-@FLOAT64
-def test_h17_calibration_and_provenance():
-    """A zero point converts data and variance and becomes part of their stamps."""
-    detector = make_detector(ox.DeliveredVarianceDetector, (1, 2))
-    plan = ox.FramePlan(1.0, 2)
-    data = measurement(
-        detector,
-        [[[2.0, np.nan]]],
-        plan,
-        quantity="adu/s",
-        variance=[[[3.0, np.nan]]],
-        valid=[[[True, False]]],
-    )
-    zero_point = SimpleNamespace(
-        source_quantity="adu/s", target_quantity="electron/s", scale=[2.0]
-    )
-    first = detector.bind(
-        data, plan, variance_source="delivered", zero_point=zero_point
-    )
-    second = detector.bind(
-        data, plan, variance_source="delivered", zero_point=zero_point
-    )
-    assert first.built_at == second.built_at
-    np.testing.assert_array_equal(first.observed, [[[4.0, 0.0]]])
-    np.testing.assert_array_equal(first.variance, [[[12.0, 1.0]]])
-    np.testing.assert_array_equal(data.variance, [[[3.0, np.nan]]])
-    zero_point.scale = 3.0
-    third = detector.bind(
-        data, plan, variance_source="delivered", zero_point=zero_point
-    )
-    assert dict(first.built_at)["zero_point"] != dict(third.built_at)["zero_point"]
-    assert dict(first.built_at)["data"] == dict(third.built_at)["data"]
 
 
 @FLOAT64

@@ -17,11 +17,12 @@ from hwoutils.provenance import (
     Stamps,
     build_stamps,
     check_stamps,
+    stamp_tree,
 )
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
-from optixstuff.grids import Image, Measure
+from optixstuff.grids import Image, Measure, plane_power, plane_unit
 from optixstuff.spectral import Band, Quadrature
 
 _JY_IN_MJY = 1.0 / mjy_per_sr_to_jy(1.0, 1.0)
@@ -299,39 +300,57 @@ class ZeroPoint(eqx.Module):
             built_at=_zero_point_stamps(band, stamp_nodes, path),
         )
 
-    def from_data(self, image: Image) -> Image:
+    def from_data(self, image: Image, plane: str = "image") -> Image:
         """Convert a surface-brightness image or its uncertainty to electron rates.
+
+        The power of the conversion factor is chosen from ``plane``; the unit
+        string of ``image`` is checked against the unit derived from it and is
+        never parsed.
 
         Args:
             image: Image with density measure per steradian, holding the data
                 quantity, its variance or its standard deviation.
+            plane: What the values are, a member of
+                ``optixstuff.PLANE_QUANTITIES``.
 
         Returns:
             Image of electron rates per pixel or their corresponding uncertainty.
 
         Raises:
-            ValueError: If the data calibration, image measure or quantity is missing
-                or incompatible.
+            ValueError: If the data calibration, image measure, plane or unit
+                is missing or incompatible.
         """
         k = self.data_per_electron_rate
         if self.data_unit is None:
             raise ValueError("zero point has no data calibration")
         if image.measure != Measure.density("sr"):
             raise ValueError("data image must have measure Measure.density('sr')")
+        power = plane_power(plane)
         unit = self.data_unit.removesuffix("/sr")
-        quantities = {
-            unit: ("electron/s", 1),
-            f"({unit})^2": ("(electron/s)^2", 2),
-            f"std({unit})": ("std(electron/s)", 1),
-        }
-        if image.quantity not in quantities:
-            raise ValueError(f"data image quantity must be one of {tuple(quantities)}")
-        quantity, power = quantities[image.quantity]
+        expected = plane_unit(unit, plane)
+        if image.quantity != expected:
+            raise ValueError(
+                f"data image quantity must be {expected!r} for plane {plane!r}"
+            )
         return replace(
             image,
             data=image.data / k**power,
             measure=Measure.integral(),
-            quantity=quantity,
+            quantity=plane_unit("electron/s", plane),
+        )
+
+    def conversion_digest(self) -> str:
+        """Digest the value of the data conversion, which ``built_at`` omits.
+
+        Two zero points built from one reference with different gains carry
+        the same ``built_at``; this digest tells them apart.
+
+        Returns:
+            A typed digest of ``data_unit`` and ``data_per_electron_rate``, or
+            ``UNKNOWN`` when the conversion is traced.
+        """
+        return stamp_tree(
+            (self.data_unit, self.data_per_electron_rate), label="conversion"
         )
 
     def to_data(self, rate_e_per_s: ArrayLike) -> Array:

@@ -240,8 +240,11 @@ class AbstractDetector(eqx.Module):
             data: Measured exposure with a band image and validity mask.
             plan: Integration plan of the detector's declared type.
             variance_source: Model variance or a delivered uncertainty plane.
-            zero_point: Optional multiplicative calibration declaring
-                source_quantity, target_quantity and a scalar or per-band scale.
+            zero_point: Optional ``optixstuff.ZeroPoint`` for data delivered
+                as a surface brightness per steradian. The planes convert
+                through ``ZeroPoint.from_data`` to electron/s, and the
+                observation records the zero point's stamps and a digest of
+                its conversion value. Nothing else is accepted.
             pedestal: Concrete electronic pedestal, a scalar or a (W, ny, nx)
                 plane in the observable unit, for a count law. The data minus
                 the pedestal must lie on the count lattice. A continuous law

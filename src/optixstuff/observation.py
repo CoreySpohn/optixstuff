@@ -10,11 +10,13 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import is_concrete
 from hwoutils.precision import require_float64
-from hwoutils.provenance import Stamps, build_stamps, stamp_tree
+from hwoutils.provenance import Stamps, build_stamps, check_stamps, stamp_tree
 from jaxtyping import Array
 
 from optixstuff.data import ELECTRON_COUNT_QUANTITIES
 from optixstuff.exposure import FramePlan, RampPlan
+from optixstuff.grids import plane_unit
+from optixstuff.zero_point import ZeroPoint
 
 
 class Observation(eqx.Module):
@@ -43,6 +45,31 @@ class Observation(eqx.Module):
     built_at: Stamps = eqx.field(static=True)
     bands: tuple = eqx.field(static=True)
     pedestal: Array | None = None
+
+    def check_zero_point(self, zero_point: ZeroPoint) -> tuple[str, ...]:
+        """Check that a zero point is the one this exposure was converted with.
+
+        The comparison covers the stamps of the zero point (band, nodes and
+        reference path), the digest of its conversion value and the source
+        quantity, so two zero points that differ only in gain are told apart.
+
+        Args:
+            zero_point: The calibration the consuming term renders with.
+
+        Returns:
+            Stamp labels that could not be verified, such as every label when
+            the exposure was bound without a conversion.
+
+        Raises:
+            StampMismatchError: If a recorded fact differs from the zero point's.
+            ValueError: If ``zero_point`` has no data calibration.
+        """
+        if zero_point.data_unit is None:
+            raise ValueError("zero point has no data calibration")
+        current = build_stamps(**_zero_point_facts(zero_point))
+        return check_stamps(
+            self.built_at, current, what="observation zero point", labels=dict(current)
+        )
 
 
 def stack_observations(observations: Sequence[Observation]) -> Observation:
@@ -90,29 +117,26 @@ def _observable_quantity(quantity):
     return "electron" if quantity in ELECTRON_COUNT_QUANTITIES else quantity
 
 
-def _conversion_scale(zero_point, quantity, observable, bands):
-    """Read a named, positive multiplicative calibration on the host."""
-    if (
-        zero_point is None
-        or _observable_quantity(getattr(zero_point, "source_quantity", None))
-        != quantity
-        or _observable_quantity(getattr(zero_point, "target_quantity", None))
-        != observable
-        or not hasattr(zero_point, "scale")
-    ):
-        raise ValueError(
-            f"image.quantity {quantity!r} cannot convert to {observable!r}"
-        )
-    if not is_concrete(zero_point.scale):
-        raise ValueError("bind requires a concrete zero_point.scale")
-    scale = np.asarray(zero_point.scale, dtype=np.float64)
-    if scale.shape not in ((), (bands,)) or not np.all(
-        np.isfinite(scale) & (scale > 0)
-    ):
-        raise ValueError(
-            "zero_point.scale must be finite and positive, scalar or per band"
-        )
-    return scale.reshape((-1, 1, 1))
+def _zero_point_facts(zero_point):
+    """Stamps of a conversion: the zero point's own, its value and the source."""
+    return {
+        "zero_point_stamps": stamp_tree(zero_point.built_at, label="zero_point"),
+        "zero_point_conversion": zero_point.conversion_digest(),
+        "zero_point_source": zero_point.data_unit.removesuffix("/sr"),
+    }
+
+
+def _convert_plane(zero_point, image, values, plane, valid, fill):
+    """Convert one plane of the data through the zero point, on the host."""
+    plane_image = replace(
+        image,
+        data=jnp.asarray(values),
+        quantity=plane_unit(zero_point.data_unit.removesuffix("/sr"), plane)
+        if plane != "image"
+        else image.quantity,
+    )
+    converted = np.asarray(zero_point.from_data(plane_image, plane).data, np.float64)
+    return np.where(valid, converted, fill)
 
 
 def _binding_plan(plan, bands):
@@ -197,19 +221,28 @@ def _bind(detector, data, plan, variance_source, zero_point, pedestal=None):
     }
     if any(label == "variance_derived_from" for label, _ in data.built_at):
         facts["variance_derived_from"] = "standard_deviation"
-    scale = None
-    if quantity != observable:
-        scale = _conversion_scale(zero_point, quantity, observable, bands)
+    converting = quantity != observable
+    if converting:
+        if not isinstance(zero_point, ZeroPoint):
+            raise ValueError(
+                f"image.quantity {quantity!r} cannot convert to {observable!r}: "
+                "give an optixstuff.ZeroPoint as zero_point"
+            )
+        if observable != "electron/s":
+            raise ValueError(
+                f"image.quantity {quantity!r} cannot convert to {observable!r}: "
+                "a zero point converts to electron/s"
+            )
         with np.errstate(over="ignore", invalid="ignore"):
-            observed = observed * scale
-        facts["zero_point"] = stamp_tree(
-            (quantity, observable, scale), label="zero_point"
-        )
+            observed = _convert_plane(
+                zero_point, data.image, data.image.data, "image", valid, 0.0
+            )
+        facts.update(_zero_point_facts(zero_point))
     if not np.all(np.isfinite(observed)):
         raise ValueError("observed values must be finite on valid pixels")
     if pedestal is not None:
         stored = np.asarray(data.image.data).dtype
-        datum_dtype = stored if scale is None and stored.kind == "f" else np.float64
+        datum_dtype = stored if not converting and stored.kind == "f" else np.float64
         observed, pedestal = _remove_pedestal(
             detector, observed, valid, pedestal, datum_dtype
         )
@@ -225,9 +258,11 @@ def _bind(detector, data, plan, variance_source, zero_point, pedestal=None):
         if data.variance is None:
             raise ValueError("variance_source='delivered' requires a variance plane")
         variance = np.where(valid, np.asarray(data.variance, dtype=np.float64), 1.0)
-        if scale is not None:
+        if converting:
             with np.errstate(over="ignore", invalid="ignore"):
-                variance = np.where(valid, (variance * scale) * scale, 1.0)
+                variance = _convert_plane(
+                    zero_point, data.image, data.variance, "variance", valid, 1.0
+                )
         if not np.all(np.isfinite(variance) & (variance > 0)):
             raise ValueError("variance must be finite and positive on valid pixels")
         variance = jnp.asarray(variance)

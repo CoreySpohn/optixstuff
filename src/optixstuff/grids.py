@@ -613,6 +613,52 @@ class GridArray:
         return result
 
 
+PLANE_QUANTITIES = ("image", "variance", "standard_deviation")
+"""Words naming what a plane of values is: the quantity itself, its variance or
+its standard deviation. ExposureData, Image conversions and ZeroPoint read
+this one enumeration; a unit string is derived from it for display only."""
+
+_PLANE_POWER = {"image": 1, "variance": 2, "standard_deviation": 1}
+
+
+def plane_power(plane: str) -> int:
+    """Return the power of a unit conversion factor that a plane scales by.
+
+    Args:
+        plane: A member of ``PLANE_QUANTITIES``.
+
+    Returns:
+        1 for an image or a standard deviation, 2 for a variance.
+
+    Raises:
+        ValueError: If ``plane`` is not a member of ``PLANE_QUANTITIES``.
+    """
+    if plane not in _PLANE_POWER:
+        raise ValueError(f"plane must be one of {PLANE_QUANTITIES}, got {plane!r}")
+    return _PLANE_POWER[plane]
+
+
+def plane_unit(unit: str, plane: str) -> str:
+    """Derive the display unit string of a plane from its numerator unit.
+
+    Args:
+        unit: Numerator unit of the image values, such as ``"MJy"``.
+        plane: A member of ``PLANE_QUANTITIES``.
+
+    Returns:
+        ``unit``, ``(unit)^2`` or ``std(unit)``.
+
+    Raises:
+        ValueError: If ``plane`` is not a member of ``PLANE_QUANTITIES``.
+    """
+    plane_power(plane)
+    return {
+        "image": unit,
+        "variance": f"({unit})^2",
+        "standard_deviation": f"std({unit})",
+    }[plane]
+
+
 @jax.tree_util.register_static
 @dataclass(frozen=True)
 class Measure:
