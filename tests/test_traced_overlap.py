@@ -4,6 +4,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.precision import PrecisionError
 from hwoutils.testing import ulps
 
 from optixstuff.grids import (
@@ -263,3 +264,79 @@ def test_shift_rejects_non_real_dtype(bad):
         footprint_overlap(grid, grid, center_shift=bad)
     with pytest.raises(ValueError, match="real numbers"):
         jax.jit(lambda s: footprint_overlap(grid, grid, center_shift=s))(bad)
+
+
+@pytest.mark.parametrize("scale", [0.125, 0.1, 0.7])
+def test_zero_shift_on_aligned_blocks_gives_the_midpoint_gradient(scale):
+    """Decimal plate scales that miss alignment by roundoff still sit on the kink.
+
+    The one-sided slopes at an aligned three-to-one pair are -3 (moving the
+    footprint left) and 0, so the midpoint is -1.5 whatever the plate scale.
+
+    Args:
+        scale: Source pixel size, decimal or dyadic.
+    """
+    source = PixelGrid.regular((27, 27), scale, "pixel")
+    target = PixelGrid(
+        (9, 9), 4, 4, tuple(tuple(3 * v for v in row) for row in source.basis), "pixel"
+    )
+    assert footprint_overlap(source, target).blocks == (3, 3)
+    pixels = np.zeros(source.shape)
+    pixels[1, 3] = 1.0
+    image = Image(jnp.asarray(pixels), source, (), Measure.integral(), "ph")
+
+    def flux(dx):
+        overlap = footprint_overlap(source, target, center_shift=(0.0, dx))
+        return integrate_footprints(image, overlap).data[0, 0]
+
+    grad = jax.grad(flux)(0.0)
+    np.testing.assert_allclose(grad, -1.5, rtol=0, atol=float(ulps(4, 1.5)))
+
+
+def test_collected_image_keeps_the_nominal_grid_eagerly_and_traced():
+    """A concrete and a traced shift label the collected image alike."""
+    source = PixelGrid.regular((3, 3), 1, "pixel")
+    target = PixelGrid.regular((1, 1), 1, "pixel")
+    image = Image(jnp.ones(source.shape), source, (), Measure.integral(), "ph")
+    eager = integrate_footprints(
+        image, footprint_overlap(source, target, center_shift=(0.0, 1.0))
+    )
+    assert eager.grid == target
+    traced = jax.jit(
+        lambda s: integrate_footprints(
+            image, footprint_overlap(source, target, center_shift=s)
+        )
+    )(jnp.array([0.0, 1.0]))
+    assert traced.grid == target
+
+
+def test_traced_weights_follow_the_requested_dtype(precision):
+    """The requested storage dtype is honored, and an unsupported one raises.
+
+    Args:
+        precision: Float dtype selected by the precision lane.
+    """
+    source = PixelGrid.regular((5, 5), 1, "pixel")
+    target = PixelGrid.regular((3, 3), 0.75, "pixel")
+    shift = jnp.array([0.2, -0.1], dtype=precision)
+    traced = jax.jit(
+        lambda s: footprint_overlap(source, target, dtype=np.float32, center_shift=s)
+    )
+    assert traced(shift).axes[0].dtype == np.float32
+    with pytest.raises(PrecisionError):
+        jax.jit(
+            lambda s: footprint_overlap(
+                source, target, dtype=np.float16, center_shift=s
+            )
+        )(shift)
+
+
+def test_traced_shift_accepts_a_roundoff_identity_between_rotated_grids():
+    """Two identical rotated grids relate by an identity, up to rounding."""
+    c = 0.8
+    grid = PixelGrid((6, 6), 2.5, 2.5, ((0.6, c), (-c, 0.6)), "pixel")
+    weights = jax.jit(lambda s: footprint_overlap(grid, grid, center_shift=s).axes)(
+        jnp.zeros(2)
+    )
+    for axis in weights:
+        np.testing.assert_allclose(axis, np.eye(6), atol=float(ulps(4, 1.0)))

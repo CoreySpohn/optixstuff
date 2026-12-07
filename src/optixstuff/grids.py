@@ -1899,12 +1899,18 @@ def _axis_overlaps_traced(
     binary64 on the host, so only that distance and the traced shift term are
     rounded to the working dtype. Source pixels more than one pixel from an edge
     are clipped to zero weight, so the rounding stays at the scale of the
-    weights however large the grid is. The weights are built in at least
-    float32.
+    weights however large the grid is. A distance within binary64 roundoff of a
+    source pixel edge is an alignment the plate scales missed by rounding, and
+    snaps onto it, so a zero shift sits exactly on the kink.
     """
-    work = jnp.promote_types(dtype, jnp.float32)
+    work = dtype
     edges = (np.arange(n_target + 1) - 0.5 - target_center) * step + source_center
-    relative = jnp.asarray(edges[:, None] - np.arange(n_source), dtype=work)
+    distance = edges[:, None] - np.arange(n_source)
+    aligned = np.round(distance - 0.5) + 0.5
+    # Edge positions carry binary64 roundoff proportional to their magnitude.
+    roundoff = 64 * np.finfo(np.float64).eps * max(1, n_source, n_target * abs(step))
+    distance = np.where(np.abs(distance - aligned) < roundoff, aligned, distance)
+    relative = jnp.asarray(distance, dtype=work)
     relative = relative - jnp.asarray(shift, dtype=work) * jnp.asarray(step, work)
     left = jnp.minimum(relative[1:], relative[:-1])
     right = jnp.maximum(relative[1:], relative[:-1])
@@ -1960,17 +1966,17 @@ def footprint_overlap(
 
     ``center_shift`` moves the target grid's center by ``(dy, dx)`` target
     pixels. A concrete shift is applied to the host grid before any geometry
-    is built, so the result is the one a shifted grid would give. A traced
+    is built, so its weights are the ones a shifted grid would give. A traced
     shift (a ``jit`` or ``grad`` input) builds the overlap with jnp for one
     target grid whose map to the source is diagonal (axis-aligned, same
     orientation): the result carries traced ``axes`` weights that are
     piecewise linear in the shift, and is for use inside that transformation.
-    The weights are formed in at least float32, and the result keeps the
-    nominal target grid, where a concrete shift gives the shifted grid. Where a
-    target edge meets a source pixel edge the weight has a kink; autodiff takes
-    the midpoint subgradient there, so a fit should not sit exactly on one. A
-    rotated or sheared map, or a sequence of grids, needs host geometry and
-    raises ``ValueError`` for a traced shift.
+    A traced shift is not checked for finiteness. The weights take the
+    requested ``dtype`` and the overlap keeps the nominal target grid under
+    either kind of shift. Where a target edge meets a source pixel edge the
+    weight has a kink; autodiff takes the midpoint subgradient there, so a fit
+    should not sit exactly on one. A rotated or sheared map, or a sequence of
+    grids, needs host geometry and raises ``ValueError`` for a traced shift.
 
     Args:
         source: Source grid.
@@ -1987,9 +1993,11 @@ def footprint_overlap(
             non-diagonal map, or a shift that is not a pair of finite numbers.
     """
     dtype = float_dtype() if dtype is None else dtype
+    nominal = cells
     traced_shift = None
     if center_shift is not None:
         if holds_tracer(center_shift):
+            dtype = canonical(np.zeros(()), precision=dtype).dtype
             traced_shift = jnp.asarray(center_shift)
             if traced_shift.shape != (2,) or not (
                 jnp.issubdtype(traced_shift.dtype, jnp.floating)
@@ -2021,7 +2029,8 @@ def footprint_overlap(
     flat = not isinstance(cells, PixelGrid)
     targets = tuple(cells) if flat else (cells,)
     shape = (sum(math.prod(t.shape) for t in targets), math.prod(source.shape))
-    target = targets[0] if len(targets) == 1 else None
+    # The collected image is labeled by the grid as passed, never the shifted one.
+    target = (tuple(nominal) if flat else (nominal,))[0] if len(targets) == 1 else None
     offset = 0
     rows, cols, fractions = [], [], []
     for grid in targets:
@@ -2038,7 +2047,13 @@ def footprint_overlap(
                 and np.array_equal(np.asarray(source.basis) * [bx, by], grid.basis)
             ):
                 return CellOverlap(source, target, shape, flat, blocks=(by, bx))
-        if mapping[0, 1] == 0 and mapping[1, 0] == 0:
+        # A traced shift accepts a map whose off-diagonal terms are binary64
+        # roundoff of an identity or scaling between rotated or sheared bases.
+        scale = np.abs(np.diag(mapping)).max()
+        tolerance = 0
+        if traced_shift is not None:
+            tolerance = 64 * np.finfo(np.float64).eps * scale
+        if abs(mapping[0, 1]) <= tolerance and abs(mapping[1, 0]) <= tolerance:
             sx, sy = np.diag(mapping)
             if traced_shift is not None:
                 return CellOverlap(
