@@ -1,0 +1,410 @@
+"""Relative field error bounds for first-order command models."""
+
+from collections.abc import Callable, Sequence
+from math import sqrt
+from typing import Literal
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+from hwoutils.leaves import as_float_leaf, as_leaf, is_traced, require_range
+from hwoutils.numerics import roundoff
+from jax.scipy.special import gammaincc
+from jax.typing import ArrayLike
+from jaxtyping import Array
+from scipy.stats import beta
+
+OUT_OF_LINEAR_RANGE = 8
+"""Linear-range bit of the trial status word (1: infeasible rate, 2: head
+accuracy, 4: calibration domain)."""
+
+
+def _sqrt_at_zero(squared):
+    """Take a square root with a zero derivative at zero."""
+    zero = squared == 0
+    return jnp.where(zero, 0, jnp.sqrt(jnp.where(zero, 1, squared)))
+
+
+@eqx.filter_jit
+def _l2_norm(values, axis=None):
+    """Rescale before squaring if the sum of squares may leave normal range."""
+    magnitude = jnp.abs(values)
+    peak = jnp.max(magnitude, axis=axis, keepdims=True, initial=0)
+    limits = jnp.finfo(magnitude.dtype)
+    min_peak = sqrt(limits.tiny)
+    max_peak = sqrt(float(limits.max) / max(magnitude.size, 1))
+    rescale = (peak < min_peak) | (peak >= max_peak)
+    scale = jax.lax.stop_gradient(
+        jnp.where(rescale & (peak > 0) & jnp.isfinite(peak), peak, 1)
+    )
+    squared = jnp.sum((magnitude / scale) ** 2, axis=axis)
+    return jnp.squeeze(scale, axis=axis) * _sqrt_at_zero(squared)
+
+
+def remainder_bound(
+    path_gain: ArrayLike,
+    field: ArrayLike,
+    basis: ArrayLike,
+    eps: ArrayLike,
+    *,
+    factor: ArrayLike = 1.0,
+    pure_phase: bool = False,
+) -> Array:
+    """Bound the propagated Taylor remainder for each command proposal.
+
+    Args:
+        path_gain: Product of the subsequent field operator-norm bounds.
+        field: Fixed real or complex input field on the grid.
+        basis: Command basis with shape (m, *grid).
+        eps: Physical coefficients with shape (..., m).
+        factor: Real or complex multiplier broadcastable to the perturbation.
+        pure_phase: Whether the perturbation is purely imaginary. This is
+            a static argument under JIT.
+
+    Returns:
+        The relative field-error bound per proposal, normalized by the fixed
+        input field norm. The bound also applies after weighting by sqrt(w)
+        for any focal-plane weights w between zero and one.
+
+    Raises:
+        ValueError: If the reference field has zero norm on the host.
+    """
+    magnitude = jnp.abs(field)
+    peak = jnp.max(magnitude, initial=0)
+    if not is_traced(peak) and peak == 0:
+        raise ValueError("reference field must have nonzero norm")
+    normalized_field = magnitude / peak
+
+    z = jnp.asarray(factor) * jnp.tensordot(eps, basis, axes=((-1,), (0,)))
+    # The remainder vanishes at dark input pixels even if exp(z) overflows.
+    z = jnp.where(magnitude == 0, 0, z)
+    path_gain = jnp.asarray(path_gain)
+    half_gain = path_gain / 2
+    if pure_phase:
+        # Fold the gain in before squaring so a small phase keeps its bound.
+        pointwise = jnp.abs(jnp.sqrt(half_gain) * z) ** 2
+        gain = 1
+    else:
+        pointwise = jnp.abs(z) ** 2 * jnp.exp(jnp.maximum(z.real, 0))
+        gain = half_gain
+    grid_axes = tuple(range(-magnitude.ndim, 0))
+    relative = _l2_norm(normalized_field * pointwise, axis=grid_axes)
+    relative = relative / jnp.linalg.norm(normalized_field)
+    return jnp.where(path_gain == 0, 0, gain * relative)
+
+
+class LinearRemainder(eqx.Module):
+    """Worst-direction field-error bound and optional probe measurements.
+
+    Attributes:
+        command_law: Static field dependence on the command.
+        bounded: Whether the field path has a declared norm bound.
+        pure_phase: Whether the perturbation is purely imaginary.
+        path_gain: Product of the subsequent field operator-norm bounds.
+        row_gain: Maximum grid-point row norm of the scaled, factored basis.
+        scale: Physical command scale for each of the m modes.
+        wavelength_domain_nm: Lower and upper wavelengths in nm.
+        center: Integer digest words identifying the expansion center.
+        probe_radii: Euclidean physical norms per probe and sampled radius.
+        probe_errors: Relative field errors per probe and sampled radius.
+        suggested_radius: Largest scaled radius that passed selection probes.
+        exceedance_upper: One-sided 95 percent upper bound at that radius.
+
+    Before measurement, both probe arrays have shape (0, 0), with a suggested
+    radius of zero and an exceedance upper bound of one.
+    """
+
+    command_law: Literal["affine", "exponential"] = eqx.field(static=True)
+    bounded: bool = eqx.field(static=True)
+    pure_phase: bool = eqx.field(static=True)
+    path_gain: Array = eqx.field(converter=as_float_leaf)
+    row_gain: Array = eqx.field(converter=as_float_leaf)
+    scale: Array = eqx.field(converter=as_float_leaf)
+    wavelength_domain_nm: Array = eqx.field(converter=as_float_leaf)
+    center: Array = eqx.field(converter=as_leaf)
+    probe_radii: Array = eqx.field(converter=as_float_leaf)
+    probe_errors: Array = eqx.field(converter=as_float_leaf)
+    suggested_radius: Array = eqx.field(converter=as_float_leaf)
+    exceedance_upper: Array = eqx.field(converter=as_float_leaf)
+
+    @property
+    def exact(self) -> bool:
+        """Whether a bounded affine command law has zero remainder."""
+        return self.bounded and self.command_law == "affine"
+
+    def norm(self, eps: ArrayLike) -> Array:
+        """Return the Euclidean norm in scaled command coordinates.
+
+        Args:
+            eps: Physical coefficients with shape (..., m).
+
+        Returns:
+            The scaled norm for each proposal.
+        """
+        return _l2_norm(eps / self.scale, axis=-1)
+
+    def bound(self, eps: ArrayLike) -> Array:
+        """Bound the relative field error in the worst direction.
+
+        Args:
+            eps: Physical coefficients with shape (..., m).
+
+        Returns:
+            The bound per proposal, zero for exact laws and infinity for
+            unbounded laws.
+        """
+        if self.exact or not self.bounded:
+            fill = 0 if self.exact else jnp.inf
+            return jnp.full(jnp.shape(eps)[:-1], fill, dtype=self.scale.dtype)
+
+        max_z = self.row_gain * self.norm(eps)
+        if self.pure_phase:
+            bound = (jnp.sqrt(self.path_gain / 2) * max_z) ** 2
+        else:
+            bound = (self.path_gain / 2) * max_z**2 * jnp.exp(max_z)
+        zero_gain = (self.path_gain == 0) | (self.row_gain == 0)
+        return jnp.where(zero_gain, 0, jnp.where(jnp.isnan(bound), jnp.inf, bound))
+
+    def status(self, eps: ArrayLike, tolerance: ArrayLike) -> Array:
+        """Return the linear-range status bit for each command proposal.
+
+        Args:
+            eps: Physical coefficients with shape (..., m).
+            tolerance: Allowed relative field error per proposal.
+
+        Returns:
+            Int32 words with shape (...) and the linear-range bit set where
+            the law has no bound or its bound exceeds the tolerance.
+        """
+        if self.exact or not self.bounded:
+            word = 0 if self.exact else OUT_OF_LINEAR_RANGE
+            return jnp.full(jnp.shape(eps)[:-1], word, dtype=jnp.int32)
+        return jnp.where(
+            self.bound(eps) <= tolerance, jnp.int32(0), jnp.int32(OUT_OF_LINEAR_RANGE)
+        )
+
+    def out_of_range_probability(
+        self, root_row_gain: ArrayLike, n_latent: ArrayLike, tolerance: ArrayLike
+    ) -> Array:
+        """Upper-bound the out-of-range probability for Gaussian commands.
+
+        Args:
+            root_row_gain: Maximum row norm of the factored basis after
+                applying the covariance root to its mode axis.
+            n_latent: Number of independent standard normal coordinates.
+            tolerance: Allowed relative field error.
+
+        Returns:
+            Chi-square survival probability for a bounded pure-phase law,
+            zero for an exact law, or one if the bound is unavailable.
+        """
+        if self.exact or not (self.bounded and self.pure_phase):
+            shape = jnp.broadcast_shapes(
+                jnp.shape(root_row_gain), jnp.shape(n_latent), jnp.shape(tolerance)
+            )
+            return jnp.full(shape, 0 if self.exact else 1, dtype=self.path_gain.dtype)
+
+        zero = (self.path_gain == 0) | (root_row_gain == 0) | (n_latent == 0)
+        path_root = jnp.sqrt(jnp.where(zero, 1, self.path_gain))
+        safe_row_gain = jnp.where(zero, 1, root_row_gain)
+        # Take the ratio before squaring so a tiny nonzero gain stays distinct.
+        root_threshold = jnp.sqrt(jnp.maximum(tolerance, 0)) / path_root / safe_row_gain
+        dof = jnp.where(zero, 1, n_latent).astype(root_threshold.dtype)
+        survival = gammaincc(dof / 2, root_threshold**2)
+        return jnp.where(zero, tolerance < 0, survival)
+
+    @staticmethod
+    def intensity_error_bound(region_norm: ArrayLike, delta: ArrayLike) -> Array:
+        """Bound summed intensity error from a relative field-error bound.
+
+        Args:
+            region_norm: Linear field norm in the region divided by the
+                fixed input field norm.
+            delta: Relative bound on the field error in the region.
+
+        Returns:
+            The intensity-error bound as a fraction of incident flux.
+        """
+        delta = jnp.asarray(delta)
+        return delta * (2 * jnp.asarray(region_norm) + delta)
+
+    @classmethod
+    def from_basis(
+        cls,
+        *,
+        command_law: Literal["affine", "exponential"],
+        bounded: bool,
+        pure_phase: bool,
+        path_gain: ArrayLike,
+        field: ArrayLike,
+        basis: ArrayLike,
+        scale: ArrayLike,
+        factor: ArrayLike = 1.0,
+        wavelength_domain_nm: ArrayLike | Sequence[float],
+        center: ArrayLike = 0,
+    ) -> "LinearRemainder":
+        """Compute a field-error bound from a command basis.
+
+        Args:
+            command_law: Static field dependence on the command.
+            bounded: Whether the field path has a declared norm bound.
+            pure_phase: Whether the perturbation is purely imaginary.
+            path_gain: Product of the subsequent field operator-norm bounds.
+            field: Reference input field on the grid.
+            basis: Command basis with shape (m, *grid).
+            scale: Physical command scale for each of the m modes.
+            factor: Real or complex multiplier broadcastable over the field grid.
+            wavelength_domain_nm: Lower and upper wavelengths in nm.
+            center: Integer digest words identifying the expansion center.
+
+        Returns:
+            A record with the maximum scaled row norm and empty diagnostics.
+        """
+        field = jnp.asarray(field)
+        factored_basis = jnp.asarray(factor) * jnp.asarray(basis)
+        dtype = jnp.result_type(field.real, factored_basis.real, 1.0)
+        scale = jnp.asarray(scale, dtype=dtype)
+        scaled_basis = factored_basis * scale.reshape((-1,) + (1,) * field.ndim)
+        row_gain = jnp.max(_l2_norm(scaled_basis, axis=0))
+        return cls(
+            command_law=command_law,
+            bounded=bounded,
+            pure_phase=pure_phase,
+            path_gain=jnp.asarray(path_gain, dtype=dtype),
+            row_gain=row_gain,
+            scale=scale,
+            wavelength_domain_nm=jnp.asarray(wavelength_domain_nm, dtype=dtype),
+            center=center,
+            probe_radii=jnp.empty((0, 0), dtype=dtype),
+            probe_errors=jnp.empty((0, 0), dtype=dtype),
+            suggested_radius=jnp.zeros((), dtype=dtype),
+            exceedance_upper=jnp.ones((), dtype=dtype),
+        )
+
+
+def bracket_tail(
+    p_above_shifted_up: ArrayLike,
+    p_above_shifted_down: ArrayLike,
+    p_out: ArrayLike,
+) -> tuple[Array, Array]:
+    """Bound the true probability of exceeding a threshold.
+
+    Args:
+        p_above_shifted_up: Linear-model tail at the raised threshold.
+        p_above_shifted_down: Linear-model tail at the lowered threshold.
+        p_out: Upper bound on the probability outside the linear range.
+
+    Returns:
+        Lower and upper bounds on the true tail probability.
+    """
+    p_out = jnp.asarray(p_out)
+    return (
+        jnp.maximum(jnp.asarray(p_above_shifted_up) - p_out, 0),
+        jnp.minimum(jnp.asarray(p_above_shifted_down) + p_out, 1),
+    )
+
+
+def tail_resolved(p_tail_requested: ArrayLike, p_out: ArrayLike) -> Array:
+    """Check that the out-of-range budget is at most a tenth of the tail.
+
+    Args:
+        p_tail_requested: Probability of the requested tail.
+        p_out: Upper bound on the probability outside the linear range.
+
+    Returns:
+        Boolean array indicating where the out-of-range budget is met.
+    """
+    return jnp.asarray(p_out) <= jnp.asarray(p_tail_requested) / 10
+
+
+def measure_remainder(
+    exact: Callable[[Array], Array],
+    linear: Callable[[Array], Array],
+    *,
+    scale: ArrayLike,
+    field_norm: ArrayLike,
+    tolerance: ArrayLike,
+    radii: ArrayLike,
+    n_probes: int,
+    seed: int,
+    weight: ArrayLike | None = None,
+    record: LinearRemainder,
+) -> LinearRemainder:
+    """Measure field residuals and assess the suggested radius on held-out draws.
+
+    Args:
+        exact: Map from physical coefficients of shape (m,) to the exact field.
+        linear: Map from physical coefficients of shape (m,) to the linear field.
+        scale: Physical command scale for each of the m modes.
+        field_norm: Fixed positive reference norm of the input field.
+        tolerance: Allowed relative field error for choosing the suggested radius.
+        radii: One-dimensional array of radii in scaled command coordinates.
+        n_probes: Number of directions in each of the selection and holdout sets.
+        seed: JAX seed for selection. The holdout uses seed + 1.
+        weight: Optional field-grid weights in [0, 1]. Defaults to unit weights.
+        record: Analytic bound record to augment with the measurements.
+
+    Returns:
+        The record with physical probe norms, relative errors, the largest
+        passing scaled radius (zero if none), and a 95 percent Clopper-Pearson
+        upper bound on the held-out exceedance probability.
+
+    Raises:
+        ValueError: If the reference norm or probe count is nonpositive, a
+            radius or weight is invalid, weights are all zero, or a residual
+            at a measured radius is below the precision floor.
+    """
+    require_range("field_norm", field_norm, 0, open_low=True)
+    require_range("radii", radii, 0)
+    if n_probes <= 0:
+        raise ValueError("n_probes must be positive")
+    sqrt_weight = 1.0
+    if weight is not None:
+        require_range("weight", weight, 0, 1)
+        sqrt_weight = jnp.sqrt(jnp.asarray(weight))
+        if not jnp.any(sqrt_weight):
+            raise ValueError("weight must contain a positive value")
+
+    scale = jnp.asarray(scale, dtype=record.scale.dtype)
+    radii = jnp.asarray(radii, dtype=scale.dtype)
+    floor = roundoff(field_norm)
+
+    def sample_directions(key):
+        normal = jax.random.normal(key, (n_probes, scale.size), dtype=scale.dtype)
+        return (normal / jnp.linalg.norm(normal, axis=-1, keepdims=True)) * scale
+
+    def residual(eps):
+        return _l2_norm(sqrt_weight * (exact(eps) - linear(eps)))
+
+    directions = sample_directions(jax.random.key(seed))
+    proposals = directions[:, None, :] * radii[None, :, None]
+    residuals = jax.vmap(jax.vmap(residual))(proposals)
+    if jnp.any(residuals < floor):
+        raise ValueError("probe residual is below the precision floor")
+    errors = residuals / field_norm
+    passing = jnp.max(errors, axis=0) <= tolerance
+    suggested_radius = jnp.max(jnp.where(passing, radii, 0), initial=0)
+
+    holdout = sample_directions(jax.random.key(seed + 1)) * suggested_radius
+    holdout_residuals = jax.vmap(residual)(holdout)
+    # A fallback zero radius is used when no measured radius passes.
+    if jnp.any(passing) and jnp.any(holdout_residuals < floor):
+        raise ValueError("holdout residual is below the precision floor")
+    k = int(jnp.count_nonzero(holdout_residuals / field_norm > tolerance))
+    upper = 1.0 if k == n_probes else beta.ppf(0.95, k + 1, n_probes - k)
+
+    return eqx.tree_at(
+        lambda r: (
+            r.probe_radii,
+            r.probe_errors,
+            r.suggested_radius,
+            r.exceedance_upper,
+        ),
+        record,
+        (
+            _l2_norm(proposals, axis=-1),
+            errors,
+            suggested_radius,
+            jnp.asarray(upper, dtype=scale.dtype),
+        ),
+    )
