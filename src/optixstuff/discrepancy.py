@@ -1,6 +1,7 @@
 """Calibration domains and latent corrections with certified scope."""
 
 import abc
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from operator import index
@@ -256,7 +257,8 @@ def _check_resolution(points, names, scale, tolerance, rank):
     of m. A nonzero spread below that is rounding, and a scaled resolution
     above the off-span tolerance makes the residual test meaningless.
     """
-    resolution = 4 * np.finfo(float_dtype()).eps * np.max(np.abs(points), axis=0)
+    magnitude = np.max(np.abs(points), axis=0).astype(float_dtype())
+    resolution = 4 * np.spacing(magnitude).astype(np.float64)
     spread = np.ptp(points, axis=0)
     for name, step, width in zip(names, resolution, spread, strict=True):
         if 0 < width < step:
@@ -352,7 +354,8 @@ def _within_training_margin(point, training, scale, margin, *, xp):
     point = point[..., None, :]
     distance = xp.abs((training - point) / scale)
     magnitude = xp.maximum(xp.abs(training), xp.abs(point)) / scale
-    slack = 4 * xp.finfo(distance.dtype).eps * magnitude
+    # A zero margin is an exact comparison: slack would widen it to a box.
+    slack = xp.where(margin > 0, 4 * xp.finfo(distance.dtype).eps * magnitude, 0.0)
     return xp.any(xp.all(distance <= margin + slack, axis=-1), axis=-1)
 
 
@@ -415,6 +418,8 @@ class EstimandResult:
         """Validate the estimand kind and the three-part recovery interval."""
         if self.kind not in ("point", "disk"):
             raise ValueError("estimand kind must be 'point' or 'disk'")
+        if not math.isfinite(self.information_ratio):
+            raise ValueError("information_ratio must be finite")
         if len(self.recovered_over_injected) != 3:
             raise ValueError(
                 "recovered_over_injected must hold an estimate and two bounds"
@@ -459,6 +464,11 @@ class Certificate:
         """Validate the recorded calibration mode."""
         if self.mode not in ("disjoint", "hierarchical"):
             raise ValueError("certificate mode must be 'disjoint' or 'hierarchical'")
+        if not all(math.isfinite(budget) for budget in self.budgets):
+            raise ValueError("budgets must be finite")
+        names = [name for name, _ in self.folds]
+        if len(set(names)) != len(names):
+            raise ValueError("fold identifiers must be distinct")
 
 
 class AbstractBasis(eqx.Module):
@@ -473,6 +483,11 @@ class AbstractBasis(eqx.Module):
     def size(self) -> int:
         """Number of modes."""
         raise NotImplementedError
+
+    @property
+    def nodes(self) -> int:
+        """Number of optical nodes the basis is defined on."""
+        return 1
 
     @abc.abstractmethod
     def map(self, coeffs: Array, node: int = 0) -> Array:
@@ -632,6 +647,17 @@ class AbstractDiscrepancy(eqx.Module, strict=eqx.StrictConfig(force_abstract=Tru
         return self.domain.contains_training(conditions)
 
     @property
+    def prior(self) -> tuple[Array, Array]:
+        """Prior mean and covariance root, read through a stop-gradient.
+
+        A fit loss reads the prior here so that only the coefficients train.
+        """
+        return (
+            jax.lax.stop_gradient(self.prior_mean),
+            jax.lax.stop_gradient(self.prior_root),
+        )
+
+    @property
     def map(self) -> Array:
         """Evaluate the latent correction as an image on the record's grid."""
         return self.map_at(0)
@@ -652,20 +678,29 @@ class AbstractDiscrepancy(eqx.Module, strict=eqx.StrictConfig(force_abstract=Tru
         Raises:
             ValueError: If a single-node basis is read at another node.
         """
-        basis = jax.lax.stop_gradient(self.basis)
+        basis = jax.tree.map(
+            lambda leaf: (
+                jax.lax.stop_gradient(leaf) if eqx.is_inexact_array(leaf) else leaf
+            ),
+            self.basis,
+        )
         if isinstance(basis, AbstractBasis):
             return basis.map(self.coefficients, node)
-        if not is_traced(node) and index(node) != 0:
+        traced = is_traced(node)
+        if not traced and index(node) != 0:
             raise ValueError("a dense or index basis has one node, 0")
         if isinstance(basis, IndexBasis):
             rows, cols = basis.pixels.T
             values = self.coefficients * basis.values
-            return (
+            image = (
                 jnp.zeros(self.grid.shape, dtype=values.dtype)
                 .at[rows, cols]
                 .add(values)
             )
-        return jnp.tensordot(self.coefficients, basis, axes=1)
+        else:
+            image = jnp.tensordot(self.coefficients, basis, axes=1)
+        # A traced node cannot raise, so an invalid one reads as NaN.
+        return jnp.where(node == 0, image, jnp.nan) if traced else image
 
 
 def _as_real_leaf(value):
@@ -694,13 +729,19 @@ def _as_bool_array(value):
     return jnp.asarray(value, dtype=bool)
 
 
-def _mode_images(record):
-    """Return the dense mode images (k, ny, nx) of a non-indexed basis."""
+def _mode_images(record, node=0):
+    """Return the dense mode images (k, ny, nx) of a non-indexed basis at a node."""
     basis = record.basis
     if is_data(basis):
         return basis
     unit = jnp.eye(index(basis.size), dtype=record.coefficients.dtype)
-    return jax.vmap(lambda coeffs: basis.map(coeffs, 0))(unit)
+    return jax.vmap(lambda coeffs: basis.map(coeffs, node))(unit)
+
+
+def _node_count(record):
+    """Number of nodes whose modes a record must satisfy."""
+    basis = record.basis
+    return 1 if is_data(basis) else index(basis.nodes)
 
 
 def _check_record(record):
@@ -725,36 +766,40 @@ def _check_record(record):
     if isinstance(basis, IndexBasis):
         _check_index_support(basis, shape, record.support)
         return
-    modes = _mode_images(record)
-    if modes.shape != (k, *shape):
-        raise ValueError("evaluated basis must have shape (k, *grid.shape)")
-    if jnp.iscomplexobj(modes):
-        raise TypeError(
-            "basis modes are real and amplitude only; phase enters through law='opd'"
-        )
-    require_range("basis", modes)
-    if not (is_traced(modes) or is_traced(record.support)):
-        if np.any(np.asarray(modes)[:, ~np.asarray(record.support)] != 0):
-            raise ValueError("basis must be exactly zero outside support")
+    for node in range(_node_count(record)):
+        modes = _mode_images(record, node)
+        if modes.shape != (k, *shape):
+            raise ValueError("evaluated basis must have shape (k, *grid.shape)")
+        if jnp.iscomplexobj(modes):
+            raise TypeError(
+                "basis modes are real and amplitude only; phase enters through "
+                "law='opd'"
+            )
+        require_range("basis", modes)
+        if not (is_traced(modes) or is_traced(record.support)):
+            if np.any(np.asarray(modes)[:, ~np.asarray(record.support)] != 0):
+                raise ValueError("basis must be exactly zero outside support")
 
 
 def _check_unit_rms(record):
-    """Require every field mode to have unit RMS over the support."""
-    modes = _mode_images(record)
-    if is_traced(modes) or is_traced(record.support):
-        return
-    support = np.asarray(record.support)
-    if not support.any():
-        raise ValueError("a field record needs a nonempty support")
-    inside = np.asarray(modes, dtype=np.float64)[:, support]
-    rms = np.sqrt(np.mean(inside**2, axis=1))
-    bad = np.abs(rms - 1.0) > UNIT_RMS_TOLERANCE
-    if np.any(bad):
-        raise ValueError(
-            f"field modes must have unit RMS over the support within "
-            f"{UNIT_RMS_TOLERANCE:g}; mode {int(np.argmax(bad))} has RMS "
-            f"{float(rms[np.argmax(bad)]):.9g}"
-        )
+    """Require every field mode to have unit RMS over the support at every node."""
+    for node in range(_node_count(record)):
+        modes = _mode_images(record, node)
+        if is_traced(modes) or is_traced(record.support):
+            return
+        support = np.asarray(record.support)
+        if not support.any():
+            raise ValueError("a field record needs a nonempty support")
+        inside = np.asarray(modes, dtype=np.float64)[:, support]
+        rms = np.sqrt(np.mean(inside**2, axis=1))
+        bad = np.abs(rms - 1.0) > UNIT_RMS_TOLERANCE
+        if np.any(bad):
+            first = int(np.argmax(bad))
+            raise ValueError(
+                f"field modes must have unit RMS over the support within "
+                f"{UNIT_RMS_TOLERANCE:g}; mode {first} at node {node} has RMS "
+                f"{float(rms[first]):.9g}"
+            )
 
 
 def _check_index_support(basis, shape, support):
@@ -954,7 +999,7 @@ def _domain_label(domain, folds, conditions):
         point = _point_array(conditions, domain.names, xp=np).astype(
             np.result_type(training, scale), copy=False
         )
-        inside = _within_training_margin(
+        inside = np.all(np.isfinite(point)) and _within_training_margin(
             point, training, scale, np.asarray(domain.margin), xp=np
         )
     return None if bool(inside) else "domain"

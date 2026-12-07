@@ -885,10 +885,15 @@ class _ToyBasis(ox.AbstractBasis):
     """Modes of shape (nodes, k, ny, nx); the map of a node is its mode sum."""
 
     modes: jax.Array
+    label: str = "reference"
 
     @property
     def size(self):
         return self.modes.shape[1]
+
+    @property
+    def nodes(self):
+        return self.modes.shape[0]
 
     def map(self, coeffs, node=0):
         return jnp.tensordot(coeffs, self.modes[node], axes=1)
@@ -1632,7 +1637,8 @@ def _only_coefficient_grads(grads):
 def test_only_coefficients_are_fit_leaves(precision, kind):
     """Fails if a certified array can be trained beside the shared coefficients.
 
-    The loss reads the record's map, its domain status and the detector frame.
+    The loss reads the record's map, its prior, its domain status and the
+    detector frame.
     Every array except the coefficients must have no gradient, and the
     coefficient gradient is the exact linear value.
 
@@ -1641,7 +1647,7 @@ def test_only_coefficients_are_fit_leaves(precision, kind):
         kind: Dense array, index basis or basis object.
     """
     record = _record(precision, domain=_domain())
-    expected = [4.75]
+    expected = [5.75]
     if kind == "index":
         record = replace(
             record,
@@ -1650,14 +1656,20 @@ def test_only_coefficients_are_fit_leaves(precision, kind):
             prior_mean=_array([0, 0], precision),
             prior_root=_array(np.zeros((2, 0)), precision),
         )
-        expected = [23.5, -18.75]
+        expected = [24.5, -17.75]
     elif kind == "object":
         record = replace(record, basis=_ToyBasis(_array([[[[0.5, -0.25]]]], precision)))
     rates = _rates(precision)
 
     def loss(item):
         frame = _selected(item).detector_frame(rates, conditions={AXIS: 0.0})
-        return item.map.sum() + frame.total().sum()
+        mean, root = item.prior
+        return (
+            item.map.sum()
+            + frame.total().sum()
+            + (item.coefficients - mean).sum()
+            + root.sum()
+        )
 
     grads = eqx.filter_grad(loss)(record)
     assert _only_coefficient_grads(grads) == []
@@ -1841,3 +1853,104 @@ def test_domain_wall_through_the_detector_score(precision, kind):
     np.testing.assert_array_equal(values[2:], [-np.inf, -np.inf])
     np.testing.assert_array_equal(values[:2], [score(samples[0]), score(samples[1])])
     assert np.isfinite(jax.grad(score)(samples[0]))
+
+
+@vv.case("observatory", "code-verification")
+def test_every_node_is_checked_and_a_traced_node_is_guarded(precision):
+    """Fails if one node's invalid modes install or a traced node aliases node 0.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    zero_second = _array([[[[1.0, -1.0]]], [[[0.0, 0.0]]]], precision)
+    with pytest.raises(ValueError, match="node 1"):
+        replace(_field(precision), basis=_ToyBasis(zero_second))
+    record = _field(precision, coefficients=[3.0])
+    image = jax.jit(lambda node: record.map_at(node))(jnp.asarray(0))
+    np.testing.assert_array_equal(image, [[3, -3]])
+    assert np.all(np.isnan(jax.jit(lambda node: record.map_at(node))(jnp.asarray(1))))
+    labeled = replace(record, basis=_ToyBasis(_array([[[[1.0, -1.0]]]], precision)))
+    np.testing.assert_array_equal(labeled.map, [[3, -3]])
+
+
+@vv.case("observatory", "code-verification")
+def test_domain_resolution_is_counted_in_units_of_the_last_place(precision):
+    """Fails if a spread of several units in the last place is refused, or a
+    zero-margin training box widens beyond its stored coordinates.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    ulp = float(np.spacing(np.asarray(1.5, dtype=precision)))
+    build = ox.CalibrationDomain.from_points
+    five = build(
+        [[1.5], [1.5 + 5 * ulp]],
+        names=("x",),
+        scale=(ulp,),
+        margin=(0.0,),
+        off_span_tolerance=1e-5,
+    )
+    assert five.span.shape == (1, 1)
+    eps = float(jnp.finfo(precision).eps)
+    wide = build(
+        [[1.0], [1.0 + 8 * eps]],
+        names=("x",),
+        scale=(eps,),
+        margin=(0.0,),
+        off_span_tolerance=1e-5,
+    )
+    query = _array([[1.0], [1.0 + 4 * eps], [1.0 + 8 * eps]], precision)
+    np.testing.assert_array_equal(wide.contains_training(query), [True, False, True])
+
+
+@vv.case("observatory", "code-verification")
+@pytest.mark.float64_only(reason="Observation.bind requires float64")
+def test_certificate_evidence_is_validated(certified):
+    """Fails if infinite conditions, repeated folds or infinite ratios certify.
+
+    Args:
+        certified: Matching record, view, observation and conditions.
+    """
+    record, selected, observation, options = certified
+    options["conditions"] = {AXIS: np.inf}
+    none = replace(record.certificate, folds=())
+    labels = ox.check_discrepancy(
+        replace(record, certificate=none),
+        selected,
+        observation,
+        (ESTIMAND,),
+        role="training",
+        **options,
+    )
+    assert labels == ("domain",)
+    with pytest.raises(ValueError, match="distinct"):
+        replace(record.certificate, folds=(("one", 0.0),) * 3)
+    with pytest.raises(ValueError, match="finite"):
+        ox.EstimandResult(*ESTIMAND, np.inf, (1.0, 0.9, 1.1), True)
+    with pytest.raises(ValueError, match="finite"):
+        replace(record.certificate, budgets=(np.inf, 0.1))
+
+
+@vv.case("detector-readout", "code-verification")
+def test_variance_gain_is_applied_before_it_can_overflow(precision):
+    """Fails if the squared gain overflows where the scaled variance is finite.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    big, tiny = (1e20, 1e-30) if precision == jnp.float32 else (1e200, 1e-300)
+    record = _record(precision, correction=(big, 0.0))
+    values = _array([[[tiny, tiny, tiny]]], precision)
+    rates = ox.Rates(
+        BANDS,
+        "electron",
+        planet=values,
+        variance=ox.Rates(BANDS, "electron", planet=values),
+    )
+    result = _selected(record).detector_frame(rates)
+    expected = tiny * float(1 + big) * float(1 + big)
+    assert np.isfinite(expected)
+    np.testing.assert_allclose(
+        np.asarray(result.variance.planet)[0, 0, 1], expected, rtol=1e-6
+    )
+    assert result.status == 0

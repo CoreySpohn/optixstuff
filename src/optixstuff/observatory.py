@@ -616,8 +616,16 @@ class SelectedInstrument(eqx.Module):
                 electron_rates,
                 (status, *(getattr(scaled, name) for name in names)),
             )
-        # A rate multiplied by g has its variance multiplied by g squared.
-        scaled_variance = _scale_rates(variance, gain**2, shape)
+        # A rate multiplied by g has its variance multiplied by g squared; the
+        # gain is applied twice so a representable product does not overflow.
+        scaled_variance = _scale_rates(_scale_rates(variance, gain, shape), gain, shape)
+        names = variance.component_names()
+        finite = jnp.all(
+            jnp.stack(
+                [jnp.all(jnp.isfinite(getattr(scaled_variance, n))) for n in names]
+            )
+        )
+        status = merge_status(status, jnp.where(finite, 0, INFEASIBLE_RATE))
         return eqx.tree_at(
             lambda rates: (rates.status, rates.variance),
             scaled,
