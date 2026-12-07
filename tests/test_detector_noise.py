@@ -125,7 +125,7 @@ def test_frame_plan_validates_concrete_values_only():
     assert plan.n_frames == 2.5
 
 
-@pytest.mark.parametrize("detector_cls", ox.AbstractDetector.__subclasses__())
+@pytest.mark.parametrize("detector_cls", (ox.IdealDetector, ox.Detector))
 def test_frame_occupancy(detector_cls):
     """Fails if read overlap changes live time or is ignored; exact algebra."""
     plan = ox.FramePlan(3.0, 4.0)
@@ -140,7 +140,7 @@ def test_frame_occupancy(detector_cls):
         assert plan.occupied_time_s(det) == expected
 
 
-@pytest.mark.parametrize("detector_cls", ox.AbstractDetector.__subclasses__())
+@pytest.mark.parametrize("detector_cls", (ox.IdealDetector, ox.Detector))
 def test_moment_contract(detector_cls):
     """Fails if detector terms or band reduction are misplaced; 16 float32 eps.
 
@@ -262,7 +262,7 @@ def _samples(det, rates, plan, keys):
     return jax.vmap(lambda key: det.draw(key, rates, plan))(keys)
 
 
-@pytest.mark.parametrize("detector_cls", ox.AbstractDetector.__subclasses__())
+@pytest.mark.parametrize("detector_cls", (ox.IdealDetector, ox.Detector))
 @pytest.mark.parametrize("f2", [1.0, 2.0])
 def test_draw_moments(detector_cls, f2):
     """Fails if source/dark/CIC gain or read variance disagrees with moments.
@@ -306,7 +306,7 @@ def test_draw_moments(detector_cls, f2):
     )
 
 
-@pytest.mark.parametrize("detector_cls", ox.AbstractDetector.__subclasses__())
+@pytest.mark.parametrize("detector_cls", (ox.IdealDetector, ox.Detector))
 def test_draw_key_contract(detector_cls):
     """Fails for key reuse/nondeterminism or batch-dependent sampling; bitwise."""
     kwargs = (
@@ -333,7 +333,7 @@ def test_draw_key_contract(detector_cls):
     np.testing.assert_array_equal(zero, 0.0)
 
 
-@pytest.mark.parametrize("detector_cls", ox.AbstractDetector.__subclasses__())
+@pytest.mark.parametrize("detector_cls", (ox.IdealDetector, ox.Detector))
 def test_frame_plan_band_axis(detector_cls):
     """Fails when an image's x axis takes the durations or frames for each band.
 

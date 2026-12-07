@@ -25,21 +25,26 @@ from optixstuff.data import (
 )
 from optixstuff.detector import (
     AbstractDetector,
+    DeliveredVarianceDetector,
     Detector,
+    EMCCDDetector,
+    GaussianDetector,
     IdealDetector,
+    PoissonDetector,
 )
 from optixstuff.disperser import AbstractDisperser, LensletDisperser
-from optixstuff.exposure import Exposure, FramePlan, Pointing, frames_for_time
+from optixstuff.exposure import Exposure, FramePlan, Pointing, RampPlan, frames_for_time
 from optixstuff.grids import Image, Measure, PixelGrid
+from optixstuff.information import AbstractInformation
 from optixstuff.instrument import Instrument, WarmEmission
 from optixstuff.linear_remainder import (
-    OUT_OF_LINEAR_RANGE,
     LinearRemainder,
     bracket_tail,
     measure_remainder,
     remainder_bound,
     tail_resolved,
 )
+from optixstuff.observation import Observation, stack_observations
 from optixstuff.observatory import (
     Observatory,
     SelectedInstrument,
@@ -80,6 +85,12 @@ from optixstuff.sampling import (
 )
 from optixstuff.speckle import AbstractSpeckleField, FocalResponse, LinearSpeckleField
 from optixstuff.spectral import Band, Quadrature, Reduction, Resolution
+from optixstuff.status import (
+    HEAD_ACCURACY,
+    INFEASIBLE_RATE,
+    OUT_OF_CALIBRATION_DOMAIN,
+    OUT_OF_LINEAR_RANGE,
+)
 from optixstuff.surface import AbstractSurface
 from optixstuff.zero_point import ReferenceAperture, ZeroPoint, check_zero_point
 
@@ -95,6 +106,7 @@ __all__ = [  # noqa: RUF022
     "AbstractPupil",
     "AbstractSceneCoronagraph",
     "AbstractSpeckleField",
+    "AbstractInformation",
     "AbstractSurface",
     "AbstractTableCoronagraph",
     "AbstractUniformElement",
@@ -102,14 +114,19 @@ __all__ = [  # noqa: RUF022
     "Circular",
     "ConstantThroughput",
     "ELECTRON_COUNT_QUANTITIES",
+    "DeliveredVarianceDetector",
     "Detector",
+    "EMCCDDetector",
     "Exposure",
     "ExposureData",
     "ExposureTime",
     "FocalResponse",
     "FramePlan",
+    "GaussianDetector",
+    "HEAD_ACCURACY",
     "HalfMaximum",
     "HostRecords",
+    "INFEASIBLE_RATE",
     "IdealDetector",
     "Image",
     "Instrument",
@@ -118,15 +135,19 @@ __all__ = [  # noqa: RUF022
     "LinearSpeckleField",
     "Measure",
     "MultiBandCoronagraph",
+    "OUT_OF_CALIBRATION_DOMAIN",
+    "Observation",
     "Observatory",
     "PerformanceCurves",
     "PixelGrid",
     "Pointing",
+    "PoissonDetector",
     "PostProcessing",
     "ProductGrids",
     "PsfletPack",
     "TEMPLATE_ORIGIN",
     "Quadrature",
+    "RampPlan",
     "Rates",
     "Reduction",
     "ReferenceAperture",
@@ -161,5 +182,6 @@ __all__ = [  # noqa: RUF022
     "save_psflet_pack",
     "snr",
     "stack_exposure_data",
+    "stack_observations",
     "tail_resolved",
 ]

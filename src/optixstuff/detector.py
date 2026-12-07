@@ -2,7 +2,7 @@
 
 import abc
 from math import isfinite
-from typing import final
+from typing import ClassVar, Literal, final
 
 import equinox as eqx
 import jax
@@ -15,11 +15,21 @@ from hwoutils.precision import float_dtype, require_float64
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
+from optixstuff._emccd import count_logs
 from optixstuff._offset import as_offset_mas_leaf
 from optixstuff.exposure import FramePlan
 from optixstuff.grids import PixelGrid
-from optixstuff.rates import RATE_FLOOR_RTOL, Rates, _component_shape, _floored_total
+from optixstuff.information import AbstractInformation, _DiagonalInformation
+from optixstuff.observation import Observation, _bind
+from optixstuff.rates import (
+    RATE_FLOOR_RTOL,
+    Rates,
+    _component_shape,
+    _floored_total,
+    floor_rate,
+)
 from optixstuff.spectral import Knots, as_knots
+from optixstuff.status import HEAD_ACCURACY, INFEASIBLE_RATE
 
 
 def _per_band_pixels(n_pix, rate):
@@ -68,73 +78,48 @@ def _per_pixel_rate(rates):
 
 
 class AbstractDetector(eqx.Module):
-    """Focal-plane hardware; exposure timing belongs to a separate FramePlan.
+    """Photon conversion and the scoring law for one detector exposure.
 
-    Noise parameters are per pixel, QE and survival are fractions, and
-    ``excess_noise_factor_sq`` is a variance multiplier, at least one.
-    Pixel scale, shape and read overlap are static PyTree geometry fields;
-    ``grid`` is the PixelGrid they define. Pixel scale and shape are static
-    because the detector grid, every resampling operator onto it and every
-    support mask are built from them on the host, so a fit cannot free them. An
-    astrometric plate-scale uncertainty is a scale on the sky-to-detector map,
-    not a free pixel scale. Every other measured field is an array leaf.
-    ``photon_counting`` is a static flag that selects the Poisson form of
-    ``log_prob``; it requires read noise 0 and excess factor 1.
-    Subclasses supply QE; statistics and sampling share the electron contract.
+    Geometry is static because resampling operators and the bound image use
+    that geometry. The law consumes band-integrated electron/s per pixel.
+    Rate and electronic-offset tangents have the shape of the bound image.
 
     Attributes:
         pixel_scale_arcsec: Detector pixel size in arcsec.
         shape: Detector pixel shape (ny, nx).
-        survival_fraction: Fraction of photons surviving the detector window, in
-            [0, 1].
-        dark_current_e_per_pixel_s: Dark current in electrons per pixel per second.
-        clock_induced_charge_e_per_pixel_frame: Clock-induced charge in electrons
-            per pixel per frame.
-        read_noise_e_rms: Read noise in electrons rms per pixel per frame.
-        excess_noise_factor_sq: Variance multiplier F2 of the gain, at least one.
-        read_time_s: Seconds spent reading a frame.
-        overlaps_read: Whether collection continues during the read.
-        photon_counting: Whether ``log_prob`` takes the Poisson form.
-        registration_mas: Optional (x, y) displacement of the image on the
-            detector, in mas along the detector axes (columns, rows), positive
-            toward increasing pixel index; None, the default, is none and holds
-            no leaf.
+        survival_fraction: Fraction of photons surviving the detector window.
+        registration_mas: Optional (x, y) image displacement in mas.
+        observable: Unit of the detector's data.
+        law: Relationship of the scoring law to its sampler.
+        pixels_independent: Whether the joint law factors over pixels.
+        plan_type: Integration plan accepted by the detector.
+        variance_sources: Variance sources supported by the scoring law.
+        aperture_reducible: Whether the calculator can use aperture-summed rates.
+        has_information: Whether expected information is available.
+        has_factor: Whether the information operator exposes a factor.
     """
 
     pixel_scale_arcsec: float = eqx.field(static=True, converter=float)
     shape: tuple[int, int] = eqx.field(static=True)
     survival_fraction: Array = eqx.field(default=1.0, converter=as_float_leaf)
-    dark_current_e_per_pixel_s: Array = eqx.field(default=0.0, converter=as_float_leaf)
-    clock_induced_charge_e_per_pixel_frame: Array = eqx.field(
-        default=0.0, converter=as_float_leaf
-    )
-    read_noise_e_rms: Array = eqx.field(default=0.0, converter=as_float_leaf)
-    excess_noise_factor_sq: Array = eqx.field(default=1.0, converter=as_float_leaf)
-    read_time_s: Array = eqx.field(default=0.0, converter=as_float_leaf)
-    overlaps_read: bool = eqx.field(default=False, static=True)
-    photon_counting: bool = eqx.field(default=False, static=True)
     registration_mas: Array | None = eqx.field(
         default=None, kw_only=True, converter=as_offset_mas_leaf
     )
 
+    observable: eqx.AbstractClassVar[str]
+    law: eqx.AbstractClassVar[Literal["exact", "moment_matched"]]
+    pixels_independent: eqx.AbstractClassVar[bool]
+    plan_type: eqx.AbstractClassVar[type]
+    variance_sources: eqx.AbstractClassVar[tuple[str, ...]]
+    aperture_reducible: eqx.AbstractClassVar[bool]
+    has_information: ClassVar[bool] = False
+    has_factor: ClassVar[bool] = False
+
     def __check_init__(self):
-        """Validate host geometry, survival and per-pixel hardware parameters."""
+        """Validate host geometry and detector window transmission."""
         if not isfinite(self.pixel_scale_arcsec) or self.pixel_scale_arcsec <= 0:
             raise ValueError("pixel_scale_arcsec must be finite and positive")
         require_range("survival_fraction", self.survival_fraction, 0.0, 1.0)
-        for name in (
-            "dark_current_e_per_pixel_s",
-            "clock_induced_charge_e_per_pixel_frame",
-            "read_noise_e_rms",
-            "read_time_s",
-        ):
-            require_range(name, getattr(self, name), 0.0)
-        require_range("excess_noise_factor_sq", self.excess_noise_factor_sq, 1.0)
-        if self.photon_counting:
-            require_range("read_noise_e_rms", self.read_noise_e_rms, 0.0, 0.0)
-            require_range(
-                "excess_noise_factor_sq", self.excess_noise_factor_sq, 1.0, 1.0
-            )
 
     @property
     def grid(self) -> PixelGrid:
@@ -198,6 +183,7 @@ class AbstractDetector(eqx.Module):
             variance=None if rates.variance is None else self.electrons(rates.variance),
             supported=rates.supported,
             static_supported=rates.static_supported,
+            status=rates.status,
             **{
                 name: quadrature.integrate(
                     yield_fraction * jnp.broadcast_to(getattr(rates, name), shape)
@@ -206,8 +192,417 @@ class AbstractDetector(eqx.Module):
             },
         )
 
+    def bind(
+        self, data, plan, *, variance_source="model", zero_point=None
+    ) -> Observation:
+        """Validate and bind concrete data for one exposure.
+
+        Args:
+            data: Measured exposure with a band image and validity mask.
+            plan: Integration plan of the detector's declared type.
+            variance_source: Model variance or a delivered uncertainty plane.
+            zero_point: Optional multiplicative calibration declaring
+                source_quantity, target_quantity and a scalar or per-band scale.
+
+        Returns:
+            Bound observation in the detector observable.
+
+        Raises:
+            ValueError: If the quantity, shape, plan or uncertainty is incompatible.
+            PrecisionError: If float64 is unavailable.
+        """
+        return _bind(self, data, plan, variance_source, zero_point)
+
+    def _check_observed(self, observed, valid, plan):
+        """Validate the support that can be checked before the trial offset."""
+        if self.observable == "counted frame":
+            frames = np.asarray(plan.n_frames).reshape((-1, 1, 1))
+            in_support = (
+                (observed >= 0)
+                & (observed == np.floor(observed))
+                & (observed <= frames)
+            )
+            if not np.all(~valid | in_support):
+                raise ValueError(
+                    "observed counted frames must be integers between zero and n_frames"
+                )
+
+    @abc.abstractmethod
     def mean_and_variance(
-        self, rates: Rates, plan: FramePlan, *, sum_bands: bool = False
+        self, rates: Rates, plan, *, offset=None, variance=None, sum_bands: bool = False
+    ) -> tuple[Array, Array]:
+        """Return moments in the observable and its square.
+
+        Args:
+            rates: Band-integrated Rates in electron/s.
+            plan: Integration plan for these moments.
+            offset: Electronic offset added to the mean in the observable unit.
+            variance: Delivered variance when the law requires it.
+            sum_bands: Whether to sum the independent band moments on axis zero.
+
+        Returns:
+            Observable mean and variance.
+        """
+        # Preserve the unbound entry point for transformed forward functions.
+        return self.mean_and_variance(
+            rates, plan, offset=offset, variance=variance, sum_bands=sum_bands
+        )
+
+    @abc.abstractmethod
+    def draw(
+        self, key: Array, rates: Rates, plan, *, offset=None, variance=None
+    ) -> Array:
+        """Sample one exposure in the observable unit.
+
+        Args:
+            key: JAX PRNG key.
+            rates: Per-pixel Rates in electron/s.
+            plan: Integration plan for the draw.
+            offset: Electronic term added to the draw.
+            variance: Delivered variance when the law requires it.
+
+        Returns:
+            Sampled band image.
+        """
+        # Preserve the unbound entry point for transformed forward functions.
+        return self.draw(key, rates, plan, offset=offset, variance=variance)
+
+    def _scoring_inputs(self, observation, rates, offset):
+        """Prepare finite inputs and per-pixel rate status for a bound exposure."""
+        _check_electrons(rates)
+        require_float64("Detector log density")
+        if rates.n_pix is not None or rates.variance is not None:
+            raise ValueError("an observation requires per-pixel rates")
+        valid = observation.valid
+        if len(rates.bands) != valid.shape[0]:
+            raise ValueError("rates band axis must match the observation")
+        spatial_shape = _component_shape(rates)[1:]
+        if spatial_shape and (
+            len(spatial_shape) != valid.ndim - 1
+            or any(
+                n not in (1, size)
+                for n, size in zip(spatial_shape, valid.shape[1:], strict=True)
+            )
+        ):
+            raise ValueError("rates spatial shape must match the observation")
+        dtype = float_dtype()
+        components = [
+            jnp.where(
+                valid, _align_band(getattr(rates, name), valid.ndim).astype(dtype), 0.0
+            )
+            for name in rates.component_names()
+        ]
+        total = sum(components)
+        magnitude = sum(jnp.abs(component) for component in components)
+        finite = jnp.isfinite(total) & jnp.isfinite(magnitude)
+        scale = jnp.max(jnp.where(finite, magnitude, 0), axis=(1, 2), keepdims=True)
+        floored, below = floor_rate(jnp.where(finite, total, 0), scale)
+        bad = below | ~finite
+        observed = jnp.where(valid, observation.observed.astype(dtype), 0.0)
+        offset = jnp.asarray(0.0 if offset is None else offset, dtype=dtype)
+        offset = jnp.where(valid, _align_band(offset, valid.ndim), 0.0)
+        bad = bad | ~jnp.isfinite(offset) | ~jnp.isfinite(observed)
+        return (
+            Rates(rates.bands, "electron", planet=floored, status=rates.status),
+            jnp.where(bad, 0.0, observed),
+            jnp.where(bad, 0.0, offset),
+            _rate_status(bad),
+            valid & ~bad & (total >= 0),
+        )
+
+    def _pixel_score(self, observation, rates, observed, offset):
+        """Return safe log terms and per-pixel status bits for an independent law."""
+        raise NotImplementedError("an independent detector must implement _pixel_score")
+
+    def _score_terms(self, observation, rates, offset):
+        """Sanitize inputs, then mask the law's terms and status."""
+        if not self.pixels_independent:
+            raise NotImplementedError("this detector has a joint pixel law")
+        prepared, observed, offset, status, _ = self._scoring_inputs(
+            observation, rates, offset
+        )
+        density, law_status = self._pixel_score(observation, prepared, observed, offset)
+        valid = observation.valid
+        return jnp.where(valid, density, 0.0), jnp.where(valid, status | law_status, 0)
+
+    def log_prob(self, observation, rates, *, offset=None) -> Array:
+        """Return the float64 joint log density or mass of the valid pixels.
+
+        Args:
+            observation: Bound exposure.
+            rates: Band-integrated Rates in electron/s per pixel.
+            offset: Electronic term in the observable unit.
+
+        Returns:
+            Scalar joint score, or negative infinity at a trial wall.
+
+        Raises:
+            NotImplementedError: If a joint-pixel subclass omits its own score.
+        """
+        density, status = self._score_terms(observation, rates, offset)
+        usable = (rates.status == 0) & jnp.all(status == 0)
+        total = jnp.sum(density)
+        return jnp.where(
+            jnp.any(observation.valid), jnp.where(usable, total, -jnp.inf), 0.0
+        )
+
+    def pixel_log_prob(self, observation, rates, *, offset=None) -> Array:
+        """Return one log density or mass per pixel for an independent law.
+
+        Args:
+            observation: Bound exposure.
+            rates: Band-integrated Rates in electron/s per pixel.
+            offset: Electronic term in the observable unit.
+
+        Returns:
+            Pixel scores with zero at masked pixels.
+
+        Raises:
+            NotImplementedError: If the law couples pixels.
+        """
+        density, status = self._score_terms(observation, rates, offset)
+        return jnp.where(
+            observation.valid & ((status | rates.status) != 0), -jnp.inf, density
+        )
+
+    def status(self, observation, rates, *, offset=None) -> Array:
+        """Return the trial word combining upstream and detector status bits.
+
+        Args:
+            observation: Bound exposure.
+            rates: Band-integrated Rates in electron/s per pixel.
+            offset: Electronic term in the observable unit.
+
+        Returns:
+            Int32 scalar, zero for a trial within the scoring domain.
+        """
+        _, status = self._score_terms(observation, rates, offset)
+        return rates.status | jnp.bitwise_or.reduce(status, axis=None)
+
+    def information(self, observation, rates, *, offset=None) -> AbstractInformation:
+        """Return the local expected-information operator, where supported.
+
+        Args:
+            observation: Bound exposure.
+            rates: Band-integrated Rates in electron/s per pixel.
+            offset: Base electronic term in the observable unit.
+
+        Returns:
+            Expected information at the base, acting on rate and offset tangents.
+
+        Raises:
+            NotImplementedError: If the detector has no expected information.
+        """
+        raise NotImplementedError("this detector has no expected-information operator")
+
+    def whiten(self, observation, residual, rates, *, offset=None) -> Array:
+        """Whiten an observable residual for a Gaussian-family scoring law.
+
+        Args:
+            observation: Bound exposure.
+            residual: Residual image in the observable unit.
+            rates: Band-integrated Rates in electron/s per pixel.
+            offset: Base electronic term in the observable unit.
+
+        Returns:
+            Residual whitened at the stated base.
+
+        Raises:
+            NotImplementedError: If the detector has no Gaussian whitener.
+        """
+        raise NotImplementedError("this detector has no Gaussian whitener")
+
+
+def _rate_status(bad):
+    """Encode an infeasible-rate predicate as int32."""
+    return jnp.where(bad, jnp.int32(INFEASIBLE_RATE), jnp.int32(0))
+
+
+def _align_band(value, ndim):
+    """Align a band vector with an image while leaving scalar values alone."""
+    if value.ndim == 1 and ndim > 1:
+        return value.reshape(value.shape + (1,) * (ndim - 1))
+    return value
+
+
+def _broadcast_offset(image, offset):
+    """Expand a band image and pedestal to their shared shape."""
+    offset = jnp.asarray(offset)
+    ndim = max(image.ndim, 3 if offset.ndim == 2 else offset.ndim)
+    return jnp.broadcast_arrays(_align_band(image, ndim), _align_band(offset, ndim))
+
+
+def _offset_mean(mean, offset):
+    """Apply an electronic term without promoting a no-offset draw."""
+    if offset is None:
+        return mean
+    mean, offset = _broadcast_offset(mean, offset)
+    return mean + offset
+
+
+def _draw_rate(rates, offset):
+    """Repeat a rate where an offset image is specified per pixel."""
+    rate = _per_pixel_rate(rates)
+    return rate if offset is None else _broadcast_offset(rate, offset)[0]
+
+
+class _FrameDetector(AbstractDetector):
+    """Shared frame timing, QE and compound-count moments.
+
+    Attributes:
+        pixels_independent: These frame laws treat pixels independently.
+        plan_type: Frame integration plan.
+        variance_sources: Modeled variance for the default frame law.
+        aperture_reducible: Whether frame moments can serve the calculator.
+        has_information: Whether the frame law supplies expected information.
+        has_factor: Whether the frame law supplies an information factor.
+        dark_current_e_per_pixel_s: Dark current in electrons per pixel per second.
+        clock_induced_charge_e_per_pixel_frame: Spurious electrons per pixel per frame.
+        read_noise_e_rms: Read noise in electrons rms per pixel per frame.
+        excess_noise_factor_sq: Gain variance multiplier, at least one.
+        read_time_s: Seconds spent reading a frame.
+        overlaps_read: Whether collection continues during the read.
+    """
+
+    pixels_independent: ClassVar[bool] = True
+    plan_type: ClassVar[type] = FramePlan
+    variance_sources: ClassVar[tuple[str, ...]] = ("model",)
+    aperture_reducible: ClassVar[bool] = True
+    has_information: ClassVar[bool] = True
+    has_factor: ClassVar[bool] = True
+
+    dark_current_e_per_pixel_s: Array
+    clock_induced_charge_e_per_pixel_frame: Array
+    read_noise_e_rms: Array
+    excess_noise_factor_sq: Array
+    read_time_s: Array
+    overlaps_read: bool = eqx.field(static=True)
+    _qe: Array | None
+    _qe_knots: Knots | None = eqx.field(static=True)
+    _qe_values: Array | None
+
+    def __init__(
+        self,
+        *,
+        pixel_scale_arcsec: float,
+        shape: tuple[int, int],
+        qe: ArrayLike | None = 1.0,
+        qe_curve: tuple[ArrayLike, ArrayLike] | None = None,
+        survival_fraction: ArrayLike = 1.0,
+        dark_current_e_per_pixel_s: ArrayLike = 0.0,
+        clock_induced_charge_e_per_pixel_frame: ArrayLike = 0.0,
+        read_noise_e_rms: ArrayLike = 0.0,
+        excess_noise_factor_sq: ArrayLike = 1.0,
+        read_time_s: ArrayLike = 0.0,
+        overlaps_read: bool = False,
+        registration_mas: ArrayLike | None = None,
+    ):
+        """Create hardware with constant ``qe`` or a measured ``qe_curve``.
+
+        ``qe_curve=(wavelengths_nm, efficiencies)`` overrides ``qe``.
+        Interpolation is linear and QE is zero outside the measured range.
+        Concrete QE and survival outside [0, 1] raise at construction;
+        traced values must satisfy the same contract.
+
+        Args:
+            pixel_scale_arcsec: Detector pixel size in arcsec.
+            shape: Detector pixel shape (ny, nx).
+            qe: Constant quantum efficiency in [0, 1]. None gives fixed unit QE.
+            qe_curve: Measured QE as (wavelengths in nm, efficiencies), overriding
+                ``qe``.
+            survival_fraction: Fraction of photons surviving the detector window.
+            dark_current_e_per_pixel_s: Dark current in electrons per pixel per second.
+            clock_induced_charge_e_per_pixel_frame: Clock-induced charge in electrons
+                per pixel per frame.
+            read_noise_e_rms: Read noise in electrons rms per pixel per frame.
+            excess_noise_factor_sq: Variance multiplier F2 of the gain, at least one.
+            read_time_s: Seconds spent reading a frame.
+            overlaps_read: Whether collection continues during the read.
+            registration_mas: Optional (x, y) displacement of the image on the
+                detector in mas, (columns, rows), positive toward increasing
+                pixel index.
+        """
+        self._qe = None if qe is None else as_float_leaf(qe)
+        if qe_curve is None:
+            self._qe_knots, self._qe_values = None, None
+        else:
+            wavelengths_nm, efficiencies = qe_curve
+            self._qe_knots = as_knots(wavelengths_nm)
+            self._qe_values = as_float_leaf(efficiencies)
+        super().__init__(
+            pixel_scale_arcsec=pixel_scale_arcsec,
+            shape=shape,
+            survival_fraction=survival_fraction,
+            registration_mas=registration_mas,
+        )
+        self.dark_current_e_per_pixel_s = as_float_leaf(dark_current_e_per_pixel_s)
+        self.clock_induced_charge_e_per_pixel_frame = as_float_leaf(
+            clock_induced_charge_e_per_pixel_frame
+        )
+        self.read_noise_e_rms = as_float_leaf(read_noise_e_rms)
+        self.excess_noise_factor_sq = as_float_leaf(excess_noise_factor_sq)
+        self.read_time_s = as_float_leaf(read_time_s)
+        self.overlaps_read = overlaps_read
+
+    def __check_init__(self):
+        """Validate concrete QE values and measured wavelength samples."""
+        for name in (
+            "dark_current_e_per_pixel_s",
+            "clock_induced_charge_e_per_pixel_frame",
+            "read_noise_e_rms",
+            "read_time_s",
+        ):
+            require_range(name, getattr(self, name), 0.0)
+        require_range("excess_noise_factor_sq", self.excess_noise_factor_sq, 1.0)
+        if self._qe is not None:
+            require_range("QE", self._qe, 0.0, 1.0)
+            if self._qe.ndim != 0:
+                raise ValueError("constant QE must be scalar")
+        if self._qe_knots is not None:
+            qe = self._qe_values
+            if qe.shape != (len(self._qe_knots),):
+                raise ValueError(
+                    "QE curve requires matching 1D arrays with >=2 samples"
+                )
+            require_range("QE", qe, 0.0, 1.0)
+
+    def quantum_efficiency(self, wavelength_nm: ArrayLike) -> Array:
+        """Return constant or linearly interpolated QE at every input wavelength.
+
+        Args:
+            wavelength_nm: Wavelengths in nm.
+
+        Returns:
+            Quantum efficiency in [0, 1], shaped like ``wavelength_nm``.
+        """
+        if self._qe_knots is None:
+            qe = 1.0 if self._qe is None else self._qe
+            return jnp.broadcast_to(qe, jnp.asarray(wavelength_nm).shape)
+        return interp_linear(
+            wavelength_nm, self._qe_knots, self._qe_values, left=0, right=0
+        )
+
+    def spectral_breaks_nm(self) -> np.ndarray:
+        """Tabulated QE wavelengths [nm]; empty for a constant QE.
+
+        The linear interpolant has a kink at every table point, and the zero
+        extension outside the table has a jump at both ends.
+
+        Returns:
+            Tabulated QE wavelengths in nm, or an empty array for a constant QE.
+        """
+        if self._qe_knots is None:
+            return np.empty(0)
+        return self._qe_knots.nm
+
+    def mean_and_variance(
+        self,
+        rates: Rates,
+        plan: FramePlan,
+        *,
+        offset=None,
+        variance=None,
+        sum_bands: bool = False,
     ) -> tuple[Array, Array]:
         """Return electron count mean and variance, each ``(W, *spatial)``.
 
@@ -227,6 +622,8 @@ class AbstractDetector(eqx.Module):
         Args:
             rates: Band-integrated Rates in electron/s.
             plan: Frame time and frame count per band.
+            offset: Electronic pedestal added to the mean in electrons.
+            variance: Reserved for laws using delivered variance.
             sum_bands: Whether to sum over the band axis.
 
         Returns:
@@ -234,6 +631,20 @@ class AbstractDetector(eqx.Module):
             (``spatial`` only when ``sum_bands`` is True).
         """
         _check_electrons(rates)
+        if variance is not None:
+            raise ValueError("variance is supplied by this detector's model")
+
+        dark = self.dark_current_e_per_pixel_s
+        cic = self.clock_induced_charge_e_per_pixel_frame
+        read = self.read_noise_e_rms
+        excess = self.excess_noise_factor_sq
+        valid_charge = jnp.isfinite(dark) & jnp.isfinite(cic)
+        valid_variance = jnp.isfinite(read) & jnp.isfinite(excess)
+        # Keep the transpose of moment arithmetic finite on rejected trials.
+        dark = jnp.where(valid_charge, dark, jnp.zeros_like(dark))
+        cic = jnp.where(valid_charge, cic, jnp.zeros_like(cic))
+        read = jnp.where(valid_variance, read, jnp.zeros_like(read))
+        excess = jnp.where(valid_variance, excess, jnp.ones_like(excess))
 
         def poisson_counts(rate, pixels):
             live_time, frames = plan._for_bands(
@@ -241,13 +652,11 @@ class AbstractDetector(eqx.Module):
                 rate.ndim,
                 rate,
                 pixels,
-                self.dark_current_e_per_pixel_s,
-                self.clock_induced_charge_e_per_pixel_frame,
+                dark,
+                cic,
             )
             pixels = jnp.asarray(pixels, dtype=live_time.dtype)
-            counts = (rate + pixels * self.dark_current_e_per_pixel_s) * live_time + (
-                pixels * self.clock_induced_charge_e_per_pixel_frame * frames
-            )
+            counts = (rate + pixels * dark) * live_time + (pixels * cic * frames)
             return counts
 
         total = rates.total()
@@ -265,143 +674,385 @@ class AbstractDetector(eqx.Module):
             shot_variance.ndim,
             shot_variance,
             variance_pixels,
-            self.excess_noise_factor_sq,
-            self.read_noise_e_rms,
+            excess,
+            read,
         )
         variance_pixels = jnp.asarray(variance_pixels, dtype=frames.dtype)
-        variance = self.excess_noise_factor_sq * shot_variance + (
-            variance_pixels * self.read_noise_e_rms**2 * frames
+        variance = excess * shot_variance + (variance_pixels * read**2 * frames)
+        mean = jnp.where(valid_charge, mean, mean.dtype.type(jnp.nan))
+        variance = jnp.where(
+            valid_charge & valid_variance, variance, variance.dtype.type(jnp.nan)
         )
+        if offset is not None:
+            mean = _offset_mean(mean, offset)
+            variance = jnp.broadcast_to(_align_band(variance, mean.ndim), mean.shape)
         if sum_bands:
             return jnp.sum(mean, axis=0), jnp.sum(variance, axis=0)
         return mean, variance
 
-    def log_prob(self, observed: ArrayLike, rates: Rates, plan: FramePlan) -> Array:
-        """Return the elementwise log density of an observed frame given electron rates.
-
-        ``observed`` is in electrons and broadcasts against the mean of
-        ``mean_and_variance(rates, plan)``; the result has the broadcast shape.
-        Nothing is masked or summed: the caller masks the pixels it uses and
-        sums their float64 log densities. Pixels and bands are independent,
-        as in ``mean_and_variance``, and every term is normalized, constants
-        included. The form is a static fact of the detector, ``photon_counting``,
-        so one form is traced and the density is continuous in every traced
-        hardware parameter.
-
-        * ``photon_counting`` true (always for ``IdealDetector``): the Poisson
-          pmf of the mean ``lambda``, ``y log(lambda) - lambda - log(y!)``. The
-          observation must be integer counts; a non-integer value is outside the
-          contract and is scored through ``gammaln`` without notice. A zero mean
-          gives ``-inf`` for ``y > 0`` and 0 for ``y = 0``, with a zero gradient
-          (a wall, not a penalty).
-        * Otherwise, for every read noise including zero: the Gaussian density
-          with the mean and variance of ``mean_and_variance``,
-          ``-(y - m)^2 / (2 v) - log(2 pi v) / 2``. This is the moment-matched
-          approximation of the Poisson plus gain plus read-noise draw (the first
-          two moments of ``draw`` are exact) and is not exact at low counts.
-          A zero variance gives 0 where ``y`` equals the mean and ``-inf``
-          elsewhere.
-
-        The total rate passes through ``floor_rate``, as in ``draw``: a negative
-        total within ``RATE_FLOOR_RTOL`` of the frame peak is scored as a rate
-        of zero, and a more negative one gives ``-inf`` in both forms, so a
-        sampler rejects such a proposal instead of stopping.
-
-        Args:
-            observed: Observed frame in electrons, broadcast against the mean.
-            rates: Band-integrated Rates in electron/s.
-            plan: Frame time and frame count per band.
-
-        Returns:
-            Log density of ``observed``, with the broadcast shape.
-
-        Raises:
-            ValueError: If the rates are not band-integrated electron rates.
-            PrecisionError: If float64 is unavailable.
-        """
-        _check_electrons(rates)
-        require_float64("Detector log density")
-        floored, bad = rates.floor()
-        mean, variance = self.mean_and_variance(floored, plan)
-        # A forward model may supply float32 moments to a float64 likelihood.
-        dtype = float_dtype()
-        mean, variance = mean.astype(dtype), variance.astype(dtype)
-        observed = jnp.asarray(observed, dtype=dtype)
-        if self.photon_counting:
-            # Safe values keep the gradient finite where the mean is zero.
-            positive = mean > 0
-            log_mean = jnp.log(jnp.where(positive, mean, 1.0))
-            count_term = jnp.where(
-                positive,
-                observed * log_mean,
-                jnp.where(observed == 0, 0.0, -jnp.inf),
-            )
-            density = count_term - mean - jsp.gammaln(observed + 1.0)
-            return jnp.where(bad | (mean < 0), -jnp.inf, density)
-        positive = variance > 0
-        safe_variance = jnp.where(positive, variance, 1.0)
-        gauss = -0.5 * (observed - mean) ** 2 / safe_variance - 0.5 * jnp.log(
-            2.0 * jnp.pi * safe_variance
-        )
-        density = jnp.where(positive, gauss, jnp.where(observed == mean, 0.0, -jnp.inf))
-        return jnp.where(bad, -jnp.inf, density)
-
-    def fisher_root(self, rates: Rates, plan: FramePlan) -> Array:
-        """Return a vector ``r`` whose Jacobian gives the Fisher information.
-
-        For parameters ``theta`` that enter through ``rates`` (or the plan),
-        ``J^T J`` with ``J = dr/dtheta`` is the expected information of
-        ``log_prob``, summed over independent pixels and bands. The root is in
-        the shape of the law's parts, not flattened, so a caller may mask pixels
-        before it flattens.
-
-        * ``photon_counting``: ``2 sqrt(mean)``, shape of the mean. The
-          information of a Poisson mean is ``dm^2 / m``. It is zero (and has zero
-          derivative, no NaN) where the mean is not positive, the wall of
-          ``log_prob``.
-        * Otherwise, the moment-matched Gaussian of ``log_prob``: the stack
-          ``(mean / sqrt(v0), ln(variance) / sqrt(2))`` with ``v0 =
-          stop_gradient(variance)``, shape ``(2, *mean.shape)``. Its information
-          is ``dm^2 / v + dv^2 / (2 v^2)``, covering the mean-dependent variance.
-          Both parts are zero where the variance is not positive.
-
-        A subclass that overrides ``log_prob`` has a different law and must
-        override this too; otherwise it raises ``NotImplementedError``.
-
-        Args:
-            rates: Band-integrated Rates in electron/s.
-            plan: Frame time and frame count per band.
-
-        Returns:
-            The root vector, in the shape of the law's parts described above.
-
-        Raises:
-            ValueError: If the rates are not band-integrated electron rates.
-            PrecisionError: If the process or the Fisher model lacks float64.
-        """
+    def _fisher_moments(self, rates, plan):
+        """Check legacy root inputs and preserve its closed-form-law guard."""
         cls = type(self)
-        if (
-            cls.log_prob is not AbstractDetector.log_prob
-            and cls.fisher_root is AbstractDetector.fisher_root
-        ):
+        if cls.log_prob is not AbstractDetector.log_prob:
             raise NotImplementedError(
                 f"{cls.__name__} overrides log_prob; its law has no closed-form "
                 "Fisher root here. Override fisher_root with the root of that law."
             )
         _check_electrons(rates)
         require_float64("Detector Fisher information", self, rates, plan)
-        mean, variance = self.mean_and_variance(rates, plan)
-        if self.photon_counting:
-            positive = mean > 0
-            root = 2.0 * jnp.sqrt(jnp.where(positive, mean, 1.0))
-            return jnp.where(positive, root, 0.0)
+        return self.mean_and_variance(rates, plan)
+
+    def _draw_rates(self, rates, offset):
+        """Floor raw per-pixel rates for samplers that use the moment path."""
+        return Rates(
+            rates.bands,
+            "electron",
+            planet=_draw_rate(rates, offset),
+            status=rates.status,
+        )
+
+
+class _PoissonDetector(_FrameDetector):
+    """Poisson count law shared by ideal and dark-current detectors.
+
+    Attributes:
+        observable: Integrated electron count.
+        law: Exact Poisson law.
+    """
+
+    observable: ClassVar[str] = "electron"
+    law: ClassVar[Literal["exact"]] = "exact"
+
+    def __check_init__(self):
+        """Reject noise terms outside the Poisson law."""
+        require_range("read_noise_e_rms", self.read_noise_e_rms, 0.0, 0.0)
+        require_range("excess_noise_factor_sq", self.excess_noise_factor_sq, 1.0, 1.0)
+
+    def _check_observed(self, observed, valid, plan):
+        """Check raw electron count values, which have no frame-count ceiling."""
+        if not np.all(~valid | ((observed >= 0) & (observed == np.floor(observed)))):
+            raise ValueError("observed electrons must be nonnegative integer counts")
+
+    def _pixel_score(self, observation, rates, observed, offset):
+        """Score the Poisson mass on the lattice translated by the pedestal."""
+        intensity, _ = self.mean_and_variance(rates, observation.plan)
+        intensity = intensity.astype(observed.dtype)
+        count = observed - offset
+        # Subtracting a nonintegral pedestal can lose an ulp at an integer.
+        nearest = jnp.rint(count)
+        on_lattice = (observed == nearest + offset) & (nearest >= 0.0)
+        bad = ~jnp.isfinite(intensity) | (intensity < 0)
+        positive = (intensity > 0) & ~bad
+        safe = jnp.where(positive, intensity, 1.0)
+        count = jnp.where(on_lattice, nearest, 0.0)
+        interior = count * jnp.log(safe) - safe - jsp.gammaln(count + 1.0)
+        boundary = jnp.where(nearest == 0, -jnp.where(bad, 0.0, intensity), -jnp.inf)
+        return jnp.where(
+            on_lattice, jnp.where(positive, interior, boundary), -jnp.inf
+        ), _rate_status(bad)
+
+    def information(self, observation, rates, *, offset=None) -> AbstractInformation:
+        """Return Poisson information on rate tangents at a fixed pedestal.
+
+        A translation moves the support of the mass function, so this
+        information applies with the electronic offset held fixed. At a
+        zero intensity the operator's status sets INFEASIBLE_RATE.
+
+        Args:
+            observation: Bound exposure.
+            rates: Band-integrated Rates in electron/s per pixel.
+            offset: Fixed pedestal in electrons.
+
+        Returns:
+            Local Fisher factor of the Poisson intensity.
+        """
+        rates, observed, _, bits, active_rate = self._scoring_inputs(
+            observation, rates, offset
+        )
+        intensity, _ = self.mean_and_variance(rates, observation.plan)
+        intensity = intensity.astype(observed.dtype)
+        bad = bits | _rate_status((intensity <= 0) | ~jnp.isfinite(intensity))
+        status = rates.status | jnp.bitwise_or.reduce(
+            jnp.where(observation.valid, bad, 0), axis=None
+        )
+        use = observation.valid & (status == 0)
+        live_time, _ = observation.plan._for_bands(
+            rates.bands, intensity.ndim, intensity
+        )
+        rate_weight = jnp.where(
+            use & active_rate, live_time / jnp.sqrt(jnp.where(use, intensity, 1.0)), 0.0
+        )
+        return _DiagonalInformation(rate_weight, None, None, status)
+
+    def fisher_root(self, rates: Rates, plan: FramePlan) -> Array:
+        """Return the legacy Poisson Fisher root 2 sqrt(mean).
+
+        Args:
+            rates: Band-integrated Rates in electron/s.
+            plan: Frame time and frame count per band.
+
+        Returns:
+            Pixel roots, zero at nonpositive means.
+        """
+        mean, _ = self._fisher_moments(rates, plan)
+        positive = mean > 0
+        root = 2.0 * jnp.sqrt(jnp.where(positive, mean, 1.0))
+        return jnp.where(positive, root, 0.0)
+
+
+class _GaussianDetector(_FrameDetector):
+    """Independent Gaussian scoring shared by modeled and delivered laws.
+
+    Attributes:
+        observable: Integrated electrons for the modeled frame law.
+    """
+
+    observable: ClassVar[str] = "electron"
+
+    def _gaussian_moments(self, observation, rates, observed, offset):
+        """Get the scoring mean, safe variance and a variance/mean wall."""
+        mean, variance = self.mean_and_variance(
+            rates, observation.plan, variance=observation.variance
+        )
+        mean = mean.astype(observed.dtype) + offset
+        variance = variance.astype(observed.dtype)
+        bad = ~jnp.isfinite(mean) | ~jnp.isfinite(variance) | (variance <= 0)
+        return (
+            jnp.where(bad, 0.0, mean),
+            jnp.where(bad, 1.0, variance),
+            _rate_status(bad),
+        )
+
+    def _pixel_score(self, observation, rates, observed, offset):
+        """Score normalized Gaussian terms using safe operands at walls."""
+        mean, variance, status = self._gaussian_moments(
+            observation, rates, observed, offset
+        )
+        term = -0.5 * (observed - mean) ** 2 / variance - 0.5 * jnp.log(
+            2.0 * jnp.pi * variance
+        )
+        return term, status
+
+    def information(self, observation, rates, *, offset=None) -> AbstractInformation:
+        """Return information including the covariance derivative of the law.
+
+        Args:
+            observation: Bound exposure.
+            rates: Band-integrated Rates in electron/s per pixel.
+            offset: Base electronic term in the observable unit.
+
+        Returns:
+            A factor on rate and offset tangents at the fixed base.
+        """
+        prepared, observed, offset, rate_status, active_rate = self._scoring_inputs(
+            observation, rates, offset
+        )
+
+        def moments(rate):
+            inputs = eqx.tree_at(lambda record: record.planet, prepared, rate)
+            return self.mean_and_variance(
+                inputs, observation.plan, variance=observation.variance
+            )
+
+        (mean, variance), (d_mean, d_variance) = jax.jvp(
+            moments, (prepared.planet,), (jnp.ones_like(prepared.planet),)
+        )
+        mean = mean.astype(observed.dtype) + offset
+        variance = variance.astype(observed.dtype)
+        bad = ~jnp.isfinite(mean) | ~jnp.isfinite(variance) | (variance <= 0)
+        bits = rate_status | _rate_status(bad)
+        status = rates.status | jnp.bitwise_or.reduce(
+            jnp.where(observation.valid, bits, 0), axis=None
+        )
+        use = observation.valid & (status == 0)
+        safe_variance = jnp.where(use, variance, 1.0)
+        inverse_sigma = jnp.where(use, jax.lax.rsqrt(safe_variance), 0.0)
+        use_rate = use & active_rate
+        variance_rate = None
+        if observation.variance_source == "model":
+            variance_rate = jnp.where(
+                use_rate, d_variance / (jnp.sqrt(2.0) * safe_variance), 0.0
+            )
+        return _DiagonalInformation(
+            jnp.where(use_rate, d_mean * inverse_sigma, 0.0),
+            inverse_sigma,
+            variance_rate,
+            status,
+        )
+
+    def whiten(self, observation, residual, rates, *, offset=None) -> Array:
+        """Divide the valid residual by the standard deviation at this base.
+
+        Args:
+            observation: Bound exposure.
+            residual: Residual in the observable unit.
+            rates: Band-integrated Rates in electron/s per pixel.
+            offset: Base electronic term in the observable unit.
+
+        Returns:
+            Dimensionless residual with zeros at masked pixels.
+        """
+        prepared, observed, offset, rate_status, _ = self._scoring_inputs(
+            observation, rates, offset
+        )
+        _, variance, law_status = self._gaussian_moments(
+            observation, prepared, observed, offset
+        )
+        use = observation.valid & ((rate_status | law_status | rates.status) == 0)
+        return jnp.where(use, residual, 0.0) / jnp.sqrt(variance)
+
+    def fisher_root(self, rates: Rates, plan: FramePlan) -> Array:
+        """Return the legacy Gaussian root with mean and variance components.
+
+        Args:
+            rates: Band-integrated Rates in electron/s.
+            plan: Frame time and frame count per band.
+
+        Returns:
+            Stacked root components, zero at nonpositive variances.
+        """
+        mean, variance = self._fisher_moments(rates, plan)
         positive = variance > 0
         safe_variance = jnp.where(positive, variance, 1.0)
         mean_part = mean / jnp.sqrt(jax.lax.stop_gradient(safe_variance))
         variance_part = jnp.log(safe_variance) / jnp.sqrt(2.0)
         return jnp.where(positive, jnp.stack([mean_part, variance_part]), 0.0)
 
-    def draw(self, key: Array, rates: Rates, plan: FramePlan) -> Array:
+    def _draw_gaussian(self, key, rates, plan, offset, variance):
+        """Draw from the independent Gaussian moments."""
+        mean, variance = self.mean_and_variance(
+            self._draw_rates(rates, offset), plan, offset=offset, variance=variance
+        )
+        return mean + jnp.sqrt(variance) * jax.random.normal(
+            key, shape=mean.shape, dtype=variance.dtype
+        )
+
+
+@final
+class IdealDetector(_PoissonDetector):
+    """QE-one detector with no dark, CIC, read, or excess noise."""
+
+    def __init__(
+        self,
+        *,
+        pixel_scale_arcsec: float,
+        shape: tuple[int, int],
+        survival_fraction: ArrayLike = 1.0,
+        read_time_s: ArrayLike = 0.0,
+        overlaps_read: bool = False,
+        registration_mas: ArrayLike | None = None,
+    ):
+        """Create ideal hardware; survival and read overhead remain configurable.
+
+        Args:
+            pixel_scale_arcsec: Detector pixel size in arcsec.
+            shape: Detector pixel shape (ny, nx).
+            survival_fraction: Fraction of photons surviving the detector window.
+            read_time_s: Seconds spent reading a frame.
+            overlaps_read: Whether collection continues during the read.
+            registration_mas: Optional (x, y) displacement of the image on the
+                detector in mas, (columns, rows), positive toward increasing
+                pixel index.
+        """
+        super().__init__(
+            pixel_scale_arcsec=pixel_scale_arcsec,
+            shape=shape,
+            qe=None,
+            survival_fraction=survival_fraction,
+            read_time_s=read_time_s,
+            overlaps_read=overlaps_read,
+            registration_mas=registration_mas,
+        )
+
+    def spectral_breaks_nm(self) -> np.ndarray:
+        """Unit QE has no wavelength breaks.
+
+        Returns:
+            An empty array.
+        """
+        return np.empty(0)
+
+    def quantum_efficiency(self, wavelength_nm: ArrayLike) -> Array:
+        """Return ones with the input wavelength shape.
+
+        Args:
+            wavelength_nm: Wavelengths in nm.
+
+        Returns:
+            Ones, shaped like ``wavelength_nm``.
+        """
+        wavelength_nm = jnp.asarray(wavelength_nm)
+        return jnp.ones_like(wavelength_nm, dtype=jnp.result_type(wavelength_nm, 1.0))
+
+    def draw(
+        self, key: Array, rates: Rates, plan: FramePlan, *, offset=None, variance=None
+    ) -> Array:
+        """Draw only Poisson source electrons of shape ``(W, *spatial)``.
+
+        The total rate is floored as in ``AbstractDetector.draw``, and a total
+        below the floor raises.
+
+        Args:
+            key: JAX PRNG key.
+            rates: Per-pixel Rates in electron/s.
+            plan: Frame time and frame count per band.
+            offset: Electronic pedestal in electrons.
+            variance: Reserved for laws using delivered variance.
+
+        Returns:
+            Poisson electron counts, shape ``(W, *spatial)``.
+        """
+        if variance is not None:
+            raise ValueError("variance is supplied by this detector's model")
+        rate = _draw_rate(rates, offset)
+        live_time, _ = plan._for_bands(rates.bands, rate.ndim, rate)
+        return _offset_mean(jax.random.poisson(key, rate * live_time), offset)
+
+    def __repr__(self) -> str:
+        """Summarize detector geometry and ideal yield.
+
+        Returns:
+            One-line summary string.
+        """
+        ny, nx = self.shape
+        return (
+            f"IdealDetector({ny}x{nx} @ {self.pixel_scale_arcsec:.3g} arcsec/px, "
+            f"QE=1.00, survival={self.survival_fraction:.3g})"
+        )
+
+
+class Detector(_GaussianDetector):
+    """Analog Poisson, gamma gain and Gaussian read noise.
+
+    The Gaussian score matches the analog draw's first two moments. At
+    low occupancy the analog draw can differ markedly from a Gaussian.
+    For example, at a mean of two electrons and zero read noise, the draw
+    has an atom at zero with probability exp(-2).
+
+    Empirical variance of the rate score divided by model information, from
+    131,072 independent draws per cell in one 1 s frame. Columns give source
+    electrons per pixel. The base setup uses 0.2 dark electrons/s, 0.3 CIC
+    electrons/frame, 1.5 electrons rms read noise and F squared of 1.4.
+
+    ==============  ======  ======  ======
+    Noise setting     0.01       1     100
+    ==============  ======  ======  ======
+    Base             1.200   1.254   1.016
+    Zero dark        1.171   1.244   1.016
+    Zero CIC         1.126   1.257   1.009
+    No read noise    3.984   2.143   1.016
+    F squared = 1    1.062   1.097   1.012
+    ==============  ======  ======  ======
+
+    Attributes:
+        law: Gaussian approximation matched to the analog moments.
+    """
+
+    law: ClassVar[Literal["moment_matched"]] = "moment_matched"
+
+    def draw(
+        self, key: Array, rates: Rates, plan: FramePlan, *, offset=None, variance=None
+    ) -> Array:
         """Sample independent pixels/bands, shape ``(W, *spatial)``, n_pix=1.
 
         A (W,) plan field must match the leading axis of the rates.
@@ -427,11 +1078,15 @@ class AbstractDetector(eqx.Module):
             key: JAX PRNG key.
             rates: Per-pixel Rates in electron/s.
             plan: Frame time and frame count per band.
+            offset: Electronic pedestal in electrons.
+            variance: Reserved for laws using delivered variance.
 
         Returns:
             Sampled electron counts, shape ``(W, *spatial)``.
         """
-        rate = _per_pixel_rate(rates)
+        if variance is not None:
+            raise ValueError("variance is supplied by this detector's model")
+        rate = _draw_rate(rates, offset)
         live_time, frames = plan._for_bands(
             rates.bands,
             rate.ndim,
@@ -469,209 +1124,7 @@ class AbstractDetector(eqx.Module):
             * jnp.sqrt(frames)
             * jax.random.normal(key_read, shape=source.shape, dtype=source_mean.dtype)
         )
-        return signal + read
-
-
-@final
-class IdealDetector(AbstractDetector):
-    """QE-one detector with no dark, CIC, read, or excess noise."""
-
-    def __init__(
-        self,
-        *,
-        pixel_scale_arcsec: float,
-        shape: tuple[int, int],
-        survival_fraction: ArrayLike = 1.0,
-        read_time_s: ArrayLike = 0.0,
-        overlaps_read: bool = False,
-        registration_mas: ArrayLike | None = None,
-    ):
-        """Create ideal hardware; survival and read overhead remain configurable.
-
-        Args:
-            pixel_scale_arcsec: Detector pixel size in arcsec.
-            shape: Detector pixel shape (ny, nx).
-            survival_fraction: Fraction of photons surviving the detector window.
-            read_time_s: Seconds spent reading a frame.
-            overlaps_read: Whether collection continues during the read.
-            registration_mas: Optional (x, y) displacement of the image on the
-                detector in mas, (columns, rows), positive toward increasing
-                pixel index.
-        """
-        super().__init__(
-            pixel_scale_arcsec=pixel_scale_arcsec,
-            shape=shape,
-            survival_fraction=survival_fraction,
-            read_time_s=read_time_s,
-            overlaps_read=overlaps_read,
-            photon_counting=True,
-            registration_mas=registration_mas,
-        )
-
-    def spectral_breaks_nm(self) -> np.ndarray:
-        """Unit QE has no wavelength breaks.
-
-        Returns:
-            An empty array.
-        """
-        return np.empty(0)
-
-    def quantum_efficiency(self, wavelength_nm: ArrayLike) -> Array:
-        """Return ones with the input wavelength shape.
-
-        Args:
-            wavelength_nm: Wavelengths in nm.
-
-        Returns:
-            Ones, shaped like ``wavelength_nm``.
-        """
-        wavelength_nm = jnp.asarray(wavelength_nm)
-        return jnp.ones_like(wavelength_nm, dtype=jnp.result_type(wavelength_nm, 1.0))
-
-    def draw(self, key: Array, rates: Rates, plan: FramePlan) -> Array:
-        """Draw only Poisson source electrons of shape ``(W, *spatial)``.
-
-        The total rate is floored as in ``AbstractDetector.draw``, and a total
-        below the floor raises.
-
-        Args:
-            key: JAX PRNG key.
-            rates: Per-pixel Rates in electron/s.
-            plan: Frame time and frame count per band.
-
-        Returns:
-            Poisson electron counts, shape ``(W, *spatial)``.
-        """
-        rate = _per_pixel_rate(rates)
-        live_time, _ = plan._for_bands(rates.bands, rate.ndim, rate)
-        return jax.random.poisson(key, rate * live_time)
-
-    def __repr__(self) -> str:
-        """Summarize detector geometry and ideal yield.
-
-        Returns:
-            One-line summary string.
-        """
-        ny, nx = self.shape
-        return (
-            f"IdealDetector({ny}x{nx} @ {self.pixel_scale_arcsec:.3g} arcsec/px, "
-            f"QE=1.00, survival={self.survival_fraction:.3g})"
-        )
-
-
-@final
-class Detector(AbstractDetector):
-    """Constant or tabulated QE with Poisson, gamma gain, and Gaussian noise."""
-
-    _qe: Array
-    _qe_knots: Knots | None = eqx.field(static=True)
-    _qe_values: Array | None
-
-    def __init__(
-        self,
-        *,
-        pixel_scale_arcsec: float,
-        shape: tuple[int, int],
-        qe: ArrayLike = 1.0,
-        qe_curve: tuple[ArrayLike, ArrayLike] | None = None,
-        survival_fraction: ArrayLike = 1.0,
-        dark_current_e_per_pixel_s: ArrayLike = 0.0,
-        clock_induced_charge_e_per_pixel_frame: ArrayLike = 0.0,
-        read_noise_e_rms: ArrayLike = 0.0,
-        excess_noise_factor_sq: ArrayLike = 1.0,
-        read_time_s: ArrayLike = 0.0,
-        overlaps_read: bool = False,
-        photon_counting: bool = False,
-        registration_mas: ArrayLike | None = None,
-    ):
-        """Create hardware with constant ``qe`` or a measured ``qe_curve``.
-
-        ``qe_curve=(wavelengths_nm, efficiencies)`` overrides ``qe``.
-        Interpolation is linear and QE is zero outside the measured range.
-        Concrete QE and survival outside [0, 1] raise at construction;
-        traced values must satisfy the same contract.
-
-        Args:
-            pixel_scale_arcsec: Detector pixel size in arcsec.
-            shape: Detector pixel shape (ny, nx).
-            qe: Constant quantum efficiency in [0, 1].
-            qe_curve: Measured QE as (wavelengths in nm, efficiencies), overriding
-                ``qe``.
-            survival_fraction: Fraction of photons surviving the detector window.
-            dark_current_e_per_pixel_s: Dark current in electrons per pixel per second.
-            clock_induced_charge_e_per_pixel_frame: Clock-induced charge in electrons
-                per pixel per frame.
-            read_noise_e_rms: Read noise in electrons rms per pixel per frame.
-            excess_noise_factor_sq: Variance multiplier F2 of the gain, at least one.
-            read_time_s: Seconds spent reading a frame.
-            overlaps_read: Whether collection continues during the read.
-            photon_counting: Whether ``log_prob`` takes the Poisson form; requires
-                zero read noise and F2 of one.
-            registration_mas: Optional (x, y) displacement of the image on the
-                detector in mas, (columns, rows), positive toward increasing
-                pixel index.
-        """
-        self._qe = as_float_leaf(qe)
-        if qe_curve is None:
-            self._qe_knots, self._qe_values = None, None
-        else:
-            wavelengths_nm, efficiencies = qe_curve
-            self._qe_knots = as_knots(wavelengths_nm)
-            self._qe_values = as_float_leaf(efficiencies)
-        super().__init__(
-            pixel_scale_arcsec=pixel_scale_arcsec,
-            shape=shape,
-            survival_fraction=survival_fraction,
-            dark_current_e_per_pixel_s=dark_current_e_per_pixel_s,
-            clock_induced_charge_e_per_pixel_frame=clock_induced_charge_e_per_pixel_frame,
-            read_noise_e_rms=read_noise_e_rms,
-            excess_noise_factor_sq=excess_noise_factor_sq,
-            read_time_s=read_time_s,
-            overlaps_read=overlaps_read,
-            photon_counting=photon_counting,
-            registration_mas=registration_mas,
-        )
-
-    def __check_init__(self):
-        """Validate concrete QE values and measured wavelength samples."""
-        require_range("QE", self._qe, 0.0, 1.0)
-        if self._qe.ndim != 0:
-            raise ValueError("constant QE must be scalar")
-        if self._qe_knots is not None:
-            qe = self._qe_values
-            if qe.shape != (len(self._qe_knots),):
-                raise ValueError(
-                    "QE curve requires matching 1D arrays with >=2 samples"
-                )
-            require_range("QE", qe, 0.0, 1.0)
-
-    def quantum_efficiency(self, wavelength_nm: ArrayLike) -> Array:
-        """Return constant or linearly interpolated QE at every input wavelength.
-
-        Args:
-            wavelength_nm: Wavelengths in nm.
-
-        Returns:
-            Quantum efficiency in [0, 1], shaped like ``wavelength_nm``.
-        """
-        if self._qe_knots is None:
-            return jnp.broadcast_to(self._qe, jnp.asarray(wavelength_nm).shape)
-        return interp_linear(
-            wavelength_nm, self._qe_knots, self._qe_values, left=0, right=0
-        )
-
-    def spectral_breaks_nm(self) -> np.ndarray:
-        """Tabulated QE wavelengths [nm]; empty for a constant QE.
-
-        The linear interpolant has a kink at every table point, and the zero
-        extension outside the table has a jump at both ends.
-
-        Returns:
-            Tabulated QE wavelengths in nm, or an empty array for a constant QE.
-        """
-        if self._qe_knots is None:
-            return np.empty(0)
-        return self._qe_knots.nm
+        return _offset_mean(signal + read, offset)
 
     def __repr__(self) -> str:
         """Summarize geometry, yield, and noise parameters.
@@ -680,7 +1133,8 @@ class Detector(AbstractDetector):
             One-line summary string.
         """
         ny, nx = self.shape
-        qe_str = "spectral" if self._qe_knots is not None else f"{self._qe:.2f}"
+        qe = 1.0 if self._qe is None else self._qe
+        qe_str = "spectral" if self._qe_knots is not None else f"{qe:.2f}"
         return (
             f"Detector({ny}x{nx} @ {self.pixel_scale_arcsec:.3g} arcsec/px, "
             f"QE={qe_str}, survival={self.survival_fraction:.3g}, "
@@ -689,3 +1143,491 @@ class Detector(AbstractDetector):
             f"CIC={self.clock_induced_charge_e_per_pixel_frame:.2g} e-/frame, "
             f"F2={self.excess_noise_factor_sq:.3g})"
         )
+
+
+@final
+class PoissonDetector(_PoissonDetector):
+    """Poisson electron counts with independent dark current and CIC."""
+
+    def draw(
+        self, key: Array, rates: Rates, plan: FramePlan, *, offset=None, variance=None
+    ) -> Array:
+        """Sample Poisson counts with a translated pedestal.
+
+        Args:
+            key: JAX PRNG key.
+            rates: Per-pixel Rates in electron/s.
+            plan: Frame time and frame count per band.
+            offset: Electronic pedestal in electrons.
+            variance: Reserved for laws using delivered variance.
+
+        Returns:
+            Sampled band image in electrons.
+        """
+        mean, _ = self.mean_and_variance(
+            self._draw_rates(rates, offset), plan, variance=variance
+        )
+        return _offset_mean(jax.random.poisson(key, mean), offset)
+
+
+@final
+class GaussianDetector(_GaussianDetector):
+    """Independent Gaussian draw with the analog detector's count moments.
+
+    Empirical variance of the rate score divided by model information, from
+    131,072 independent draws per cell in one 1 s frame. Columns give source
+    electrons per pixel. The base setup uses 0.2 dark electrons/s, 0.3 CIC
+    electrons/frame, 1.5 electrons rms read noise and F squared of 1.4.
+
+    ==============  ======  ======  ======
+    Noise setting     0.01       1     100
+    ==============  ======  ======  ======
+    Base             0.997   1.004   0.997
+    Zero dark        1.000   1.005   0.999
+    Zero CIC         0.993   1.000   0.994
+    No read noise    1.011   0.997   1.006
+    F squared = 1    0.996   0.983   1.003
+    ==============  ======  ======  ======
+
+    Attributes:
+        law: Exact for the Gaussian draw.
+    """
+
+    law: ClassVar[Literal["exact"]] = "exact"
+
+    def draw(
+        self, key: Array, rates: Rates, plan: FramePlan, *, offset=None, variance=None
+    ) -> Array:
+        """Sample the same Gaussian law used for scoring.
+
+        Args:
+            key: JAX PRNG key.
+            rates: Per-pixel Rates in electron/s.
+            plan: Frame time and frame count per band.
+            offset: Electronic pedestal in electrons.
+            variance: Reserved for laws using delivered variance.
+
+        Returns:
+            Sampled band image in electrons.
+        """
+        return self._draw_gaussian(key, rates, plan, offset, variance)
+
+
+@final
+class DeliveredVarianceDetector(_GaussianDetector):
+    """Independent Gaussian conditional on a supplied variance plane.
+
+    Conditioning treats the variance as fixed. This is an approximation
+    when the pipeline estimates the variance from the measured counts.
+
+    Attributes:
+        observable: Static choice of electron/s (default) or electron.
+        law: Exact for the draw conditional on delivered variance.
+        variance_sources: Only delivered variance is accepted.
+        aperture_reducible: The likelihood needs a pixel variance plane.
+    """
+
+    observable: str = eqx.field(default="electron/s", static=True)
+    law: ClassVar[Literal["exact"]] = "exact"
+    variance_sources: ClassVar[tuple[str, ...]] = ("delivered",)
+    aperture_reducible: ClassVar[bool] = False
+
+    def __init__(
+        self,
+        *,
+        pixel_scale_arcsec: float,
+        shape: tuple[int, int],
+        observable: str = "electron/s",
+        qe: ArrayLike = 1.0,
+        qe_curve: tuple[ArrayLike, ArrayLike] | None = None,
+        survival_fraction: ArrayLike = 1.0,
+        read_time_s: ArrayLike = 0.0,
+        overlaps_read: bool = False,
+        registration_mas: ArrayLike | None = None,
+    ):
+        """Set the observable and photon conversion for delivered data.
+
+        Args:
+            pixel_scale_arcsec: Detector pixel size in arcsec.
+            shape: Detector pixel shape (ny, nx).
+            observable: Quantity represented by the data and its variance.
+            qe: Constant quantum efficiency.
+            qe_curve: Optional measured wavelengths and quantum efficiencies.
+            survival_fraction: Transmission of the detector window.
+            read_time_s: Seconds spent reading a frame.
+            overlaps_read: Whether collection continues during the read.
+            registration_mas: Optional (x, y) image displacement in mas.
+        """
+        self.observable = observable
+        super().__init__(
+            pixel_scale_arcsec=pixel_scale_arcsec,
+            shape=shape,
+            qe=qe,
+            qe_curve=qe_curve,
+            survival_fraction=survival_fraction,
+            read_time_s=read_time_s,
+            overlaps_read=overlaps_read,
+            registration_mas=registration_mas,
+        )
+
+    def __check_init__(self):
+        """Restrict observables to units derived from electron rates."""
+        if self.observable not in ("electron/s", "electron"):
+            raise ValueError("observable must be 'electron/s' or 'electron'")
+
+    def mean_and_variance(
+        self,
+        rates: Rates,
+        plan: FramePlan,
+        *,
+        offset=None,
+        variance=None,
+        sum_bands: bool = False,
+    ) -> tuple[Array, Array]:
+        """Use either the rate or integrated counts and the supplied variance.
+
+        Args:
+            rates: Band-integrated Rates in electron/s per pixel.
+            plan: Frame integration plan.
+            offset: Electronic pedestal in the observable unit.
+            variance: Delivered variance in the squared observable unit.
+            sum_bands: Whether to sum independent band moments along axis zero.
+
+        Returns:
+            Model mean and supplied variance.
+
+        Raises:
+            ValueError: If variance or band-integrated electron rates are missing.
+        """
+        _check_electrons(rates)
+        if variance is None:
+            raise ValueError("DeliveredVarianceDetector requires variance")
+        mean = rates.total()
+        if self.observable == "electron":
+            live_time, _ = plan._for_bands(rates.bands, mean.ndim, mean)
+            mean = mean * live_time
+        variance = jnp.asarray(variance)
+        ndim = max(mean.ndim, 3 if variance.ndim == 2 else variance.ndim)
+        mean = _offset_mean(_align_band(mean, ndim), offset)
+        ndim = max(mean.ndim, ndim)
+        mean, variance = jnp.broadcast_arrays(mean, _align_band(variance, ndim))
+        if sum_bands:
+            return jnp.sum(mean, axis=0), jnp.sum(variance, axis=0)
+        return mean, variance
+
+    def draw(
+        self, key: Array, rates: Rates, plan: FramePlan, *, offset=None, variance=None
+    ) -> Array:
+        """Sample the Gaussian law conditional on the delivered variance.
+
+        Args:
+            key: JAX PRNG key.
+            rates: Per-pixel Rates in electron/s.
+            plan: Frame integration plan.
+            offset: Electronic pedestal in the observable unit.
+            variance: Delivered variance in the squared observable unit.
+
+        Returns:
+            Sampled band image in the observable unit.
+        """
+        return self._draw_gaussian(key, rates, plan, offset, variance)
+
+
+@final
+class EMCCDDetector(_FrameDetector):
+    """Count frames whose amplified charge plus read noise exceeds a threshold.
+
+    Frames are independent with identical illumination. Rates must be constant
+    over the frames of one Observation. Bind each constant segment separately
+    for time-varying illumination. Input electrons are Poisson with mean
+    (rate + dark) * frame_time + CIC, with CIC referred to the register input.
+    An ideal high-gain register produces Gamma(n, scale=em_gain) output for
+    n electrons and exactly zero for an empty register. Independent Gaussian
+    output read noise precedes strict thresholding. The model excludes charge
+    generated partway through the multiplication register. See Basden, Haniff
+    and Mackay (2003) and Hirsch et al. (2013).
+
+    The default float64 rule covers 0.01 to 2 input electrons per frame,
+    thresholds from 0 to 50 gains and read noise from 0 to 1 gain rms. Other
+    settings are accepted when the probability and rate-derivative bounds
+    meet accuracy. These include the remaining Poisson tail, Gaussian read
+    tails, Gauss-Legendre remainder and floating-point summation allowance.
+    HEAD_ACCURACY marks an unresolved probability or rate derivative.
+    A deterministic count has a point mass and undefined Fisher information.
+    An electronic pedestal translates the count lattice and is held fixed
+    for information.
+
+    Attributes:
+        observable: Number of frames counted at each pixel.
+        law: Exact binomial within the probability accuracy domain.
+        aperture_reducible: Thresholding acts on each pixel before summation.
+        em_gain: Mean output electrons per input electron.
+        threshold_e: Strict count threshold in output electrons.
+        accuracy: Static relative error budget for both frame probabilities.
+        max_electrons: Last input electron count retained explicitly.
+        quadrature_order: Static Gauss-Legendre order on each read-noise panel.
+    """
+
+    observable: ClassVar[str] = "counted frame"
+    law: ClassVar[Literal["exact"]] = "exact"
+    aperture_reducible: ClassVar[bool] = False
+    em_gain: Array
+    threshold_e: Array
+    accuracy: float = eqx.field(static=True)
+    max_electrons: int = eqx.field(static=True)
+    quadrature_order: int = eqx.field(static=True)
+
+    def __init__(
+        self,
+        *,
+        pixel_scale_arcsec,
+        shape,
+        em_gain=1000.0,
+        threshold_e=100.0,
+        accuracy=1e-9,
+        max_electrons=64,
+        quadrature_order=48,
+        **hardware,
+    ):
+        """Set the register properties and the numerical accuracy domain.
+
+        Args:
+            pixel_scale_arcsec: Pixel size in arcsec.
+            shape: Pixel dimensions (ny, nx).
+            em_gain: Positive register multiplication gain.
+            threshold_e: Count threshold in output electrons.
+            accuracy: Relative budget for the hit and miss probabilities.
+            max_electrons: Positive integer cutoff of the Poisson mixture.
+            quadrature_order: Positive integer order of the read integral.
+            **hardware: Frame detector QE, registration, timing, dark current,
+                input CIC and output read noise settings.
+        """
+        super().__init__(
+            pixel_scale_arcsec=pixel_scale_arcsec,
+            shape=shape,
+            excess_noise_factor_sq=2.0,
+            **hardware,
+        )
+        self.em_gain = as_float_leaf(em_gain)
+        self.threshold_e = as_float_leaf(threshold_e)
+        require_range("em_gain", self.em_gain, 0.0, open_low=True)
+        require_range("threshold_e", self.threshold_e)
+        require_range("accuracy", accuracy, 0.0, 1.0, open_low=True, open_high=True)
+        for name, value in (
+            ("max_electrons", max_electrons),
+            ("quadrature_order", quadrature_order),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, np.integer))
+                or value < 1
+            ):
+                raise ValueError(f"{name} must be a positive integer")
+        self.accuracy = float(accuracy)
+        self.max_electrons = int(max_electrons)
+        self.quadrature_order = int(quadrature_order)
+
+    def count_log_probabilities(self, lam):
+        """Compute log hit and miss probabilities for a single frame per pixel.
+
+        Args:
+            lam: Expected input electrons per frame, including dark and CIC.
+
+        Returns:
+            Log hit probability, log miss probability and an accuracy-failure
+            mask, broadcast to the common pixel shape.
+        """
+        require_float64("EMCCD probability")
+        dtype = float_dtype()
+        lam = jnp.asarray(lam, dtype=dtype)
+        gain = self.em_gain.astype(dtype)
+        noise = self.read_noise_e_rms.astype(dtype)
+        threshold = self.threshold_e.astype(dtype)
+        hardware_ok = (
+            jnp.isfinite(gain)
+            & (gain > 0)
+            & jnp.isfinite(noise)
+            & (noise >= 0)
+            & jnp.isfinite(threshold)
+        )
+        ok = jnp.isfinite(lam) & (lam >= 0)
+        gain = jnp.where(hardware_ok, gain, 1.0)
+        log_p, log_q, failed = count_logs(
+            jnp.where(ok, lam, 0.0),
+            jnp.where(hardware_ok, threshold, 0.0) / gain,
+            jnp.where(hardware_ok, noise, 0.0) / gain,
+            self.max_electrons,
+            self.quadrature_order,
+            self.accuracy,
+        )
+        return log_p, log_q, failed | ~ok | ~hardware_ok
+
+    def _frame_input(self, rates, plan, *, sampling=False, offset=None):
+        """Apply dark current during collection and input CIC once per frame."""
+        _check_electrons(rates)
+        require_float64("EMCCD count law")
+        if rates.n_pix is not None or rates.variance is not None:
+            raise ValueError("EMCCD thresholding requires per-pixel rates")
+        rates = jax.tree.map(
+            lambda x: x.astype(float_dtype()) if eqx.is_inexact_array(x) else x, rates
+        )
+        rate = _draw_rate(rates, offset) if sampling else rates.total()
+        _, frames = plan._for_bands(rates.bands, rate.ndim, rate)
+        time = _align_band(plan.frame_time_s.astype(rate.dtype), rate.ndim)
+        lam = (
+            rate + self.dark_current_e_per_pixel_s
+        ) * time + self.clock_induced_charge_e_per_pixel_frame
+        return lam, time, frames
+
+    def _pixel_score(self, observation, rates, observed, offset):
+        """Score the binomial count on its translated finite support."""
+        lam, _, frames = self._frame_input(rates, observation.plan)
+        log_p, log_q, failed = self.count_log_probabilities(lam)
+        count = jnp.rint(observed - offset)
+        support = (observed == count + offset) & (count >= 0) & (count <= frames)
+        count = jnp.where(support, count, 0.0)
+        misses = frames - count
+        # C(N, k) = 1 / [r B(r, N-r+1)], r=min(k,N-k). This avoids
+        # differencing two large log factorials for nearly saturated pixels.
+        r = jnp.minimum(count, misses)
+        safe_r = jnp.where(r > 0, r, 1.0)
+        # Log factorials are accurate at modest frame counts. Use log beta
+        # at long exposures, where subtracting them can lose the whole mass
+        # of a small number of missed frames.
+        log_choose = jnp.where(
+            frames < 4096,
+            jsp.gammaln(frames + 1) - jsp.gammaln(count + 1) - jsp.gammaln(misses + 1),
+            -jnp.log(safe_r) - jsp.betaln(safe_r, jnp.maximum(count, misses) + 1),
+        )
+        log_choose = jnp.where(
+            r == 0, 0.0, jnp.where(r == 1, jnp.log(frames), log_choose)
+        )
+        value = (
+            log_choose
+            + count * jnp.where(count > 0, log_p, 0.0)
+            + misses * jnp.where(misses > 0, log_q, 0.0)
+        )
+        return jnp.where(support, value, -jnp.inf), jnp.where(
+            failed, jnp.int32(HEAD_ACCURACY), jnp.int32(0)
+        )
+
+    def mean_and_variance(
+        self, rates, plan, *, offset=None, variance=None, sum_bands=False
+    ):
+        """Return the moments of the translated number of counted frames.
+
+        Args:
+            rates: Input electron/s per pixel.
+            plan: Frame integration plan.
+            offset: Additive pedestal in counted frames.
+            variance: Reserved for delivered-variance laws.
+            sum_bands: Sum independent band moments along the leading axis.
+
+        Returns:
+            Counted-frame mean and variance.
+        """
+        if variance is not None:
+            raise ValueError("variance is supplied by this detector's model")
+        lam, _, frames = self._frame_input(rates, plan)
+        log_p, log_q, _ = self.count_log_probabilities(lam)
+        # exp(log_p) alone loses the right derivative at the empty-register
+        # atom. The miss log resolves small hit probabilities down to zero.
+        p = jnp.where(log_p < log_q, -jnp.expm1(log_q), jnp.exp(log_p))
+        mean = _offset_mean(frames * p, offset)
+        variance = frames * p * jnp.exp(log_q)
+        variance = jnp.broadcast_to(_align_band(variance, mean.ndim), mean.shape)
+        if sum_bands:
+            return mean.sum(axis=0), variance.sum(axis=0)
+        return mean, variance
+
+    def draw(self, key, rates, plan, *, offset=None, variance=None):
+        """Draw a binomial count at each pixel from the threshold probability.
+
+        Args:
+            key: JAX random key.
+            rates: Input electron/s per pixel.
+            plan: Frame integration plan.
+            offset: Electronic pedestal in counted frames.
+            variance: Reserved for delivered-variance laws.
+
+        Returns:
+            Sampled counts plus the pedestal.
+        """
+        if variance is not None:
+            raise ValueError("variance is supplied by this detector's model")
+        lam, _, frames = self._frame_input(rates, plan, sampling=True, offset=offset)
+        log_p, log_q, _ = self.count_log_probabilities(lam)
+        # Sample the rarer outcome to retain misses even when exp(log_p)
+        # rounds to unity.
+        misses = log_q < log_p
+        rare = jax.random.binomial(
+            key, frames, jnp.exp(jnp.minimum(log_q, log_p)), dtype=float_dtype()
+        )
+        return _offset_mean(jnp.where(misses, frames - rare, rare), offset)
+
+    def simulate_frames(self, key, lam):
+        """Simulate physical register outputs and threshold one frame per entry.
+
+        Args:
+            key: JAX random key.
+            lam: Expected input electron counts including dark and CIC.
+
+        Returns:
+            Boolean hit for each independently realized frame.
+        """
+        require_float64("EMCCD frame simulation")
+        lam, gain, noise, threshold = jnp.broadcast_arrays(
+            jnp.asarray(lam, dtype=float_dtype()),
+            self.em_gain,
+            self.read_noise_e_rms,
+            self.threshold_e,
+        )
+        input_key, gain_key, read_key = jax.random.split(key, 3)
+        electrons = jax.random.poisson(input_key, lam)
+        output = (
+            jax.random.gamma(gain_key, jnp.maximum(electrons, 1), dtype=lam.dtype)
+            * gain
+        )
+        read = noise * jax.random.normal(read_key, shape=lam.shape, dtype=lam.dtype)
+        return jnp.where(electrons > 0, output, 0.0) + read > threshold
+
+    def information(self, observation, rates, *, offset=None):
+        """Return the binomial information factor with the pedestal held fixed.
+
+        Args:
+            observation: Bound counted-frame exposure.
+            rates: Input electron/s per pixel.
+            offset: Fixed count pedestal.
+
+        Returns:
+            Rate information with a status bit at deterministic probabilities.
+        """
+        prepared, _, _, bits, active = self._scoring_inputs(observation, rates, offset)
+        lam, time, frames = self._frame_input(prepared, observation.plan)
+
+        def logs(value):
+            log_p, log_q, failed = self.count_log_probabilities(value)
+            return (log_p, log_q), failed
+
+        (log_p, log_q), (dlog_p, dlog_q), failed = jax.jvp(
+            logs, (lam,), (jnp.ones_like(lam),), has_aux=True
+        )
+        interior = jnp.isfinite(log_p) & jnp.isfinite(log_q)
+        bits = (
+            bits
+            | _rate_status(~interior)
+            | jnp.where(failed, jnp.int32(HEAD_ACCURACY), jnp.int32(0))
+        )
+        status = rates.status | jnp.bitwise_or.reduce(
+            jnp.where(observation.valid, bits, 0), axis=None
+        )
+        # Differentiate the smaller probability to avoid loss of significance
+        # at either end of the binomial parameter interval.
+        delta = jnp.where(interior, log_p - log_q, 0.0)
+        slope = jnp.where(delta <= 0, dlog_p, -dlog_q) * jnp.exp(-0.5 * jnp.abs(delta))
+        weight = jnp.where(
+            observation.valid & active & (status == 0),
+            jnp.sqrt(frames) * time * slope,
+            0.0,
+        )
+        return _DiagonalInformation(weight, None, None, status)

@@ -1,0 +1,190 @@
+"""Threshold probabilities for a Poisson input and an ideal EM register."""
+
+from functools import lru_cache, partial
+from math import lgamma, log, sqrt
+
+import jax
+import jax.numpy as jnp
+import jax.scipy.special as jsp
+import numpy as np
+from hwoutils.precision import float_dtype
+
+
+@lru_cache
+def _legendre_rule(order):
+    """Tabulate a fixed composite rule on [0, 1] before tracing its operands."""
+    nodes, weights = np.polynomial.legendre.leggauss(order)
+    panels = 4
+    nodes = ((nodes + 1) / 2 + np.arange(panels)[:, None]) / panels
+    return nodes.ravel(), np.tile(weights / (2 * panels), panels)
+
+
+def _poisson_masses(mean, cut):
+    """Return masses through cut, retaining the rate derivative at zero."""
+    n = jnp.arange(cut + 1, dtype=mean.dtype)
+    x = mean[..., None]
+    positive = x > 0
+    masses = jnp.exp(n * jnp.log(jnp.where(positive, x, 1.0)) - x - jsp.gammaln(n + 1))
+    # The linear term also sets the right derivative at an empty register.
+    return jnp.where(positive, masses, jnp.where(n == 0, jnp.exp(-x), (n == 1) * x))
+
+
+def _gamma_tails(x, cut):
+    """Both regularized integer gamma tails, accumulated from positive masses."""
+    mass = _poisson_masses(x, cut - 1)
+    # Gamma(n, 1) > x iff fewer than n events have occurred by Poisson time x.
+    survival = jnp.cumsum(mass, axis=-1)
+    tail = jsp.gammainc(float(cut), jnp.where(x > 0, x, 1.0))
+    tail = jnp.where(x > 0, tail, 0.0)
+    following = jnp.concatenate((mass[..., 1:], tail[..., None]), axis=-1)
+    cdf = jnp.cumsum(following[..., ::-1], axis=-1)[..., ::-1]
+    return survival, cdf
+
+
+def _read_integral(threshold, sigma, cut, order):
+    """Conditional hit/miss tables and an absolute integration error bound."""
+    # All register outputs and read noise here are in units of the EM gain.
+    noisy = sigma > 0
+    split = threshold / jnp.where(noisy, sigma, 1.0)
+    boundary = jnp.clip(split, -14.0, 14.0)
+    width = boundary + 14.0
+    upper_width = 14.0 - boundary
+    nodes, weights = _legendre_rule(order)
+    z = -14.0 + width[..., None] * nodes
+    weight = width[..., None] * weights * jnp.exp(-0.5 * z**2) / np.sqrt(2 * np.pi)
+    x = jnp.maximum(threshold[..., None] - sigma[..., None] * z, 0.0)
+    survival, cdf = _gamma_tails(x, cut)
+    false_hit = jsp.ndtr(-split)
+    false_miss = jsp.ndtr(split)
+    # Above the split every nonempty register counts. The integrand on
+    # that piece is just the Gaussian density of the read noise.
+    upper_z = boundary[..., None] + upper_width[..., None] * nodes
+    read_only = (
+        upper_width
+        * jnp.sum(weights * jnp.exp(-0.5 * upper_z**2), axis=-1)
+        / np.sqrt(2 * np.pi)
+    )
+    register_hit = jnp.sum(weight[..., None] * survival, axis=-2)
+    hit = read_only[..., None] + register_hit
+    miss = jnp.sum(weight[..., None] * cdf, axis=-2)
+
+    # The smooth integrands extend to the complex plane. On a radius-r
+    # circle about each real abscissa, |normal density| <= exp(r^2/2)
+    # and |gamma survival| <= exp(2*r*sigma), by the finite Poisson sum.
+    # Cauchy's derivative bound in the order-m Gauss-Legendre remainder
+    # gives the following bound summed over four equal panels. The two
+    # Gaussian tails omitted from the smooth integral cost <= 2 Phi(-14).
+    r = sqrt(2 * order)
+    log_coeff = (
+        4 * lgamma(order + 1)
+        - 2 * lgamma(2 * order + 1)
+        - log(2 * order + 1)
+        + log(2)
+        + r**2 / 2
+    )
+    # The two smooth intervals together have length 28 sigma.
+    gl_error = 28.0 * jnp.exp(
+        log_coeff
+        + 2 * r * sigma
+        + 2 * order * jnp.log(jnp.maximum(width, upper_width) / (4 * r))
+    )
+    error = gl_error + 2 * jsp.ndtr(-14.0)
+
+    direct_hit, direct_miss = _gamma_tails(jnp.maximum(threshold, 0.0), cut)
+    hit = jnp.where(noisy[..., None], hit, direct_hit)
+    miss = jnp.where(noisy[..., None], miss, direct_miss)
+    atom_hit = jnp.where(noisy, false_hit, threshold < 0)
+    atom_miss = jnp.where(noisy, false_miss, threshold >= 0)
+    return (
+        jnp.concatenate((atom_hit[..., None], hit), axis=-1),
+        jnp.concatenate((atom_miss[..., None], miss), axis=-1),
+        jnp.where(noisy, error, 0.0),
+        jnp.where(
+            noisy,
+            register_hit[..., 0],
+            jnp.where(threshold >= 0, direct_hit[..., 0], 0.0),
+        ),
+    )
+
+
+def _log_fraction(mass, other):
+    """Log of a normalized positive sum, preserving log masses near zero."""
+    safe = jnp.where(mass > 0, mass, 1.0)
+    total = jnp.where(mass + other > 0, mass + other, 1.0)
+    log_small = jnp.log(safe) - jnp.log(total)
+    large = mass >= other
+    # In the inactive branch reverse AD must not form 0 / tiny_mass**2.
+    log_large = -jnp.log1p(jnp.where(large, other, 0.0) / jnp.where(large, safe, 1.0))
+    return jnp.where(mass > 0, jnp.where(mass < other, log_small, log_large), -jnp.inf)
+
+
+@partial(jax.jit, static_argnames=("cut", "order", "accuracy"))
+def count_logs(lam, threshold, sigma, cut, order, accuracy):
+    """Evaluate bracketed Poisson mixtures for both binomial outcomes.
+
+    Args:
+        lam: Nonnegative mean number of input electrons.
+        threshold: Output threshold in register gains.
+        sigma: Gaussian output noise in register gains rms.
+        cut: Final electron multiplicity in the explicit sum.
+        order: Gauss-Legendre order per panel.
+        accuracy: Relative budget on the hit and miss probabilities.
+
+    Returns:
+        Log hit probability, log miss probability and an accuracy-failure mask.
+    """
+    threshold, sigma = jnp.broadcast_arrays(threshold, sigma)
+    hits, misses, error, first_increment = _read_integral(threshold, sigma, cut, order)
+    masses = _poisson_masses(lam, cut)
+    omitted = jsp.gammainc(float(cut + 1), jnp.where(lam > 0, lam, 1.0))
+    omitted = jnp.where(lam > 0, omitted, 0.0)
+    # Clamp the omitted electron counts to cut. This gives a lower hit
+    # bound and an upper miss bound, with the same absolute bracket width.
+    hit = jnp.sum(masses * hits, axis=-1) + omitted * hits[..., -1]
+    miss = jnp.sum(masses * misses, axis=-1) + omitted * misses[..., -1]
+    precision = jnp.finfo(float_dtype())
+    # XLA may flush subnormal summands even when their sum is normal.
+    # Count the positive gamma/Poisson terms on all read-noise nodes.
+    underflow = (cut + 1) * (4 * order + 2) * precision.tiny
+    radius = omitted * misses[..., -1] + 2 * (-jnp.expm1(-lam)) * error + underflow
+    smaller = jnp.minimum(hit, miss)
+    # The lower end of either interval is >= smaller - radius. Allow
+    # roundoff in the positive sums and in their common normalization.
+    rounding = (8 * cut + 16 * order) * precision.eps
+    lower = smaller - radius
+    # The Poisson derivative is the average of S[n+1]-S[n]. Clamping drops
+    # all increments starting at n=cut, each bounded by the miss at cut.
+    # Its first retained term alone bounds the true slope from below. Use
+    # the integral for S[1]-S[0] directly to keep a small increment intact.
+    slope_lower = masses[..., 0] * (first_increment - error)
+    slope_radius = (masses[..., -1] + omitted) * misses[..., -1] + 4 * error + underflow
+    relative_error = 2 * radius / jnp.where(
+        lower > 0, lower, 1.0
+    ) + 2 * slope_radius / jnp.where(slope_lower > 0, slope_lower, 1.0)
+    failed = ~(
+        (lower > 0) & (slope_lower > 0) & (relative_error + rounding <= accuracy)
+    )
+    log_hit, log_miss = _log_fraction(hit, miss), _log_fraction(miss, hit)
+
+    # With no read noise, a nonpositive threshold leaves just the input
+    # atom. Its missed-frame log mass remains representable at any rate.
+    simple = (sigma == 0) & (threshold <= 0)
+    any_electron = -jnp.expm1(-lam)
+    log_any = jnp.log(jnp.where(any_electron > 0, any_electron, 1.0))
+    # expm1(-lam) rounds to -1 at high occupancy. Keep the log and its
+    # derivative via the ratio of the two positive masses there.
+    empty = jnp.exp(-lam)
+    log_any = jnp.where(
+        lam > 1, -jnp.log1p(empty / jnp.where(lam > 1, any_electron, 1.0)), log_any
+    )
+    strict_hit = jnp.where(threshold < 0, 0.0, jnp.where(lam > 0, log_any, -jnp.inf))
+    strict_miss = jnp.where(threshold < 0, -jnp.inf, -lam)
+    log_hit = jnp.where(simple, strict_hit, log_hit)
+    log_miss = jnp.where(simple, strict_miss, log_miss)
+    forced_miss = (sigma == 0) & (lam == 0) & (threshold >= 0)
+    analytic_failed = (
+        (threshold == 0)
+        & (lam > 0)
+        & ((empty < precision.tiny) | (accuracy < 8 * precision.eps))
+    )
+    return log_hit, log_miss, jnp.where(simple, analytic_failed, failed & ~forced_miss)

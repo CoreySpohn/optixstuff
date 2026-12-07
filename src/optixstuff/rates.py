@@ -96,6 +96,7 @@ class Rates(eqx.Module):
             supported.
         static_supported: Boolean flag of the same shape for every product but
             the speckle field, or None when the record does not distinguish.
+        status: Int32 scalar with upstream trial status bits.
     """
 
     planet: Array
@@ -111,6 +112,7 @@ class Rates(eqx.Module):
     variance: "Rates | None"
     supported: Array | None
     static_supported: Array | None
+    status: Array
 
     def __init__(
         self,
@@ -127,6 +129,7 @@ class Rates(eqx.Module):
         variance: "Rates | None" = None,
         supported: ArrayLike | None = None,
         static_supported: ArrayLike | None = None,
+        status: ArrayLike = 0,
     ):
         """Store rates sampled on a Quadrature (per nm) or integrated over bands.
 
@@ -152,6 +155,7 @@ class Rates(eqx.Module):
                 read; None means all reads are supported.
             static_supported: Boolean flag, False where the products other than the
                 speckle field do not cover the read; None means not distinguished.
+            status: Upstream int32 status word for this trial.
         """
         if isinstance(sampling, Quadrature):
             self.quadrature = sampling
@@ -191,6 +195,7 @@ class Rates(eqx.Module):
             )
         self.n_pix = None if n_pix is None else _strong_rate(n_pix, dtype)
         self.variance = variance
+        self.status = jnp.asarray(status, dtype=jnp.int32)
         self.supported = None if supported is None else jnp.asarray(supported, bool)
         self.static_supported = (
             None if static_supported is None else jnp.asarray(static_supported, bool)
@@ -210,6 +215,8 @@ class Rates(eqx.Module):
                     f"{name} must have one leading entry per band, got {flag.shape}"
                 )
         self._check_flags()
+        if self.status.shape != ():
+            raise ValueError("status must be a scalar trial word")
         other = self.variance
         if other is not None:
             if other.bands != self.bands:
@@ -298,6 +305,7 @@ class Rates(eqx.Module):
             variance=None if self.variance is None else self.variance.integrate(),
             supported=self.supported,
             static_supported=self.static_supported,
+            status=self.status,
             **{
                 name: quadrature.integrate(jnp.broadcast_to(getattr(self, name), shape))
                 for name in _COMPONENTS
@@ -334,6 +342,7 @@ class Rates(eqx.Module):
             variance=variance,
             supported=self.supported,
             static_supported=self.static_supported,
+            status=self.status,
         )
         return floored, bad
 

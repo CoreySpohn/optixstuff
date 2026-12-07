@@ -29,7 +29,7 @@ class ExposureData(eqx.Module):
     Attributes:
         image: Values with axes drawn from (draw, event, band, y, x). Floating
             values are standard. Integral electron counts may be stored as
-            integers when the producer omits variance.
+            integers, independently of the delivered uncertainty.
         variance: Per-pixel variance of the stored values, in the square of
             the image quantity, including every noise term the producer models.
             None delegates the variance to the consumer's noise model.
@@ -56,6 +56,7 @@ class ExposureData(eqx.Module):
         exposure,
         *,
         variance=None,
+        standard_deviation=None,
         valid=None,
         flags=None,
         flag_names=(),
@@ -67,21 +68,56 @@ class ExposureData(eqx.Module):
         Args:
             image: Band image without orientation on its grid.
             exposure: Exposure matching the image's bands and events.
-            variance: Optional array of pixel variances at full image shape.
+            variance: Optional pixel variances at full image shape. An Image
+                plane must declare quantity="variance".
+            standard_deviation: Alternative uncertainty plane in the image
+                unit. An Image plane must declare quantity="standard_deviation".
+                Its values are squared for storage.
             valid: Optional boolean mask at pixel or full image shape.
             flags: Optional unsigned flag array at full image shape.
             flag_names: Bit names in order from least significant.
             invalid_flags: Flag names that invalidate a pixel.
             built_at: Static build facts shared by all draws and events.
+
+        Raises:
+            ValueError: If uncertainty planes conflict or have the wrong quantity
+                or layout, or when flags or validity do not match the image.
         """
         pixels = image.data
         if not isinstance(pixels, jax.Array) or getattr(pixels, "weak_type", False):
             image = replace(image, data=as_bulk_leaf(pixels))
         self.image = image
         self.exposure = exposure
-        self.variance = (
-            None if variance is None else jnp.asarray(variance, dtype=image.data.dtype)
-        )
+        if variance is not None and standard_deviation is not None:
+            raise ValueError("supply variance or standard_deviation, not both")
+        kind = "variance" if standard_deviation is None else "standard_deviation"
+        uncertainty = variance if standard_deviation is None else standard_deviation
+        if isinstance(uncertainty, Image):
+            if uncertainty.quantity != kind:
+                raise ValueError(f"{kind} Image must declare quantity={kind!r}")
+            if (
+                uncertainty.grid != image.grid
+                or uncertainty.leading_axes != image.leading_axes
+                or uncertainty.measure != image.measure
+            ):
+                raise ValueError(f"{kind} Image must match the image layout")
+            uncertainty = uncertainty.data
+        if uncertainty is None:
+            self.variance = None
+        else:
+            dtype = (
+                image.data.dtype
+                if jnp.issubdtype(image.data.dtype, jnp.floating)
+                else jnp.asarray(uncertainty).dtype
+            )
+            plane = jnp.asarray(uncertainty, dtype=dtype)
+            if not jnp.issubdtype(plane.dtype, jnp.floating):
+                plane = plane.astype(jnp.result_type(1.0))
+            self.variance = (
+                plane
+                if standard_deviation is None
+                else jnp.where(plane >= 0, plane**2, jnp.nan)
+            )
         self.flag_names = tuple(flag_names)
         self.invalid_flags = tuple(invalid_flags)
         self.built_at = tuple(built_at)
@@ -153,13 +189,11 @@ class ExposureData(eqx.Module):
             raise ValueError("image band axis must match exposure.bands")
         if not jnp.issubdtype(image.data.dtype, jnp.floating) and not (
             jnp.issubdtype(image.data.dtype, jnp.integer)
-            and image.quantity in ELECTRON_COUNT_QUANTITIES
+            and image.quantity in (*ELECTRON_COUNT_QUANTITIES, "counted frame")
             and image.measure.kind == "integral"
-            and self.variance is None
         ):
             raise ValueError(
-                "image.data must be floating unless it holds integral electron "
-                "counts with variance=None"
+                "image.data must be floating unless it holds integral counts"
             )
         for field in ("variance", "valid", "flags"):
             array = getattr(self, field)
