@@ -15,8 +15,10 @@ from jaxtyping import Array
 
 from optixstuff.data import ELECTRON_COUNT_QUANTITIES
 from optixstuff.exposure import FramePlan, RampPlan
-from optixstuff.grids import plane_unit
+from optixstuff.grids import PLANE_QUANTITIES, plane_unit
 from optixstuff.zero_point import ZeroPoint
+
+_IMAGE, _VARIANCE, _ = PLANE_QUANTITIES
 
 
 class Observation(eqx.Module):
@@ -58,7 +60,9 @@ class Observation(eqx.Module):
 
         Returns:
             Stamp labels that could not be verified, such as every label when
-            the exposure was bound without a conversion.
+            the exposure was bound without a conversion or when it is a stack
+            from ``stack_observations``, which keeps the exposures' stamps
+            nested: check each exposure before stacking.
 
         Raises:
             StampMismatchError: If a recorded fact differs from the zero point's.
@@ -132,7 +136,7 @@ def _convert_plane(zero_point, image, values, plane, valid, fill):
         image,
         data=jnp.asarray(values),
         quantity=plane_unit(zero_point.data_unit.removesuffix("/sr"), plane)
-        if plane != "image"
+        if plane != _IMAGE
         else image.quantity,
     )
     converted = np.asarray(zero_point.from_data(plane_image, plane).data, np.float64)
@@ -228,6 +232,11 @@ def _bind(detector, data, plan, variance_source, zero_point, pedestal=None):
                 f"image.quantity {quantity!r} cannot convert to {observable!r}: "
                 "give an optixstuff.ZeroPoint as zero_point"
             )
+        if bands != 1:
+            raise ValueError(
+                "a ZeroPoint calibrates one band: bind one exposure per band, "
+                f"not {bands} bands"
+            )
         if observable != "electron/s":
             raise ValueError(
                 f"image.quantity {quantity!r} cannot convert to {observable!r}: "
@@ -235,7 +244,7 @@ def _bind(detector, data, plan, variance_source, zero_point, pedestal=None):
             )
         with np.errstate(over="ignore", invalid="ignore"):
             observed = _convert_plane(
-                zero_point, data.image, data.image.data, "image", valid, 0.0
+                zero_point, data.image, data.image.data, _IMAGE, valid, 0.0
             )
         facts.update(_zero_point_facts(zero_point))
     if not np.all(np.isfinite(observed)):
@@ -261,7 +270,7 @@ def _bind(detector, data, plan, variance_source, zero_point, pedestal=None):
         if converting:
             with np.errstate(over="ignore", invalid="ignore"):
                 variance = _convert_plane(
-                    zero_point, data.image, data.variance, "variance", valid, 1.0
+                    zero_point, data.image, data.variance, _VARIANCE, valid, 1.0
                 )
         if not np.all(np.isfinite(variance) & (variance > 0)):
             raise ValueError("variance must be finite and positive on valid pixels")

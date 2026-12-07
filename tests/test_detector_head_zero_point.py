@@ -1,6 +1,5 @@
 """Provenance of the zero-point conversion at the observation binding."""
 
-import inspect
 from dataclasses import replace
 
 import jax.numpy as jnp
@@ -144,10 +143,62 @@ def test_h30_one_quantity_vocabulary():
     with pytest.raises(ValueError, match="plane"):
         ox.plane_power("std")
     import optixstuff.data as data_module
-    import optixstuff.zero_point as zero_point_module
 
     assert (data_module._VARIANCE, data_module._STANDARD_DEVIATION) == (
         ox.PLANE_QUANTITIES[1:]
     )
-    source = inspect.getsource(zero_point_module.ZeroPoint.from_data)
-    assert "plane_power" in source and '"(' not in source
+    detector = make_detector(ox.DeliveredVarianceDetector, (1, 2))
+    data, _ = delivered(detector, [[[6.0, 8.0]]], [[[4.0, 9.0]]])
+    with pytest.raises(ValueError, match="plane"):
+        zero_point().from_data(data.image, "std")
+
+
+@FLOAT64
+def test_one_zero_point_calibrates_one_band():
+    """A scalar conversion refuses an exposure with several bands."""
+    detector = make_detector(ox.DeliveredVarianceDetector, (1, 2))
+    plan = ox.FramePlan(1.0, 2)
+    bands = (ox.Band(450, 500), ox.Band(600, 700))
+    image = ox.Image(
+        jnp.full((2, 1, 2), 6.0),
+        detector.grid,
+        ("band",),
+        ox.Measure.density("sr"),
+        "MJy",
+    )
+    exposure = ox.Exposure(
+        0.0, ox.Pointing(0.0), plan, epoch=Epoch(), instrument="d", bands=bands
+    )
+    data = ox.ExposureData(image, exposure, variance=jnp.full((2, 1, 2), 4.0))
+    with pytest.raises(ValueError, match="one band"):
+        detector.bind(data, plan, variance_source="delivered", zero_point=zero_point())
+
+
+def test_masked_standard_deviation_has_no_gradient_leak():
+    """A NaN deviation on a masked pixel leaves the other gradients finite."""
+    import jax
+
+    detector = make_detector(ox.DeliveredVarianceDetector, (1, 2))
+    plan = ox.FramePlan(1.0, 2)
+    exposure = ox.Exposure(
+        0.0, ox.Pointing(0.0), plan, epoch=Epoch(), instrument="d", bands=BANDS
+    )
+    image = ox.Image(
+        jnp.ones((1, 1, 2)),
+        detector.grid,
+        ("band",),
+        ox.Measure.integral(),
+        "electron/s",
+    )
+
+    def total(sigma):
+        data = ox.ExposureData(
+            image,
+            exposure,
+            standard_deviation=sigma,
+            valid=jnp.array([[[True, False]]]),
+        )
+        return jnp.where(data.valid, data.variance, 0.0).sum()
+
+    gradient = jax.grad(total)(jnp.array([[[2.0, jnp.nan]]]))
+    assert np.all(np.isfinite(gradient))

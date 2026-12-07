@@ -50,7 +50,8 @@ def _square_deviation(deviation, valid):
         wide = eqx.error_if(wide, bad, message)
     elif bool(bad):
         raise ValueError(message)
-    return jnp.where(good, wide**2, jnp.nan)
+    # Square a sanitized copy: the transpose of squaring a NaN would leak one.
+    return jnp.where(good, jnp.where(good, wide, 0.0) ** 2, jnp.nan)
 
 
 class ExposureData(eqx.Module):

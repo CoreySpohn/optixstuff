@@ -615,10 +615,12 @@ class GridArray:
 
 PLANE_QUANTITIES = ("image", "variance", "standard_deviation")
 """Words naming what a plane of values is: the quantity itself, its variance or
-its standard deviation. ExposureData, Image conversions and ZeroPoint read
-this one enumeration; a unit string is derived from it for display only."""
+its standard deviation. ExposureData and ZeroPoint read this one enumeration;
+a unit string is derived from it for display only."""
 
-_PLANE_POWER = {"image": 1, "variance": 2, "standard_deviation": 1}
+_PLANE_FORMS = dict(
+    zip(PLANE_QUANTITIES, ((1, "{}"), (2, "({})^2"), (1, "std({})")), strict=True)
+)
 
 
 def plane_power(plane: str) -> int:
@@ -633,9 +635,9 @@ def plane_power(plane: str) -> int:
     Raises:
         ValueError: If ``plane`` is not a member of ``PLANE_QUANTITIES``.
     """
-    if plane not in _PLANE_POWER:
+    if plane not in _PLANE_FORMS:
         raise ValueError(f"plane must be one of {PLANE_QUANTITIES}, got {plane!r}")
-    return _PLANE_POWER[plane]
+    return _PLANE_FORMS[plane][0]
 
 
 def plane_unit(unit: str, plane: str) -> str:
@@ -652,11 +654,7 @@ def plane_unit(unit: str, plane: str) -> str:
         ValueError: If ``plane`` is not a member of ``PLANE_QUANTITIES``.
     """
     plane_power(plane)
-    return {
-        "image": unit,
-        "variance": f"({unit})^2",
-        "standard_deviation": f"std({unit})",
-    }[plane]
+    return _PLANE_FORMS[plane][1].format(unit)
 
 
 @jax.tree_util.register_static
