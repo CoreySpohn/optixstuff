@@ -109,8 +109,8 @@ class LinearRemainder(eqx.Module):
             or zero if the held-out measurement was unusable.
         exceedance_upper: One-sided 95 percent upper bound at that radius,
             or one if the held-out measurement was unusable.
-        probe_status: Int32 diagnostic word. A nonfinite held-out error sets
-            OUT_OF_LINEAR_RANGE. The analytic bound is evaluated separately.
+        probe_status: Int32 diagnostic word. A nonfinite probe or held-out
+            error sets OUT_OF_LINEAR_RANGE. The analytic bound is evaluated separately.
 
     Before measurement, both probe arrays have shape (0, 0), with a suggested
     radius of zero and an exceedance upper bound of one.
@@ -351,7 +351,7 @@ def measure_remainder(
         The record with physical probe norms, relative errors, the largest
         passing scaled radius (zero if none), and a 95 percent Clopper-Pearson
         upper bound on the held-out exceedance probability. A nonfinite
-        held-out error sets the probe status to OUT_OF_LINEAR_RANGE and
+        probe or held-out error sets the probe status to OUT_OF_LINEAR_RANGE and
         returns a radius of zero and an upper bound of one.
 
     Raises:
@@ -393,10 +393,11 @@ def measure_remainder(
     holdout = sample_directions(jax.random.key(seed + 1)) * suggested_radius
     holdout_residuals = jax.vmap(residual)(holdout)
     holdout_errors = holdout_residuals / field_norm
-    if jnp.all(jnp.isfinite(holdout_errors)):
-        # A fallback zero radius is used when no measured radius passes.
-        if jnp.any(passing) and jnp.any(holdout_residuals < floor):
-            raise ValueError("holdout residual is below the precision floor")
+    finite_holdout = jnp.isfinite(holdout_errors)
+    # A fallback zero radius is used when no measured radius passes.
+    if jnp.any(passing) and jnp.any(finite_holdout & (holdout_residuals < floor)):
+        raise ValueError("holdout residual is below the precision floor")
+    if jnp.all(finite_holdout) and jnp.all(jnp.isfinite(errors)):
         k = int(jnp.count_nonzero(holdout_errors > tolerance))
         upper = 1.0 if k == n_probes else beta.ppf(0.95, k + 1, n_probes - k)
         probe_status = 0
