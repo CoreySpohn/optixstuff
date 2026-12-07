@@ -548,10 +548,8 @@ class SelectedInstrument(eqx.Module):
                 pixel record does not fit, required conditions are missing,
                 a response is applied to incompatible rate geometry, or an
                 offset is installed with a count-law detector.
-            NotImplementedError: If responses would need to transform a
-                variance rate record, conditions use an unsupported type
-                with no installed pixel records, or a record carries a
-                hierarchical certificate.
+            NotImplementedError: If conditions are given with no installed
+                pixel records, or a record carries a hierarchical certificate.
         """
         if (
             not isinstance(electron_rates, Rates)
@@ -565,8 +563,10 @@ class SelectedInstrument(eqx.Module):
         records = _pixel_records(self.instrument)
         variance = electron_rates.variance
         if not records:
-            if conditions is not None and not isinstance(conditions, Mapping):
-                raise NotImplementedError("conditions must be a coordinate mapping")
+            if conditions is not None:
+                raise NotImplementedError(
+                    "no detector response records are installed yet"
+                )
             if variance is None:
                 return electron_rates
         elif conditions is not None and not isinstance(conditions, Mapping):
@@ -594,10 +594,6 @@ class SelectedInstrument(eqx.Module):
                     status, jnp.where(inside, 0, OUT_OF_CALIBRATION_DOMAIN)
                 )
             if record.kind == "response":
-                if variance is not None:
-                    raise NotImplementedError(
-                        "pixel responses with variance rates are unsupported"
-                    )
                 local = 1 + record.map
                 status = merge_status(
                     status, jnp.where(jnp.all(local > 0), 0, INFEASIBLE_RATE)
@@ -611,27 +607,21 @@ class SelectedInstrument(eqx.Module):
             return eqx.tree_at(lambda rates: rates.status, electron_rates, status)
         usable = jnp.all(jnp.isfinite(gain) & (gain > 0))
         status = merge_status(status, jnp.where(usable, 0, INFEASIBLE_RATE))
-        if electron_rates.n_pix is not None:
-            raise ValueError("pixel responses require per-pixel rates")
-        spatial = _component_shape(electron_rates)[1:]
-        if spatial and (
-            len(spatial) != len(shape)
-            or any(
-                size not in (1, limit)
-                for size, limit in zip(spatial, shape, strict=True)
-            )
-        ):
-            raise ValueError("rate spatial axes must match the detector shape")
         gain = jnp.broadcast_to(gain, (len(electron_rates.bands), *shape))
         names = electron_rates.component_names()
-        components = tuple(
-            _align_band(getattr(electron_rates, name), gain.ndim) * gain
-            for name in names
-        )
+        scaled = _scale_rates(electron_rates, gain, shape)
+        if variance is None:
+            return eqx.tree_at(
+                lambda rates: (rates.status, *(getattr(rates, n) for n in names)),
+                electron_rates,
+                (status, *(getattr(scaled, name) for name in names)),
+            )
+        # A rate multiplied by g has its variance multiplied by g squared.
+        scaled_variance = _scale_rates(variance, gain**2, shape)
         return eqx.tree_at(
-            lambda rates: (rates.status, *(getattr(rates, name) for name in names)),
-            electron_rates,
-            (status, *components),
+            lambda rates: (rates.status, rates.variance),
+            scaled,
+            (status, scaled_variance),
         )
 
     def detector_offset(
@@ -831,6 +821,27 @@ def _check_offset_law(detector: AbstractDetector) -> None:
     """Require a continuous detector law for electronic offsets."""
     if detector.count_law:
         raise ValueError(f"pixel offset is unsupported for {type(detector).__name__}")
+
+
+def _scale_rates(rates: Rates, factor: Array, shape: tuple[int, int]) -> Rates:
+    """Multiply every source component of per-pixel rates by a detector image."""
+    if rates.n_pix is not None:
+        raise ValueError("pixel responses require per-pixel rates")
+    spatial = _component_shape(rates)[1:]
+    if spatial and (
+        len(spatial) != len(shape)
+        or any(
+            size not in (1, limit) for size, limit in zip(spatial, shape, strict=True)
+        )
+    ):
+        raise ValueError("rate spatial axes must match the detector shape")
+    names = rates.component_names()
+    components = tuple(
+        _align_band(getattr(rates, name), factor.ndim) * factor for name in names
+    )
+    return eqx.tree_at(
+        lambda item: tuple(getattr(item, name) for name in names), rates, components
+    )
 
 
 def _check_pixel_placement(record: PixelDiscrepancy, shape: tuple[int, int]) -> None:

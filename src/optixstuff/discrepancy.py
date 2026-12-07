@@ -1,9 +1,10 @@
 """Calibration domains and latent corrections with certified scope."""
 
+import abc
 from collections.abc import Mapping
 from dataclasses import dataclass
 from operator import index
-from typing import TYPE_CHECKING, Literal, Protocol, final
+from typing import TYPE_CHECKING, Literal, final
 
 import equinox as eqx
 import jax
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
     from optixstuff.observatory import SelectedInstrument
 
 MIN_FOLDS = 3
+UNIT_RMS_TOLERANCE = 1e-6  # tol: algorithm, 1e-6 on an RMS computed in float64
 
 
 class CalibrationDomain(eqx.Module):
@@ -110,7 +112,10 @@ class CalibrationDomain(eqx.Module):
 
         Raises:
             ValueError: If inputs have invalid shapes or values, the hull
-                cannot be fit, or a stellar-rate coordinate lacks its zero point.
+                cannot be fit, a stellar-rate coordinate lacks its zero point,
+                or the construction precision cannot resolve a coordinate's
+                spread or, for a domain of lower rank than its dimension, its
+                scale against the tolerance.
         """
         names = tuple(names)
         points = _training_array(points, names)
@@ -125,6 +130,7 @@ class CalibrationDomain(eqx.Module):
         require_range("margin", margin, 0.0)
 
         origin, span, normals, offsets = _fit_hull(points, scale, tolerance)
+        _check_resolution(points, names, scale, tolerance, span.shape[1])
         # Narrowing raw coordinates before centering may shift a training face.
         dtype = float_dtype()
         scaled = (points.astype(dtype) - origin.astype(dtype)) / scale.astype(dtype)
@@ -241,6 +247,34 @@ def _domain_scales(scale, tolerance, d):
     require_range("scale", scale, 0.0, open_low=True)
     require_range("off_span_tolerance", tolerance, 0.0, open_low=True)
     return scale, tolerance
+
+
+def _check_resolution(points, names, scale, tolerance, rank):
+    """Refuse geometry the construction precision cannot represent.
+
+    A coordinate near magnitude m is known to a few units in the last place
+    of m. A nonzero spread below that is rounding, and a scaled resolution
+    above the off-span tolerance makes the residual test meaningless.
+    """
+    resolution = 4 * np.finfo(float_dtype()).eps * np.max(np.abs(points), axis=0)
+    spread = np.ptp(points, axis=0)
+    for name, step, width in zip(names, resolution, spread, strict=True):
+        if 0 < width < step:
+            raise ValueError(
+                f"the spread of {name} is {width:.3g}, below the {step:.3g} the "
+                "construction precision can resolve there; use float64 or "
+                "recenter the coordinate"
+            )
+    if rank < len(names):
+        scaled = resolution / scale
+        if np.any(scaled > tolerance):
+            name = names[int(np.argmax(scaled))]
+            raise ValueError(
+                f"the construction precision cannot resolve {name} to the "
+                f"off_span_tolerance in units of its scale ({scaled.max():.3g} > "
+                f"{tolerance:g}); use float64, a larger scale or a larger "
+                "tolerance"
+            )
 
 
 def _fit_hull(points, scale, tolerance):
@@ -427,22 +461,31 @@ class Certificate:
             raise ValueError("certificate mode must be 'disjoint' or 'hierarchical'")
 
 
-class _EvaluatedBasis(Protocol):
+class AbstractBasis(eqx.Module):
+    """Modes of a latent correction, evaluated per optical node.
+
+    A dense array covers one node on one grid. A mask basis has one grid per
+    wavelength node, so its modes are read through the node index.
+    """
+
     @property
+    @abc.abstractmethod
     def size(self) -> int:
         """Number of modes."""
-        ...
+        raise NotImplementedError
 
-    def evaluate(self, grid: PixelGrid) -> Array:
-        """Evaluate the individual modes.
+    @abc.abstractmethod
+    def map(self, coeffs: Array, node: int = 0) -> Array:
+        """Sum the modes with the coefficients on one node's grid.
 
         Args:
-            grid: Pixel geometry for the correction.
+            coeffs: Coefficients, shape (size,).
+            node: Index of the optical node, zero for a single-node basis.
 
         Returns:
-            Mode images of shape (k, ny, nx).
+            Image of shape (ny, nx), the sum of the coefficient-weighted modes.
         """
-        ...
+        raise NotImplementedError
 
 
 @final
@@ -509,7 +552,8 @@ class AbstractDiscrepancy(eqx.Module, strict=eqx.StrictConfig(force_abstract=Tru
 
     Attributes:
         frame: Coordinate frame of the correction grid.
-        basis: Dense basis images or a basis that evaluates them on the grid.
+        basis: Dense mode images, an AbstractBasis read per node, or an index
+            basis. Read through a stop-gradient: only the coefficients train.
         grid: Pixel geometry for the correction.
         support: Correction support, shape (ny, nx) on the correction grid.
         footprint: Validated pixels on the detector grid.
@@ -522,7 +566,7 @@ class AbstractDiscrepancy(eqx.Module, strict=eqx.StrictConfig(force_abstract=Tru
     """
 
     frame: eqx.AbstractVar[str]
-    basis: eqx.AbstractVar[Array | _EvaluatedBasis]
+    basis: eqx.AbstractVar[Array | AbstractBasis]
     grid: eqx.AbstractVar[PixelGrid]
     support: eqx.AbstractVar[Array]
     footprint: eqx.AbstractVar[Array]
@@ -590,7 +634,29 @@ class AbstractDiscrepancy(eqx.Module, strict=eqx.StrictConfig(force_abstract=Tru
     @property
     def map(self) -> Array:
         """Evaluate the latent correction as an image on the record's grid."""
-        basis = self.basis
+        return self.map_at(0)
+
+    def map_at(self, node: int) -> Array:
+        """Evaluate the latent correction on one optical node's grid.
+
+        Only the coefficients are differentiable: the basis is read through
+        a stop-gradient, so a transform over the record cannot train it.
+
+        Args:
+            node: Index of the optical node. A dense array or an index basis
+                has one node, zero.
+
+        Returns:
+            Image of shape (ny, nx).
+
+        Raises:
+            ValueError: If a single-node basis is read at another node.
+        """
+        basis = jax.lax.stop_gradient(self.basis)
+        if isinstance(basis, AbstractBasis):
+            return basis.map(self.coefficients, node)
+        if not is_traced(node) and index(node) != 0:
+            raise ValueError("a dense or index basis has one node, 0")
         if isinstance(basis, IndexBasis):
             rows, cols = basis.pixels.T
             values = self.coefficients * basis.values
@@ -599,20 +665,42 @@ class AbstractDiscrepancy(eqx.Module, strict=eqx.StrictConfig(force_abstract=Tru
                 .at[rows, cols]
                 .add(values)
             )
-        modes = basis if is_data(basis) else basis.evaluate(self.grid)
-        return jnp.tensordot(self.coefficients, modes, axes=1)
+        return jnp.tensordot(self.coefficients, basis, axes=1)
+
+
+def _as_real_leaf(value):
+    """Store a real floating leaf; discrepancy maps carry no phase."""
+    if jnp.iscomplexobj(value):
+        raise TypeError(
+            "discrepancy maps are real and amplitude only; phase enters through "
+            "law='opd'"
+        )
+    return as_float_leaf(value)
 
 
 def _as_basis(value):
     """Keep a basis object intact and convert dense inputs to real leaves."""
-    if callable(getattr(value, "evaluate", None)) and hasattr(value, "size"):
+    if isinstance(value, AbstractBasis | IndexBasis):
         return value
-    return as_float_leaf(value)
+    if callable(getattr(value, "evaluate", None)):
+        raise TypeError(
+            "a basis object must subclass AbstractBasis and implement map(coeffs, node)"
+        )
+    return _as_real_leaf(value)
 
 
 def _as_bool_array(value):
     """Store a mask as a strong boolean leaf."""
     return jnp.asarray(value, dtype=bool)
+
+
+def _mode_images(record):
+    """Return the dense mode images (k, ny, nx) of a non-indexed basis."""
+    basis = record.basis
+    if is_data(basis):
+        return basis
+    unit = jnp.eye(index(basis.size), dtype=record.coefficients.dtype)
+    return jax.vmap(lambda coeffs: basis.map(coeffs, 0))(unit)
 
 
 def _check_record(record):
@@ -637,13 +725,36 @@ def _check_record(record):
     if isinstance(basis, IndexBasis):
         _check_index_support(basis, shape, record.support)
         return
-    modes = basis if dense else basis.evaluate(record.grid)
+    modes = _mode_images(record)
     if modes.shape != (k, *shape):
         raise ValueError("evaluated basis must have shape (k, *grid.shape)")
+    if jnp.iscomplexobj(modes):
+        raise TypeError(
+            "basis modes are real and amplitude only; phase enters through law='opd'"
+        )
     require_range("basis", modes)
     if not (is_traced(modes) or is_traced(record.support)):
         if np.any(np.asarray(modes)[:, ~np.asarray(record.support)] != 0):
             raise ValueError("basis must be exactly zero outside support")
+
+
+def _check_unit_rms(record):
+    """Require every field mode to have unit RMS over the support."""
+    modes = _mode_images(record)
+    if is_traced(modes) or is_traced(record.support):
+        return
+    support = np.asarray(record.support)
+    if not support.any():
+        raise ValueError("a field record needs a nonempty support")
+    inside = np.asarray(modes, dtype=np.float64)[:, support]
+    rms = np.sqrt(np.mean(inside**2, axis=1))
+    bad = np.abs(rms - 1.0) > UNIT_RMS_TOLERANCE
+    if np.any(bad):
+        raise ValueError(
+            f"field modes must have unit RMS over the support within "
+            f"{UNIT_RMS_TOLERANCE:g}; mode {int(np.argmax(bad))} has RMS "
+            f"{float(rms[np.argmax(bad)]):.9g}"
+        )
 
 
 def _check_index_support(basis, shape, support):
@@ -664,8 +775,11 @@ class FieldDiscrepancy(AbstractDiscrepancy, strict=True):
     Attributes:
         frame: Coordinate frame of the correction grid.
         stage: Name of the optical stage being corrected.
-        law: Transmission or optical path difference correction.
-        basis: Dense basis images or a basis that evaluates them on the grid.
+        law: Transmission or optical path difference correction. Both maps
+            are real: transmission is amplitude only and phase enters through
+            the opd law. Every mode has unit RMS over the support.
+        basis: Dense mode images, an AbstractBasis read per node, or an index
+            basis. Read through a stop-gradient: only the coefficients train.
         grid: Pixel geometry for the correction.
         support: Correction support, shape (ny, nx) on the correction grid.
         footprint: Validated pixels on the detector grid.
@@ -680,13 +794,13 @@ class FieldDiscrepancy(AbstractDiscrepancy, strict=True):
     frame: Literal["mask", "post_mask_pupil"] = eqx.field(static=True)
     stage: str = eqx.field(static=True)
     law: Literal["transmission", "opd"] = eqx.field(static=True)
-    basis: Array | _EvaluatedBasis = eqx.field(converter=_as_basis)
+    basis: Array | AbstractBasis = eqx.field(converter=_as_basis)
     grid: PixelGrid
     support: Array = eqx.field(converter=_as_bool_array)
     footprint: Array = eqx.field(converter=_as_bool_array)
-    coefficients: Array = eqx.field(converter=as_float_leaf)
-    prior_mean: Array = eqx.field(converter=as_float_leaf)
-    prior_root: Array = eqx.field(converter=as_float_leaf)
+    coefficients: Array = eqx.field(converter=_as_real_leaf)
+    prior_mean: Array = eqx.field(converter=_as_real_leaf)
+    prior_root: Array = eqx.field(converter=_as_real_leaf)
     domain: CalibrationDomain
     certificate: Certificate | None = eqx.field(static=True)
     built_at: Stamps = eqx.field(static=True)
@@ -710,6 +824,7 @@ class FieldDiscrepancy(AbstractDiscrepancy, strict=True):
         if isinstance(self.basis, IndexBasis):
             raise TypeError("IndexBasis is only supported by PixelDiscrepancy")
         _check_record(self)
+        _check_unit_rms(self)
 
 
 def _pixel_origin(origin):
@@ -743,13 +858,13 @@ class PixelDiscrepancy(AbstractDiscrepancy, strict=True):
     frame: Literal["detector"] = eqx.field(static=True)
     kind: Literal["response", "offset"] = eqx.field(static=True)
     origin_yx: tuple[int, int] = eqx.field(static=True, converter=_pixel_origin)
-    basis: Array | _EvaluatedBasis = eqx.field(converter=_as_basis)
+    basis: Array | AbstractBasis = eqx.field(converter=_as_basis)
     grid: PixelGrid
     support: Array = eqx.field(converter=_as_bool_array)
     footprint: Array = eqx.field(converter=_as_bool_array)
-    coefficients: Array = eqx.field(converter=as_float_leaf)
-    prior_mean: Array = eqx.field(converter=as_float_leaf)
-    prior_root: Array = eqx.field(converter=as_float_leaf)
+    coefficients: Array = eqx.field(converter=_as_real_leaf)
+    prior_mean: Array = eqx.field(converter=_as_real_leaf)
+    prior_root: Array = eqx.field(converter=_as_real_leaf)
     domain: CalibrationDomain
     certificate: Certificate | None = eqx.field(static=True)
     built_at: Stamps = eqx.field(static=True)
@@ -900,7 +1015,9 @@ def check_discrepancy(
         law = discrepancy_law(selected, observation)
         exposure = dict(observation.built_at).get("data", UNKNOWN)
         accepted = {
-            (item.kind, item.definition) for item in cert.estimands if item.accepted
+            (item.kind, item.definition)
+            for item in cert.estimands
+            if item.accepted and item.information_ratio >= cert.budgets[0]
         }
         labels += tuple(
             label

@@ -64,6 +64,18 @@ def _record_fields(precision, *, correction=(0.5, -0.25), domain=None):
     )
 
 
+def _field_fields(precision, *, domain=None, **overrides):
+    """Fields of an optical record whose single mode has unit RMS on its support."""
+    fields = _record_fields(precision, correction=(1.0, -1.0), domain=domain)
+    return fields | overrides
+
+
+def _field(precision, *, law="opd", frame="mask", stage="occulter", **kwargs):
+    return ox.FieldDiscrepancy(
+        frame=frame, stage=stage, law=law, **_field_fields(precision, **kwargs)
+    )
+
+
 def _record(precision, *, kind="response", **kwargs):
     return ox.PixelDiscrepancy(
         frame="detector",
@@ -162,6 +174,14 @@ def test_pixel_correction_and_shot_noise(precision, kind):
             assert np.asarray(actual).tobytes() == np.asarray(original).tobytes()
         np.testing.assert_array_equal(result.total(), rates.total())
         _assert_ulps(selected.detector_offset(), [[0, 0.5, -0.25]], precision)
+        plan = ox.FramePlan(1.0, 1)
+        mean, variance = selected.detector.mean_and_variance(
+            result, plan, offset=selected.detector_offset()
+        )
+        _assert_ulps(
+            mean, rates.total() + _array([[[0, 0.5, -0.25]]], precision), precision
+        )
+        _assert_ulps(variance, rates.total(), precision)
         return
 
     gain = _array([1, 0, -0.5] if kind == "infeasible" else [1, 1.5, 0.75], precision)
@@ -170,6 +190,12 @@ def test_pixel_correction_and_shot_noise(precision, kind):
     _assert_ulps(result.total(), rates.total() * gain, precision)
     assert selected.detector_offset() is None
     assert result.status == (ox.INFEASIBLE_RATE if kind == "infeasible" else 0)
+    if kind == "response":
+        plan = ox.FramePlan(1.0, 1)
+        mean, variance = selected.detector.mean_and_variance(result, plan)
+        before = selected.detector.mean_and_variance(rates, plan)
+        _assert_ulps(mean, before[0] * gain, precision)
+        _assert_ulps(variance, before[1] * gain, precision)
 
     doubled = selected.detector_frame(_rates(precision, stellar_factor=2))
     _assert_ulps(doubled.planet, result.planet, precision)
@@ -195,12 +221,7 @@ def test_stacked_pixel_corrections(precision):
     other = replace(_record(precision, correction=(0.25, 1.0)), origin_yx=(0, 0))
     offset = replace(response, kind="offset")
     other_offset = replace(other, kind="offset")
-    field = ox.FieldDiscrepancy(
-        frame="mask",
-        stage="occulter",
-        law="transmission",
-        **_record_fields(precision, domain=_domain()),
-    )
+    field = _field(precision, law="transmission", domain=_domain())
     rates = _rates(precision)
     expected = [[[1.25, 6.0, 3.0]]]
     for records in ((response, other), (other, response)):
@@ -220,7 +241,7 @@ def test_stacked_pixel_corrections(precision):
 
 @vv.case("detector-readout", "code-verification")
 @pytest.mark.parametrize(
-    "failure", ["bounds", "negative_origin", "variance", "type", "aperture", "spatial"]
+    "failure", ["bounds", "negative_origin", "type", "aperture", "spatial"]
 )
 def test_detector_rejects_incompatible_records(precision, failure):
     """Fails if placement clips an invalid origin or installation bypasses checks.
@@ -234,10 +255,6 @@ def test_detector_rejects_incompatible_records(precision, failure):
     if failure == "type":
         with pytest.raises(TypeError, match="discrepancies"):
             _selected(object())
-    elif failure == "variance":
-        rates = _rates(precision, variance=rates)
-        with pytest.raises(NotImplementedError, match="variance"):
-            _selected(record).detector_frame(rates)
     elif failure == "aperture":
         rates = ox.Rates(BANDS, "electron", planet=_array([4], precision), n_pix=2)
         with pytest.raises(ValueError, match="per-pixel"):
@@ -443,7 +460,7 @@ def test_off_span_projection_rounding(precision):
         names=(AXIS, "pointing_y_arcsec"),
         scale=(1, 1),
         margin=(0, 0),
-        off_span_tolerance=1e-14,
+        off_span_tolerance=5 * np.finfo(precision).eps * 1100.1,
     )
     assert domain.span.shape == (2, 1)
     step = 20 * np.finfo(precision).eps * 1100.1
@@ -666,9 +683,7 @@ def test_field_record_digest(precision, field):
         precision: Active floating-point dtype.
         field: Record field to vary.
     """
-    record = ox.FieldDiscrepancy(
-        frame="mask", stage="occulter", law="opd", **_record_fields(precision)
-    )
+    record = _field(precision)
     changes = {
         "frame": "post_mask_pupil",
         "stage": "lyot",
@@ -866,15 +881,17 @@ def test_merge_status_broadcasts():
     np.testing.assert_array_equal(ox.merge_status(), np.int32(0))
 
 
-class _ToyBasis(eqx.Module):
+class _ToyBasis(ox.AbstractBasis):
+    """Modes of shape (nodes, k, ny, nx); the map of a node is its mode sum."""
+
     modes: jax.Array
 
     @property
     def size(self):
-        return 1
+        return self.modes.shape[1]
 
-    def evaluate(self, grid):
-        return self.modes * grid.step
+    def map(self, coeffs, node=0):
+        return jnp.tensordot(coeffs, self.modes[node], axes=1)
 
 
 @vv.case("observatory", "code-verification")
@@ -886,15 +903,10 @@ def test_basis_object_map_and_digest(precision, field):
         precision: Active floating-point dtype.
         field: Whether the record corrects an optical field.
     """
-    if field:
-        record = ox.FieldDiscrepancy(
-            frame="mask", stage="occulter", law="opd", **_record_fields(precision)
-        )
-    else:
-        record = _record(precision)
-    toy = _ToyBasis(_array([[[0.5, -0.25]]], precision))
+    record = _field(precision) if field else _record(precision, correction=(1.0, -1.0))
+    toy = _ToyBasis(_array([[[[1.0, -1.0]]]], precision))
     implicit = replace(record, basis=toy)
-    expected = [[1, -0.5]]
+    expected = [[2, -2]]
 
     @jax.jit
     def correction(modes):
@@ -903,21 +915,59 @@ def test_basis_object_map_and_digest(precision, field):
     np.testing.assert_array_equal(correction(toy.modes), expected)
     np.testing.assert_array_equal(replace(implicit, coefficients=[2.0]).map, expected)
     np.testing.assert_array_equal(replace(record, coefficients=[2.0]).map, expected)
-    changed = replace(implicit, basis=_ToyBasis(_array([[[0.25, -0.25]]], precision)))
+    changed = replace(implicit, basis=_ToyBasis(_array([[[[-1.0, 1.0]]]], precision)))
     assert implicit.digest != changed.digest
+
+
+@vv.case("observatory", "code-verification")
+def test_field_basis_map_takes_a_node(precision):
+    """Fails if a node-aware basis is coerced to one grid or ignores its node.
+
+    Two nodes carry different modes of unit RMS, so each node's map is its own.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    modes = _array([[[[1.0, -1.0]]], [[[-1.0, 1.0]]]], precision)
+    record = replace(_field(precision), basis=_ToyBasis(modes), coefficients=[3.0])
+    np.testing.assert_array_equal(record.map, [[3, -3]])
+    np.testing.assert_array_equal(record.map_at(0), [[3, -3]])
+    np.testing.assert_array_equal(record.map_at(1), [[-3, 3]])
+    both = jax.jit(jax.vmap(record.map_at))(jnp.arange(2))
+    np.testing.assert_array_equal(both, [[[3, -3]], [[-3, 3]]])
+    with pytest.raises(ValueError, match="node"):
+        _field(precision).map_at(1)
+
+
+@vv.case("observatory", "code-verification")
+def test_evaluate_only_basis_is_refused(precision):
+    """Fails if the retired evaluate(grid) protocol still installs.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+
+    class Retired:
+        size = 1
+
+        def evaluate(self, grid):
+            return jnp.ones((1, *grid.shape))
+
+    with pytest.raises(TypeError, match="AbstractBasis"):
+        replace(_field(precision), basis=Retired())
 
 
 @vv.case("observatory", "code-verification")
 @pytest.mark.parametrize(
     ("modes", "overrides", "message"),
     [
-        ([[[0.5]]], {}, "basis"),
-        ([[[0.5, -0.25]], [[0.5, 0.0]]], {}, "basis"),
-        ([[[0.5, -0.25]]], {"support": [[True, False]]}, "support"),
-        ([[[np.inf, 0.0]]], {}, "basis"),
-        ([[[0.5, -0.25]]], {"coefficients": [1.0, 2.0]}, "coefficients"),
-        ([[[0.5, -0.25]]], {"prior_mean": []}, "prior_mean"),
-        ([[[0.5, -0.25]]], {"prior_root": [[0.0], [1.0]]}, "prior_root"),
+        ([[[[0.5]]]], {}, "basis"),
+        ([[[[0.5, -0.25]], [[0.5, 0.0]]]], {}, "coefficients"),
+        ([[[[0.5, -0.25]]]], {"support": [[True, False]]}, "support"),
+        ([[[[np.inf, 0.0]]]], {}, "basis"),
+        ([[[[0.5, -0.25]]]], {"coefficients": [1.0, 2.0]}, "coefficients"),
+        ([[[[0.5, -0.25]]]], {"prior_mean": []}, "prior_mean"),
+        ([[[[0.5, -0.25]]]], {"prior_root": [[0.0], [1.0]]}, "prior_root"),
     ],
 )
 def test_basis_object_rejects_inconsistent_record(precision, modes, overrides, message):
@@ -1365,12 +1415,7 @@ def test_field_record_refuses_the_entrance_pupil_stage(precision):
         precision: Active floating-point dtype.
     """
     with pytest.raises(ValueError, match="wavefront"):
-        ox.FieldDiscrepancy(
-            frame="post_mask_pupil",
-            stage="entrance_pupil",
-            law="opd",
-            **_record_fields(precision),
-        )
+        _field(precision, frame="post_mask_pupil", stage="entrance_pupil")
 
 
 @vv.case("observatory", "code-verification")
@@ -1571,3 +1616,228 @@ def test_variance_status_merges_distinct_upstream_words(precision):
     view = _selected(head=ox.GaussianDetector)
     out = view.detector_frame(rates)
     assert out.status == ox.OUT_OF_LINEAR_RANGE | ox.HEAD_ACCURACY
+
+
+def _only_coefficient_grads(grads):
+    """Return the paths of nonzero gradients outside the coefficient leaf."""
+    return [
+        jax.tree_util.keystr(path)
+        for path, leaf in jax.tree_util.tree_leaves_with_path(grads)
+        if path[0].name != "coefficients" and np.any(np.asarray(leaf))
+    ]
+
+
+@vv.case("observatory", "code-verification")
+@pytest.mark.parametrize("kind", ["dense", "index", "object"])
+def test_only_coefficients_are_fit_leaves(precision, kind):
+    """Fails if a certified array can be trained beside the shared coefficients.
+
+    The loss reads the record's map, its domain status and the detector frame.
+    Every array except the coefficients must have no gradient, and the
+    coefficient gradient is the exact linear value.
+
+    Args:
+        precision: Active floating-point dtype.
+        kind: Dense array, index basis or basis object.
+    """
+    record = _record(precision, domain=_domain())
+    expected = [4.75]
+    if kind == "index":
+        record = replace(
+            record,
+            basis=ox.IndexBasis([[0, 0], [0, 1]], _array([0.5, -0.25], precision)),
+            coefficients=_array([1, 1], precision),
+            prior_mean=_array([0, 0], precision),
+            prior_root=_array(np.zeros((2, 0)), precision),
+        )
+        expected = [23.5, -18.75]
+    elif kind == "object":
+        record = replace(record, basis=_ToyBasis(_array([[[[0.5, -0.25]]]], precision)))
+    rates = _rates(precision)
+
+    def loss(item):
+        frame = _selected(item).detector_frame(rates, conditions={AXIS: 0.0})
+        return item.map.sum() + frame.total().sum()
+
+    grads = eqx.filter_grad(loss)(record)
+    assert _only_coefficient_grads(grads) == []
+    np.testing.assert_array_equal(grads.coefficients, expected)
+
+
+@vv.case("observatory", "code-verification")
+def test_transmission_is_real_and_amplitude_only(precision):
+    """Fails if a complex basis or coefficient reaches the transmission law.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    with pytest.raises(TypeError, match="real"):
+        _field(precision, law="transmission", coefficients=[1j])
+    with pytest.raises(TypeError, match="real"):
+        _field(precision, law="transmission", basis=[[[1j, -1j]]])
+    complex_modes = _ToyBasis(jnp.asarray([[[[1j, -1j]]]]))
+    with pytest.raises(TypeError, match="amplitude"):
+        replace(_field(precision, law="transmission"), basis=complex_modes)
+
+
+@vv.case("observatory", "code-verification")
+@pytest.mark.parametrize(
+    ("mode", "support", "valid"),
+    [
+        ([[1.0, -1.0]], [[True, True]], True),
+        ([[1.0 + 5e-7, -1.0 - 5e-7]], [[True, True]], True),
+        ([[1.0 + 4e-6, -1.0 - 4e-6]], [[True, True]], False),
+        ([[0.5, -0.25]], [[True, True]], False),
+        ([[0.0, 0.0]], [[True, True]], False),
+        ([[1.0, 0.0]], [[True, False]], True),
+        ([[2.0, 0.0]], [[True, False]], False),
+    ],
+)
+def test_field_modes_have_unit_rms_over_the_support(precision, mode, support, valid):
+    """Fails if a field mode that is not unit RMS on its support installs.
+
+    The tolerance is 1e-6 on the RMS, computed in float64 from the stored values.
+
+    Args:
+        precision: Active floating-point dtype.
+        mode: Mode image on the 1 by 2 grid.
+        support: Correction support.
+        valid: Whether the record should be accepted.
+    """
+    fields = dict(basis=_array([mode], precision), support=support)
+    if valid:
+        _field(precision, **fields)
+    else:
+        with pytest.raises(ValueError, match="unit RMS"):
+            _field(precision, **fields)
+
+
+@vv.case("observatory", "code-verification")
+def test_domain_refuses_a_scale_the_precision_cannot_resolve(precision):
+    """Fails if a domain built where its geometry cannot be represented installs.
+
+    One coordinate sits at 1 / eps with a spread of one unit and a scale of
+    one: a query one unit off the line rounds back onto it. A second domain has
+    a spread of one unit in the last place.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    eps = float(jnp.finfo(precision).eps)
+    build = ox.CalibrationDomain.from_points
+    with pytest.raises(ValueError, match="resolve"):
+        build(
+            [[-1.0, 1 / eps], [1.0, 1 / eps]],
+            names=("x", "y"),
+            scale=(1.0, 1.0),
+            margin=(0.0, 0.0),
+            off_span_tolerance=1e-5,
+        )
+    with pytest.raises(ValueError, match="spread"):
+        build(
+            [[1.0], [1.0 + eps]],
+            names=("x",),
+            scale=(eps,),
+            margin=(0.0,),
+            off_span_tolerance=1e-5,
+        )
+    resolved = build(
+        [[-1.0, 1.0], [1.0, 1.0]],
+        names=("x", "y"),
+        scale=(1.0, 1.0),
+        margin=(0.0, 0.0),
+        off_span_tolerance=1e-5,
+    )
+    assert not bool(resolved.contains(_array([0.0, 1.0 + 1e-3], precision)))
+
+
+@vv.case("observatory", "code-verification")
+@pytest.mark.float64_only(reason="Observation.bind requires float64")
+def test_accepted_estimand_must_meet_the_information_budget(certified):
+    """Fails if an estimand marked accepted below the budget is certified.
+
+    Args:
+        certified: Matching record, view, observation and conditions.
+    """
+    record, selected, observation, options = certified
+    low = ox.EstimandResult(*ESTIMAND, 0.5, (1.0, 0.9, 1.1), True)
+    record = replace(record, certificate=replace(record.certificate, estimands=(low,)))
+    labels = ox.check_discrepancy(
+        record, selected, observation, (ESTIMAND,), role="training", **options
+    )
+    assert labels == ("estimand:point:planet",)
+    with pytest.raises(ValueError, match="estimand:point:planet"):
+        ox.check_discrepancy(record, selected, observation, (ESTIMAND,), **options)
+
+
+@vv.case("detector-readout", "code-verification")
+@pytest.mark.parametrize("with_field", [False, True])
+def test_conditions_without_pixel_records_raise(precision, with_field):
+    """Fails if exposure conditions are silently dropped with no pixel record.
+
+    Args:
+        precision: Active floating-point dtype.
+        with_field: Whether an optical record is installed.
+    """
+    view = _selected(*((_field(precision),) if with_field else ()))
+    with pytest.raises(NotImplementedError, match="no detector response records"):
+        view.detector_frame(_rates(precision), conditions={AXIS: 0.0})
+
+
+@vv.case("detector-readout", "code-verification")
+@pytest.mark.parametrize("kind", ["response", "offset"])
+def test_response_scales_delivered_variance_by_the_squared_gain(precision, kind):
+    """Fails if a response leaves the variance record unscaled or an offset scales it.
+
+    Multiplying the rates by a gain g multiplies their variance by g squared.
+
+    Args:
+        precision: Active floating-point dtype.
+        kind: Pixel record kind.
+    """
+    selected = _selected(_record(precision, kind=kind), head=ox.GaussianDetector)
+    variance = _rates(precision, stellar_factor=3)
+    rates = _rates(precision, variance=variance)
+    result = selected.detector_frame(rates)
+    gain = _array([1, 1.5, 0.75] if kind == "response" else [1, 1, 1], precision)
+    for name in rates.component_names():
+        _assert_ulps(
+            getattr(result.variance, name), getattr(variance, name) * gain**2, precision
+        )
+        _assert_ulps(getattr(result, name), getattr(rates, name) * gain, precision)
+    if kind == "response":
+        weighted = ox.Rates(BANDS, "electron", planet=_array([4], precision), n_pix=2)
+        with pytest.raises(ValueError, match="per-pixel"):
+            selected.detector_frame(_rates(precision, variance=weighted))
+
+
+@vv.case("detector-readout", "code-verification")
+@pytest.mark.float64_only(reason="Detector scoring requires float64")
+@pytest.mark.parametrize("kind", ["response", "offset"])
+def test_domain_wall_through_the_detector_score(precision, kind):
+    """Fails if the actual detector head scores a proposal outside the domain.
+
+    The score is the head's own log density of a bound exposure, batched under
+    jit and vmap, with exact negative infinity beyond the inclusive boundary.
+
+    Args:
+        precision: Active floating-point dtype.
+        kind: Pixel record whose domain contributes the status.
+    """
+    head = ox.GaussianDetector if kind == "offset" else ox.IdealDetector
+    selected = _selected(_record(precision, kind=kind, domain=_domain()), head=head)
+    observation = bound(selected.detector, [[[1, 2, 3]]], ox.FramePlan(1.0, 1))
+    rates = _rates(precision)
+
+    def score(x):
+        conditions = {AXIS: x}
+        frame = selected.detector_frame(rates, conditions=conditions)
+        offset = selected.detector_offset(conditions=conditions)
+        return selected.detector.log_prob(observation, frame, offset=offset)
+
+    samples = _array([0.5, 1.0, 1.125, 1.25], precision)
+    values = np.asarray(jax.jit(jax.vmap(score))(samples))
+    assert np.all(np.isfinite(values[:2]))
+    np.testing.assert_array_equal(values[2:], [-np.inf, -np.inf])
+    np.testing.assert_array_equal(values[:2], [score(samples[0]), score(samples[1])])
+    assert np.isfinite(jax.grad(score)(samples[0]))

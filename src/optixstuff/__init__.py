@@ -33,6 +33,7 @@ from optixstuff.detector import (
     PoissonDetector,
 )
 from optixstuff.discrepancy import (
+    AbstractBasis,
     AbstractDiscrepancy,
     CalibrationDomain,
     Certificate,
@@ -121,6 +122,7 @@ __all__ = [  # noqa: RUF022
     "PLANE_QUANTITIES",
     "AbstractCoronagraph",
     "AbstractDetector",
+    "AbstractBasis",
     "AbstractDiscrepancy",
     "AbstractDisperser",
     "AbstractImagingCoronagraph",
