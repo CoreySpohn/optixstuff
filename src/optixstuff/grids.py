@@ -1895,20 +1895,20 @@ def _axis_overlaps_traced(
 ):
     """Traced twin of ``_axis_overlaps`` for a target center moved by ``shift``.
 
-    The host part of the edges is formed in binary64 and only the shift term is
-    traced, so a zero shift reproduces the host weights to rounding. The weights
-    are built in at least float32.
+    The distance from every target edge to every source pixel center is formed in
+    binary64 on the host, so only that distance and the traced shift term are
+    rounded to the working dtype. Source pixels more than one pixel from an edge
+    are clipped to zero weight, so the rounding stays at the scale of the
+    weights however large the grid is. The weights are built in at least
+    float32.
     """
     work = jnp.promote_types(dtype, jnp.float32)
-    base = (np.arange(n_target + 1) - 0.5 - target_center) * step + source_center
-    edges = jnp.asarray(base, dtype=work) - jnp.asarray(shift, dtype=work) * step
-    left = jnp.minimum(edges[1:], edges[:-1])
-    right = jnp.maximum(edges[1:], edges[:-1])
-    src = jnp.arange(n_source, dtype=work)
-    return jnp.maximum(
-        0,
-        jnp.minimum(right[:, None], src + 0.5) - jnp.maximum(left[:, None], src - 0.5),
-    )
+    edges = (np.arange(n_target + 1) - 0.5 - target_center) * step + source_center
+    relative = jnp.asarray(edges[:, None] - np.arange(n_source), dtype=work)
+    relative = relative - jnp.asarray(shift, dtype=work) * jnp.asarray(step, work)
+    left = jnp.minimum(relative[1:], relative[:-1])
+    right = jnp.maximum(relative[1:], relative[:-1])
+    return jnp.maximum(0, jnp.minimum(right, 0.5) - jnp.maximum(left, -0.5))
 
 
 @jax.tree_util.register_dataclass
@@ -1965,11 +1965,12 @@ def footprint_overlap(
     target grid whose map to the source is diagonal (axis-aligned, same
     orientation): the result carries traced ``axes`` weights that are
     piecewise linear in the shift, and is for use inside that transformation.
-    The weights are formed in at least float32. Where a target edge meets a
-    source pixel edge the weight has a kink; autodiff takes the midpoint
-    subgradient there, so a fit should not sit exactly on one. A rotated or
-    sheared map, or a sequence of grids, needs host geometry and raises
-    ``ValueError`` for a traced shift.
+    The weights are formed in at least float32, and the result keeps the
+    nominal target grid, where a concrete shift gives the shifted grid. Where a
+    target edge meets a source pixel edge the weight has a kink; autodiff takes
+    the midpoint subgradient there, so a fit should not sit exactly on one. A
+    rotated or sheared map, or a sequence of grids, needs host geometry and
+    raises ``ValueError`` for a traced shift.
 
     Args:
         source: Source grid.
@@ -1990,16 +1991,23 @@ def footprint_overlap(
     if center_shift is not None:
         if holds_tracer(center_shift):
             traced_shift = jnp.asarray(center_shift)
-            if traced_shift.shape != (2,):
-                raise ValueError("center_shift must be a pair (dy, dx)")
+            if traced_shift.shape != (2,) or not (
+                jnp.issubdtype(traced_shift.dtype, jnp.floating)
+                or jnp.issubdtype(traced_shift.dtype, jnp.integer)
+            ):
+                raise ValueError("center_shift must be a pair (dy, dx) of real numbers")
             if not isinstance(cells, PixelGrid) and len(tuple(cells)) != 1:
                 raise ValueError(
                     "a traced center_shift needs one target grid, not a sequence"
                 )
         else:
-            shift = np.asarray(center_shift, dtype=np.float64)
-            if shift.shape != (2,) or not np.all(np.isfinite(shift)):
-                raise ValueError("center_shift must be a pair of finite numbers")
+            shift = np.asarray(center_shift)
+            if (
+                shift.shape != (2,)
+                or shift.dtype.kind not in "iuf"
+                or not np.all(np.isfinite(shift))
+            ):
+                raise ValueError("center_shift must be a pair of finite real numbers")
             dy, dx = map(float, shift)
             if isinstance(cells, PixelGrid):
                 cells = replace(

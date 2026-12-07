@@ -31,10 +31,10 @@ from optixstuff.grids import (
 )
 @pytest.mark.parametrize("shift", [(0.3, -0.45), (1.0, 2.25), (-0.7, 0.15)])
 def test_traced_weights_match_host(source, target, shift, precision):
-    """Both builds agree within eight unit-weight ulps for these small grids.
+    """Both builds agree within sixteen unit-weight ulps for these small grids.
 
-    Distributing the shift before subtracting source edges can round the
-    edge coordinates differently even though the interval algebra is exact.
+    The host forms absolute edges and the traced build forms edge-to-center
+    distances, so each rounds the same exact interval algebra differently.
 
     Args:
         source: Grid supplying the integrated pixels.
@@ -48,7 +48,7 @@ def test_traced_weights_match_host(source, target, shift, precision):
     for weights, reference in zip(actual, expected, strict=True):
         assert weights.dtype == precision
         np.testing.assert_allclose(
-            weights, reference, rtol=0, atol=ulps(8, precision.type(1))
+            weights, reference, rtol=0, atol=ulps(16, precision.type(1))
         )
 
 
@@ -227,3 +227,39 @@ def test_traced_shift_keeps_flat_output_for_one_grid_sequence():
         return integrate_footprints(image, overlap)
 
     assert collect(jnp.zeros(2)).shape == (4,)
+
+
+@pytest.mark.float32_only(reason="host edges near 500 are rounded at 1e-13 in float64")
+def test_traced_weights_stay_accurate_on_a_large_grid(precision):
+    """Edge-to-center distances come from the host, so weights keep unit accuracy.
+
+    Rounding absolute edge positions near 500 to float32 would cost about 6e-5
+    per weight, hundreds of ulps. The binary64 host build is the reference.
+
+    Args:
+        precision: Float dtype selected by the precision lane.
+    """
+    source = PixelGrid.regular((512, 512), 1, "pixel")
+    target = PixelGrid.regular((128, 128), 4, "pixel")
+    shift = (0.3, -0.45)
+    traced = jax.jit(lambda s: footprint_overlap(source, target, center_shift=s).axes)
+    actual = traced(jnp.asarray(shift, dtype=precision))
+    expected = footprint_overlap(source, target, center_shift=shift).axes
+    for weights, reference in zip(actual, expected, strict=True):
+        np.testing.assert_allclose(
+            weights, reference, rtol=0, atol=ulps(8, precision.type(1))
+        )
+
+
+@pytest.mark.parametrize("bad", [np.zeros(2, bool), np.zeros(2, complex)])
+def test_shift_rejects_non_real_dtype(bad):
+    """Neither a concrete nor a traced shift may be silently cast to real.
+
+    Args:
+        bad: Boolean or complex pair.
+    """
+    grid = PixelGrid.regular((3, 3), 1, "pixel")
+    with pytest.raises(ValueError, match="real numbers"):
+        footprint_overlap(grid, grid, center_shift=bad)
+    with pytest.raises(ValueError, match="real numbers"):
+        jax.jit(lambda s: footprint_overlap(grid, grid, center_shift=s))(bad)
