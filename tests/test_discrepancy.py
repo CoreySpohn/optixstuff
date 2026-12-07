@@ -371,18 +371,123 @@ def test_constant_stellar_coordinate(precision):
 
 
 @vv.case("observatory", "code-verification")
-def test_nondyadic_training_boundary(precision):
+@pytest.mark.parametrize(
+    ("start", "end", "step"), [(0.1, 0.2, 1e-5), (1000.0, 1000.2, 1e-3)]
+)
+def test_nondyadic_training_boundary(precision, start, end, step):
     """Fails if rounding the hull makes a stored training endpoint infeasible.
 
     Args:
         precision: Active floating-point dtype.
+        start: Lower training endpoint.
+        end: Upper training endpoint.
+        step: Offset that puts a query outside the represented interval.
     """
-    domain = _domain([[0.1], [0.2]])
-    query = _array([[0.09999], [0.1], [0.2], [0.20001]], precision)
+    domain = _domain([[start], [end]])
+    query = _array([[start - step], [start], [end], [end + step]], precision)
     expected = [False, True, True, False]
     np.testing.assert_array_equal(
         jax.jit(ox.CalibrationDomain.contains)(domain, query), expected
     )
+
+
+@vv.case("observatory", "code-verification")
+@pytest.mark.parametrize("dimension", [2, 3])
+@pytest.mark.parametrize("scale", [0.001, 1.0, 1000.0])
+def test_nondyadic_training_faces(precision, dimension, scale):
+    """Fails if dot-product rounding excludes vertices or masks extrapolation.
+
+    Args:
+        precision: Active floating-point dtype.
+        dimension: Full affine rank of the training points.
+        scale: Raw units per scaled coordinate.
+    """
+    rng = np.random.default_rng(0)
+    contains = jax.jit(jax.vmap(ox.CalibrationDomain.contains, in_axes=(None, 0)))
+    for points in rng.uniform(-1, 1, (12, 5, dimension)):
+        domain = ox.CalibrationDomain.from_points(
+            points,
+            names=tuple(f"condition_{i}" for i in range(dimension)),
+            scale=np.full(dimension, scale),
+            margin=np.zeros(dimension),
+            off_span_tolerance=1e-15,
+        )
+        assert domain.span.shape == (dimension, dimension)
+        span = np.asarray(domain.span, dtype=np.float64)
+        normal = np.asarray(domain.normals[0], dtype=np.float64)
+        scaled = (points - np.asarray(domain.origin)) / scale
+        coords = scaled @ span
+        vertex = np.argmax(coords @ normal)
+        bound = max(1.0, np.abs(coords[vertex]) @ np.abs(normal))
+        step = 10 * (dimension + 2) * np.finfo(precision).eps * bound
+        outside = points[vertex] + scale * step * (span @ normal)
+        query = _array(np.vstack((points, outside)), precision)
+        np.testing.assert_array_equal(contains(domain, query), [True] * 5 + [False])
+
+
+@vv.case("observatory", "code-verification")
+def test_off_span_projection_rounding(precision):
+    """Fails if rounding rejects an on-span point or hides an off-span point.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    domain = ox.CalibrationDomain.from_points(
+        [[-1100.1, -1100.1], [1100.1, 1100.1]],
+        names=(AXIS, "pointing_y_arcsec"),
+        scale=(1, 1),
+        margin=(0, 0),
+        off_span_tolerance=1e-14,
+    )
+    assert domain.span.shape == (2, 1)
+    step = 20 * np.finfo(precision).eps * 1100.1
+    points = _array([[1100.1, 1100.1], [550.05, 550.05 + step]], precision)
+    np.testing.assert_array_equal(
+        jax.jit(jax.vmap(domain.contains))(points), [True, False]
+    )
+
+
+@vv.case("observatory", "code-verification")
+def test_rank_zero_holdouts():
+    """Fails if a rank-zero holdout is eligible without a matching training row."""
+    assert ox.eligible_holdouts(
+        [[0.0], [0.0], [2e-6]],
+        names=(AXIS,),
+        scale=(1.0,),
+        off_span_tolerance=1e-5,
+    ) == (True, True, False)
+
+
+@vv.case("observatory", "code-verification")
+@pytest.mark.parametrize("entry", ["direct", "fit", "holdouts"])
+def test_off_span_tolerance_requires_positive(entry):
+    """Fails if any domain entry point accepts a zero rank cutoff.
+
+    Args:
+        entry: Constructor or host operation being checked.
+    """
+    points = [[-1.0], [0.0], [1.0]]
+    options = dict(names=(AXIS,), scale=(1.0,), off_span_tolerance=0.0)
+    with pytest.raises(ValueError, match="off_span_tolerance"):
+        if entry == "direct":
+            replace(_domain(), off_span_tolerance=0.0)
+        elif entry == "fit":
+            ox.CalibrationDomain.from_points(points, margin=(0.0,), **options)
+        else:
+            ox.eligible_holdouts(points, **options)
+
+
+@vv.case("observatory", "code-verification")
+def test_degenerate_training_hull():
+    """Fails if a simplex below hull precision leaks a QhullError."""
+    with pytest.raises(ValueError, match="degenerate training points"):
+        ox.CalibrationDomain.from_points(
+            [[-1.0, 0.0], [0.0, 1e-16], [1.0, 0.0]],
+            names=(AXIS, "pointing_y_arcsec"),
+            scale=(1.0, 1.0),
+            margin=(0.0, 0.0),
+            off_span_tolerance=1e-18,
+        )
 
 
 def _zero_point(precision, *, gain=2.0):
@@ -479,7 +584,7 @@ def test_certificate_scope(precision, certified, label):
     elif label == "outside_footprint":
         footprint = jnp.asarray([[True, False, True]])
         record = replace(record, footprint=footprint)
-        cert = replace(cert, footprint=stamp_value(footprint))
+        cert = replace(cert, record=record.digest, footprint=stamp_value(footprint))
         label = "footprint"
     elif label == "zero_point":
         selected = _selected(zero_point=_zero_point(precision, gain=4.0))
@@ -488,6 +593,7 @@ def test_certificate_scope(precision, certified, label):
             [[-1, 3], [1, 3]], names=(AXIS, STELLAR), zero_point="different"
         )
         record = replace(record, domain=domain)
+        cert = replace(cert, record=record.digest)
         options["conditions"] = {AXIS: 0, STELLAR: 3}
         label = "zero_point"
     elif label == "record":
@@ -516,6 +622,83 @@ def test_certificate_scope(precision, certified, label):
 
 @vv.case("observatory", "code-verification")
 @pytest.mark.float64_only(reason="Observation.bind requires float64")
+@pytest.mark.parametrize("field", ["domain", "kind", "origin_yx", "support"])
+def test_certificate_binds_record_scope(precision, certified, field):
+    """Fails if a changed scope retains the certified record digest.
+
+    Args:
+        precision: Active floating-point dtype.
+        certified: Matching record, view, observation and conditions.
+        field: Record field to change while holding the certificate fixed.
+    """
+    record, selected, observation, options = certified
+    if field == "support":
+        record = replace(record, basis=_array([[[0.5, 0.0]]], precision))
+        record = replace(
+            record, certificate=replace(record.certificate, record=record.digest)
+        )
+    changes = {
+        "domain": _domain([[-2], [2]]),
+        "kind": "offset",
+        "origin_yx": (0, 0),
+        "support": [[True, False]],
+    }
+    changed = replace(record, **{field: changes[field]})
+    assert changed.digest != record.digest
+    with pytest.raises(ValueError, match=r"failed: record$"):
+        ox.check_discrepancy(changed, selected, observation, (ESTIMAND,), **options)
+
+
+@vv.case("observatory", "code-verification")
+@pytest.mark.parametrize(
+    "field", ["frame", "stage", "law", "grid", "footprint", "coefficients"]
+)
+def test_field_record_digest(precision, field):
+    """Fails if field scope is omitted from the digest or live coefficients bind it.
+
+    Args:
+        precision: Active floating-point dtype.
+        field: Record field to vary.
+    """
+    record = ox.FieldDiscrepancy(
+        frame="mask", stage="occulter", law="opd", **_record_fields(precision)
+    )
+    changes = {
+        "frame": "post_mask_pupil",
+        "stage": "lyot",
+        "law": "transmission",
+        "grid": ox.PixelGrid.regular((1, 2), 2, "pixel"),
+        "footprint": [[True, False, True]],
+        "coefficients": [2.0],
+    }
+    changed = replace(record, **{field: changes[field]})
+    assert (changed.digest == record.digest) == (field == "coefficients")
+
+
+@vv.case("observatory", "code-verification")
+@pytest.mark.float64_only(reason="Observation.bind requires float64")
+@pytest.mark.parametrize("role", ["science", "training"])
+def test_certificate_requires_estimands(certified, role):
+    """Fails if an empty estimand request is treated as certified.
+
+    Args:
+        certified: Matching record, view, observation and conditions.
+        role: Certificate consumer.
+    """
+    record, selected, observation, options = certified
+    if role == "science":
+        with pytest.raises(ValueError, match="no_estimands"):
+            ox.check_discrepancy(
+                record, selected, observation, (), role=role, **options
+            )
+    else:
+        assert ox.check_discrepancy(
+            record, selected, observation, (), role=role, **options
+        ) == ("no_estimands",)
+
+
+@vv.case("observatory", "code-verification")
+@pytest.mark.float64_only(reason="Observation.bind requires float64")
 def test_certificate_without_folds(certified):
     """Fails if an empty fold set uses the hull or loses a stored training point.
 
@@ -526,8 +709,9 @@ def test_certificate_without_folds(certified):
     domain = jax.tree.map(
         lambda leaf: leaf.astype(jnp.float32), _domain([[-0.1], [0.2]])
     )
+    record = replace(record, domain=domain)
     record = replace(
-        record, domain=domain, certificate=replace(record.certificate, folds=())
+        record, certificate=replace(record.certificate, folds=(), record=record.digest)
     )
     with pytest.raises(ValueError, match="domain"):
         ox.check_discrepancy(record, selected, observation, (ESTIMAND,), **options)
@@ -536,6 +720,57 @@ def test_certificate_without_folds(certified):
         ox.check_discrepancy(record, selected, observation, (ESTIMAND,), **options)
         == ()
     )
+
+
+@vv.case("observatory", "code-verification")
+@pytest.mark.float64_only(reason="Observation.bind requires float64")
+@pytest.mark.parametrize("folds", [(), (("central-dither", 0.0),)])
+def test_certificate_requires_scalar_conditions(certified, folds):
+    """Fails if an array condition is reduced or raises an ambiguous diagnostic.
+
+    Args:
+        certified: Matching record, view, observation and conditions.
+        folds: Eligible folds supplied by the certificate.
+    """
+    record, selected, observation, options = certified
+    record = replace(record, certificate=replace(record.certificate, folds=folds))
+    options["conditions"] = {AXIS: [-1.0, 0.0]}
+    with pytest.raises(ValueError, match=r"conditions.*scalar"):
+        ox.check_discrepancy(record, selected, observation, (ESTIMAND,), **options)
+
+
+@vv.case("observatory", "code-verification")
+@pytest.mark.float64_only(reason="Observation.bind requires float64")
+def test_rank_zero_domain_matches_no_fold_margin(precision, certified):
+    """Fails if rank zero ignores margin, truncates corners, or uses a radial box.
+
+    Args:
+        precision: Active floating-point dtype.
+        certified: Matching record, view, observation and conditions.
+    """
+    record, selected, observation, options = certified
+    names = (AXIS, "pointing_y_arcsec")
+    domain = ox.CalibrationDomain.from_points(
+        [[1.0, 2.0]],
+        names=names,
+        scale=(2.0, 1.0),
+        margin=(0.25, 0.125),
+        off_span_tolerance=1e-5,
+    )
+    record = replace(record, domain=domain)
+    record = replace(
+        record, certificate=replace(record.certificate, folds=(), record=record.digest)
+    )
+    query = _array([[1, 2], [1.5, 2.125], [0.5, 1.875], [1, 2.140625]], precision)
+    actual = jax.jit(jax.vmap(domain.contains))(query)
+    expected = [True, True, True, False]
+    for point, inside in zip(np.asarray(query), expected, strict=True):
+        options["conditions"] = dict(zip(names, point, strict=True))
+        labels = ox.check_discrepancy(
+            record, selected, observation, (ESTIMAND,), role="training", **options
+        )
+        assert labels == (() if inside else ("domain",))
+    np.testing.assert_array_equal(actual, expected)
 
 
 @vv.case("observatory", "code-verification")

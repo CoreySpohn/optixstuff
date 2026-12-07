@@ -21,7 +21,7 @@ from hwoutils.provenance import (
 )
 from jax.typing import ArrayLike
 from jaxtyping import Array
-from scipy.spatial import ConvexHull
+from scipy.spatial import ConvexHull, QhullError
 
 from optixstuff.grids import PixelGrid
 from optixstuff.observation import Observation
@@ -41,7 +41,7 @@ class CalibrationDomain(eqx.Module):
         span: Orthonormal columns in scaled coordinates, shape (d, k).
         normals: Facet normals in span coordinates, shape (f, k).
         offsets: Inclusive facet bounds, including the margin, shape (f,).
-        off_span_tolerance: Scalar residual distance allowed in scaled units.
+        off_span_tolerance: Positive residual distance allowed in scaled units.
         margin: Hull growth per coordinate in scaled units, shape (d,).
         training_points: Training coordinates in raw units, shape (n, d).
         zero_point: Digest defining any stellar-rate coordinate.
@@ -82,7 +82,7 @@ class CalibrationDomain(eqx.Module):
                 raise ValueError(f"{name} must have shape {shape}")
         require_range("scale", self.scale, 0.0, open_low=True)
         require_range("margin", self.margin, 0.0)
-        require_range("off_span_tolerance", self.off_span_tolerance, 0.0)
+        require_range("off_span_tolerance", self.off_span_tolerance, 0.0, open_low=True)
         for name in ("origin", "span", "normals", "offsets", "training_points"):
             require_range(name, getattr(self, name))
 
@@ -97,7 +97,7 @@ class CalibrationDomain(eqx.Module):
             names: Coordinate names with units, in column order.
             scale: Positive raw-unit scale per coordinate, shape (d,).
             margin: Growth per coordinate in scaled units, shape (d,).
-            off_span_tolerance: Distance limit and singular-value cutoff in
+            off_span_tolerance: Positive distance limit and singular-value cutoff in
                 scaled units.
             zero_point: Digest defining any stellar-rate coordinate.
 
@@ -105,8 +105,8 @@ class CalibrationDomain(eqx.Module):
             Domain at the active construction precision.
 
         Raises:
-            ValueError: If inputs have invalid shapes or values, or a
-                stellar-rate coordinate lacks its zero point.
+            ValueError: If inputs have invalid shapes or values, the hull
+                cannot be fit, or a stellar-rate coordinate lacks its zero point.
         """
         names = tuple(names)
         points = _training_array(points, names)
@@ -121,7 +121,7 @@ class CalibrationDomain(eqx.Module):
         require_range("margin", margin, 0.0)
 
         origin, span, normals, offsets = _fit_hull(points, scale, tolerance)
-        # Preserve inclusive training faces after the geometry is narrowed.
+        # Narrowing raw coordinates before centering may shift a training face.
         dtype = float_dtype()
         scaled = (points.astype(dtype) - origin.astype(dtype)) / scale.astype(dtype)
         projected = (scaled @ span.astype(dtype)) @ normals.astype(dtype).T
@@ -143,6 +143,9 @@ class CalibrationDomain(eqx.Module):
     def contains(self, point: ArrayLike | Mapping[str, ArrayLike]) -> Array:
         """Test membership, including the boundary, without host value checks.
 
+        A rank-zero domain uses the margin box around each training point
+        and measures off-span distance beyond the margin in each coordinate.
+
         Args:
             point: Array with final axis d, or a coordinate mapping with
                 broadcastable values.
@@ -158,14 +161,23 @@ class CalibrationDomain(eqx.Module):
             shape = () if isinstance(point, Mapping) else jnp.shape(point)[:-1]
             return jnp.ones(shape, dtype=bool)
         point = _point_array(point, self.names, xp=jnp)
-        return _contains_scaled(
+        rank_zero = self.span.shape[1] == 0
+        if rank_zero:
+            point = point.astype(jnp.result_type(self.training_points, self.scale))
+        inside = _contains_scaled(
             (point - self.origin) / self.scale,
             self.span,
             self.normals,
             self.offsets,
             self.off_span_tolerance,
             xp=jnp,
+            margin=self.margin,
         )
+        if rank_zero:
+            inside &= _within_training_margin(
+                point, self.training_points, self.scale, self.margin, xp=jnp
+            )
+        return inside
 
     @property
     def digest(self) -> str:
@@ -191,7 +203,7 @@ def _domain_scales(scale, tolerance, d):
             "scale must have shape (d,) and off_span_tolerance must be scalar"
         )
     require_range("scale", scale, 0.0, open_low=True)
-    require_range("off_span_tolerance", tolerance, 0.0)
+    require_range("off_span_tolerance", tolerance, 0.0, open_low=True)
     return scale, tolerance
 
 
@@ -201,7 +213,9 @@ def _fit_hull(points, scale, tolerance):
     scaled = (points - origin) / scale
     _, singular, directions = np.linalg.svd(scaled, full_matrices=False)
     rank = min(np.count_nonzero(singular > tolerance), len(points) - 1)
-    span = directions[:rank].T
+    # A full span needs no rotation. This also avoids rounding the coordinates
+    # before the facet dot product.
+    span = np.eye(scaled.shape[1]) if rank == scaled.shape[1] else directions[:rank].T
     k = span.shape[1]
     coords = scaled @ span
     if k == 0:
@@ -210,7 +224,10 @@ def _fit_hull(points, scale, tolerance):
         normals = np.array([[-1.0], [1.0]])
         offsets = np.array([-coords.min(), coords.max()])
     else:
-        equations = ConvexHull(coords).equations
+        try:
+            equations = ConvexHull(coords).equations
+        except QhullError as exc:
+            raise ValueError("cannot fit a hull to degenerate training points") from exc
         normals, offsets = equations[:, :-1], -equations[:, -1]
     return origin, span, normals, offsets
 
@@ -229,13 +246,27 @@ def _point_array(point, names, *, xp):
     return point
 
 
-def _contains_scaled(point, span, normals, offsets, tolerance, *, xp):
-    """Test the residual distance and the inclusive inequalities in the span."""
+def _contains_scaled(point, span, normals, offsets, tolerance, *, xp, margin=0.0):
+    """Test the residual and inclusive facets with a dot-product error allowance."""
+    rank = span.shape[1]
+    rounding = (rank + 2) * xp.finfo(point.dtype).eps
     coords = point @ span
-    residual = point - coords @ span.T
-    near_span = xp.linalg.norm(residual, axis=-1) <= tolerance
-    within_facets = xp.all(coords @ normals.T <= offsets, axis=-1)
-    return xp.all(xp.isfinite(point), axis=-1) & near_span & within_facets
+    facet_slack = rounding * xp.maximum(1.0, xp.abs(coords) @ xp.abs(normals).T)
+    within_facets = xp.all(coords @ normals.T <= offsets + facet_slack, axis=-1)
+    inside = xp.all(xp.isfinite(point), axis=-1) & within_facets
+    if rank < point.shape[-1]:
+        residual = point - coords @ span.T
+        if rank == 0:
+            residual = xp.maximum(xp.abs(residual) - margin, 0.0)
+        residual_slack = rounding * xp.max(xp.abs(point), axis=-1, initial=1.0)
+        inside &= xp.linalg.norm(residual, axis=-1) <= tolerance + residual_slack
+    return inside
+
+
+def _within_training_margin(point, training, scale, margin, *, xp):
+    """Test whether any training row covers the point with its margin box."""
+    distance = xp.abs((training - point[..., None, :]) / scale)
+    return xp.any(xp.all(distance <= margin, axis=-1), axis=-1)
 
 
 def eligible_holdouts(points, *, names, scale, off_span_tolerance) -> tuple[bool, ...]:
@@ -245,15 +276,15 @@ def eligible_holdouts(points, *, names, scale, off_span_tolerance) -> tuple[bool
         points: Training coordinates in raw units, shape (n, d).
         names: Coordinate names with units, in column order.
         scale: Positive raw-unit scale per coordinate, shape (d,).
-        off_span_tolerance: Scaled distance limit and singular-value cutoff.
+        off_span_tolerance: Positive scaled distance limit and singular-value cutoff.
 
     Returns:
         One eligibility flag per row, in input order. A fold needs at least
         two other rows.
 
     Raises:
-        ValueError: If the points, scales or tolerance have invalid shapes
-            or values.
+        ValueError: If the points, scales or tolerance are invalid, or a fold's
+            hull cannot be fit.
     """
     names = tuple(names)
     points = _training_array(points, names)
@@ -268,6 +299,8 @@ def eligible_holdouts(points, *, names, scale, off_span_tolerance) -> tuple[bool
         inside = _contains_scaled(
             (held_out - origin) / scale, span, normals, offsets, tolerance, xp=np
         )
+        if span.shape[1] == 0:
+            inside &= _within_training_margin(held_out, training, scale, 0.0, xp=np)
         eligible.append(bool(inside))
     return tuple(eligible)
 
@@ -313,7 +346,7 @@ class Certificate:
         masks: Digest of the wavelength-dependent scoring mask.
         zero_point: Digest of the installed zero point.
         forward: Build stamps of the forward model used for calibration.
-        record: Digest of the basis, prior mean and prior root.
+        record: Digest of the correction geometry, calibration scope and prior.
         footprint: Digest of the validated detector footprint.
         folds: Eligible fold identifiers and their recorded metrics.
         budgets: Information and bias budgets.
@@ -448,10 +481,30 @@ class AbstractDiscrepancy(eqx.Module, strict=eqx.StrictConfig(force_abstract=Tru
 
     @property
     def digest(self) -> str:
-        """Digest the basis and prior, independent of the live coefficients."""
-        return stamp_tree(
-            (self.basis, self.prior_mean, self.prior_root), label="record"
+        """Digest the correction scope and prior, independent of live coefficients."""
+        facts = dict(
+            basis=self.basis, prior_mean=self.prior_mean, prior_root=self.prior_root
         )
+        for name in (
+            "kind",
+            "origin_yx",
+            "stage",
+            "law",
+            "frame",
+            "grid",
+            "support",
+            "domain",
+            "footprint",
+        ):
+            value = getattr(self, name, None)
+            if value is None:
+                continue
+            if name == "domain":
+                value = value.digest
+                if value == UNKNOWN:
+                    return UNKNOWN
+            facts[name] = value
+        return stamp_tree(facts, label="record")
 
     @property
     def map(self) -> Array:
@@ -661,6 +714,8 @@ def _domain_label(domain, folds, conditions):
         return None
     if conditions is None or any(name not in conditions for name in domain.names):
         return "unverified:domain"
+    if any(np.ndim(conditions[name]) != 0 for name in domain.names):
+        raise ValueError("calibration conditions must be scalar")
     if folds:
         inside = domain.contains(conditions)
     else:
@@ -669,8 +724,9 @@ def _domain_label(domain, folds, conditions):
         point = _point_array(conditions, domain.names, xp=np).astype(
             np.result_type(training, scale), copy=False
         )
-        distance = np.abs((training - point) / scale)
-        inside = np.any(np.all(distance <= np.asarray(domain.margin), axis=-1))
+        inside = _within_training_margin(
+            point, training, scale, np.asarray(domain.margin), xp=np
+        )
     return None if bool(inside) else "domain"
 
 
@@ -692,19 +748,20 @@ def check_discrepancy(
         selected: View that owns the radiometric calibration.
         observation: Individual bound observation, before stacking, whose
             scoring mask and exposure identity are used.
-        estimands: Requested (kind, definition) pairs.
+        estimands: Requested (kind, definition) pairs. Science requires at
+            least one pair.
         role: Science requires every fact. Training returns the diagnostics.
         band: Band for the selected zero point.
         forward: Current forward-model stamps.
-        conditions: Exposure coordinates in raw units.
+        conditions: Scalar exposure coordinates in raw units.
 
     Returns:
         Failed or unverifiable facts in training role, or an empty tuple
         when all checks pass.
 
     Raises:
-        ValueError: If the role is unknown, or science has any failing or
-            unverifiable fact.
+        ValueError: If the role is unknown, conditions are nonscalar, or
+            science has an empty estimand request or a failed or unverifiable fact.
         NotImplementedError: If the certificate uses hierarchical calibration.
     """
     cert = record.certificate
@@ -713,8 +770,9 @@ def check_discrepancy(
     if role not in ("science", "training"):
         raise ValueError("role must be 'science' or 'training'")
 
+    labels = () if estimands else ("no_estimands",)
     if cert is None:
-        labels = ("no_certificate",)
+        labels += ("no_certificate",)
     else:
         valid = observation.valid
         scored = np.asarray(valid).any(axis=0)
@@ -723,7 +781,7 @@ def check_discrepancy(
         accepted = {
             (item.kind, item.definition) for item in cert.estimands if item.accepted
         }
-        labels = tuple(
+        labels += tuple(
             label
             for label in (
                 "scored_in_training"
