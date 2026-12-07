@@ -29,7 +29,12 @@ from optixstuff.pupil import AbstractPupil, check_pupil_matches_frame
 from optixstuff.rates import Rates, _component_shape, _in_frame
 from optixstuff.speckle import AbstractSpeckleField
 from optixstuff.spectral import Band
-from optixstuff.status import INFEASIBLE_RATE, OUT_OF_CALIBRATION_DOMAIN, merge_status
+from optixstuff.status import (
+    INFEASIBLE_RATE,
+    NONFINITE,
+    OUT_OF_CALIBRATION_DOMAIN,
+    merge_status,
+)
 from optixstuff.surface import AbstractSurface
 from optixstuff.zero_point import ZeroPoint
 
@@ -622,8 +627,20 @@ class SelectedInstrument(eqx.Module):
                 inside = record.covers(conditions)
                 if inside.shape != ():
                     raise ValueError("conditions must describe one exposure")
+                # An undefined coordinate is a broken trial, not an
+                # extrapolation, so a forward caller cannot allow it.
+                finite = jnp.all(
+                    jnp.stack(
+                        [
+                            jnp.isfinite(jnp.asarray(conditions[name]))
+                            for name in record.domain.names
+                        ]
+                    )
+                )
                 status = merge_status(
-                    status, jnp.where(inside, 0, OUT_OF_CALIBRATION_DOMAIN)
+                    status,
+                    jnp.where(inside, 0, OUT_OF_CALIBRATION_DOMAIN),
+                    jnp.where(finite, 0, NONFINITE),
                 )
             if record.kind == "response":
                 local = 1 + record.map

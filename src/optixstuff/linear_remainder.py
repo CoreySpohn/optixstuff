@@ -142,8 +142,8 @@ class LinearRemainder(eqx.Module):
             Int32 words with shape (...): NONFINITE where a coefficient is not
             finite, the tolerance is NaN, or a bounded law has a NaN path gain;
             else NO_LINEAR_BOUND where the law is neither exact nor bounded,
-            and OUT_OF_LINEAR_RANGE where its bound exceeds the tolerance. An
-            infinite tolerance accepts any finite bound.
+            and OUT_OF_LINEAR_RANGE where its bound exceeds the tolerance or
+            overflows. An infinite tolerance accepts any finite bound.
         """
         finite = jnp.all(jnp.isfinite(jnp.asarray(eps)), axis=-1)
         finite = finite & ~jnp.isnan(jnp.asarray(tolerance))
@@ -152,8 +152,9 @@ class LinearRemainder(eqx.Module):
             in_range = jnp.full(jnp.shape(eps)[:-1], word, dtype=jnp.int32)
         else:
             finite = finite & ~jnp.isnan(self.path_gain)
+            bound = self.bound(eps)
             in_range = jnp.where(
-                self.bound(eps) <= tolerance,
+                jnp.isfinite(bound) & (bound <= tolerance),
                 jnp.int32(0),
                 jnp.int32(OUT_OF_LINEAR_RANGE),
             )

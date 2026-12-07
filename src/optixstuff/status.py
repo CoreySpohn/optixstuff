@@ -7,10 +7,12 @@ bound, or a linear model has no bound at all. Every other bit is fatal: the
 result is not a number of the model. A bit added later is fatal until it is
 named in ``UNVERIFIED_BITS``.
 
-Scores (``log_prob``, ``pixel_log_prob``, ``information``) wall on any bit.
-Functions that reduce rates to a result without the word take a
-keyword-only ``unverified`` policy, ``"reject"`` by default, and read it
-through :func:`status_ok`.
+The detector scores wall on any bit: ``log_prob`` and ``pixel_log_prob``
+give negative infinity on the valid pixels, and ``information`` carries the
+word for its consumer. The calculators that reduce rates to a number without
+the word (``snr`` and ``exposure_time`` here) take a keyword-only
+``unverified`` policy, ``"reject"`` by default, and read it through
+:func:`status_ok`.
 """
 
 from typing import Literal

@@ -208,11 +208,14 @@ class FocalResponse(eqx.Module):
         Returns:
             Int32 word per wavelength: zero in range, NONFINITE for a
             nonfinite wavelength, NO_LINEAR_BOUND everywhere for a response
-            with no record, else OUT_OF_LINEAR_RANGE outside the record.
+            with no record or with a record that is neither exact nor
+            bounded, else OUT_OF_LINEAR_RANGE outside the record.
         """
         wavelength = as_float_leaf(jnp.asarray(wavelength_nm))
         finite = jnp.isfinite(wavelength)
-        if self.remainder is None:
+        if self.remainder is None or not (
+            self.remainder.exact or self.remainder.bounded
+        ):
             return jnp.where(finite, jnp.int32(NO_LINEAR_BOUND), jnp.int32(NONFINITE))
         low, high = self.remainder.wavelength_domain_nm
         if self.wavelength_nodes_nm is None:

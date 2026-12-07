@@ -149,6 +149,12 @@ def test_calculator_reads_pixel_record_conditions(precision):
         assert (np.isnan(snr) == (not valid)).all()
         assert (np.isnan(solved.time_s) == (not valid)).all()
         assert (solved.valid == valid).all()
+    # An undefined coordinate is a broken trial, refused under either policy.
+    for coordinate in (jnp.nan, jnp.inf):
+        kwargs["conditions"] = {AXIS: coordinate}
+        solved = ox.exposure_time(photons, selected, 1.0, unverified="allow", **kwargs)
+        assert solved.status & ox.NONFINITE
+        assert not solved.valid.any() and np.isnan(solved.time_s).all()
 
 
 def test_variance_status_reaches_electron_snr(precision):
@@ -239,6 +245,27 @@ POLICY_KWARGS = dict(
     frame_time_s=10.0,
     post_processing=ox.PostProcessing(background_variance_factor=1.0),
 )
+
+
+def _shared_gradient(hardware, policy):
+    """Slope of a clean lane's S/N in a time shared with a NaN, NONFINITE lane."""
+    poisoned = jnp.asarray([0.0, jnp.nan])
+    words = jnp.asarray([0, ox.NONFINITE], dtype=jnp.int32)
+
+    def first(time_s):
+        def lane(offset, word):
+            rates = eqx.tree_at(
+                lambda r: (r.status, r.planet),
+                _rates(),
+                (word, _rates().planet + offset),
+            )
+            return ox.snr(rates, hardware, time_s, unverified=policy, **POLICY_KWARGS)[
+                0
+            ]
+
+        return jax.vmap(lane)(poisoned, words)[0]
+
+    return jax.jit(jax.grad(first))(100.0)
 
 
 def _flagged(word):
@@ -341,6 +368,8 @@ def test_calculator_policy_lanes(selected):
             )
 
         lanes = eqx.filter_jit(jax.vmap(solve))(words)
+        # A NaN rate on a refused lane must not reach an admitted lane's slope.
+        assert np.isfinite(_shared_gradient(hardware, policy))
         np.testing.assert_array_equal(lanes.status, words)
         np.testing.assert_array_equal(lanes.valid[:, 0], np.asarray(admitted, bool))
         for lane, ok in enumerate(admitted):

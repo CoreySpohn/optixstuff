@@ -669,11 +669,10 @@ def test_missing_record_sets_no_linear_bound(linear_speckle):
         np.testing.assert_array_equal(
             open_law.command_status(eps), [ox.NO_LINEAR_BOUND] * 2
         )
-        if record is None:
-            np.testing.assert_array_equal(
-                open_law.wavelength_status(jnp.array([500.0, 600.0])),
-                [ox.NO_LINEAR_BOUND] * 2,
-            )
+        np.testing.assert_array_equal(
+            open_law.wavelength_status(jnp.array([500.0, 600.0])),
+            [ox.NO_LINEAR_BOUND] * 2,
+        )
     bounded = replace(response, remainder=_bounded_record(), tolerance=0.006)
     out = ox.OUT_OF_LINEAR_RANGE
     np.testing.assert_array_equal(bounded.command_status(eps), [0, out])

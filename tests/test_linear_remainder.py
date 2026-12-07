@@ -162,7 +162,8 @@ def test_large_path_gain_keeps_a_small_phase_bound(precision):
     """Kills squaring a small phase before applying a large path gain.
 
     The squared phase underflows while the bound is representable, so the
-    mutant accepts a proposal whose bound exceeds the tolerance.
+    mutant accepts a proposal whose bound exceeds the tolerance. Also kills
+    accepting a bound that overflows to infinity at an infinite tolerance.
 
     Args:
         precision: Active floating-point test lane.
@@ -180,6 +181,10 @@ def test_large_path_gain_keeps_a_small_phase_bound(precision):
     _assert_ulps(pointwise, expected, 8)
     assert record.status(eps, expected / 2) == OUT_OF_LINEAR_RANGE
     assert record.status(eps, expected * 2) == 0
+    # A bound that overflows is never accepted, even at an infinite tolerance.
+    huge = jnp.full((1,), jnp.finfo(precision).max / 4, dtype=precision)
+    assert jnp.isinf(record.bound(huge))
+    assert record.status(huge, jnp.inf) == OUT_OF_LINEAR_RANGE
 
 
 @vv.case("speckle-contract", "code-verification")

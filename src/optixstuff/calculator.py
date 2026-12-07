@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from typing import Literal
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 from hwoutils.leaves import as_float_leaf, require_range
 from jax.typing import ArrayLike
@@ -114,8 +115,14 @@ def _like(value, shape):
     )
 
 
-def _statistics(rates, hardware, frame_time_s, post_processing, conditions):
-    """Return the planet rate, variance rate, squared floor, support and word."""
+def _statistics(rates, hardware, frame_time_s, post_processing, conditions, unverified):
+    """Return the planet rate, variance rate, squared floor, admission and word.
+
+    The admission is the support flag and the policy on the word together.
+    Rates of a trial the policy refuses are replaced by ones before any
+    arithmetic, so a NaN they hold cannot reach the gradient of another lane
+    through the walls.
+    """
     selected = isinstance(hardware, SelectedInstrument)
     detector = hardware.detector if selected else hardware
     if not detector.aperture_reducible:
@@ -136,6 +143,15 @@ def _statistics(rates, hardware, frame_time_s, post_processing, conditions):
             "give photon rates with a SelectedInstrument, or the electrons from "
             "SelectedInstrument.detector_frame"
         )
+    status = merge_status(
+        electrons.status,
+        None if electrons.variance is None else electrons.variance.status,
+    )
+    ok = status_ok(status, unverified=unverified)
+    electrons = jax.tree.map(
+        lambda leaf: jnp.where(ok, leaf, 1) if eqx.is_inexact_array(leaf) else leaf,
+        electrons,
+    )
     frame_time_s = jnp.asarray(frame_time_s)
     # An undefined cadence (NaN, infinite or not positive) gives NaN statistics,
     # so the target reads as unreachable instead of raising in the plan.
@@ -162,17 +178,10 @@ def _statistics(rates, hardware, frame_time_s, post_processing, conditions):
     # m = 1 adds exactly zero, leaving the detector variance unchanged.
     factor = _per_band(post_processing.background_variance_factor, b.ndim)
     b = b + (factor - 1.0) * (b - planet_variance)
-    status = merge_status(
-        electrons.status,
-        None if electrons.variance is None else electrons.variance.status,
-    )
-    return _like(electrons.planet, b.shape), b, floor_sq, rates.supported, status
-
-
-def _admitted(supported, status, unverified, shape):
-    """Combine the support flag and the policy on the word into one mask."""
-    ok = jnp.broadcast_to(status_ok(status, unverified=unverified), shape)
-    return ok if supported is None else ok & _like(supported, shape)
+    admitted = jnp.broadcast_to(ok, b.shape)
+    if rates.supported is not None:
+        admitted = admitted & _like(rates.supported, b.shape)
+    return _like(electrons.planet, b.shape), b, floor_sq, admitted, status
 
 
 def snr(
@@ -237,14 +246,14 @@ def snr(
             that reach the statistics are raw, or ``unverified`` is neither
             ``"reject"`` nor ``"allow"``.
     """
-    p, b, floor_sq, supported, status = _statistics(
-        rates, detector, frame_time_s, post_processing, conditions
+    p, b, floor_sq, admitted, _ = _statistics(
+        rates, detector, frame_time_s, post_processing, conditions, unverified
     )
     time_s = _per_band(time_s, p.ndim)
     variance = b * time_s + floor_sq * time_s**2
     # Only an exact zero is replaced; a NaN variance propagates.
     result = p * time_s / jnp.sqrt(jnp.where(variance == 0, 1, variance))
-    admitted = _admitted(supported, status, unverified, result.shape)
+    admitted = jnp.broadcast_to(admitted, result.shape)
     return jnp.where(admitted, result, result.dtype.type(jnp.nan))
 
 
@@ -301,8 +310,8 @@ def exposure_time(
             that reach the statistics are raw, or ``unverified`` is neither
             ``"reject"`` nor ``"allow"``.
     """
-    p, b, floor_sq, supported, status = _statistics(
-        rates, detector, frame_time_s, post_processing, conditions
+    p, b, floor_sq, admitted, status = _statistics(
+        rates, detector, frame_time_s, post_processing, conditions, unverified
     )
     target_snr = _per_band(target_snr, p.ndim)
     denominator = p**2 - target_snr**2 * floor_sq
@@ -320,7 +329,7 @@ def exposure_time(
     valid = reachable | trivial
     zero, nan = time_s.dtype.type(0), time_s.dtype.type(jnp.nan)
     time_s = jnp.where(trivial, zero, jnp.where(reachable, time_s, nan))
-    admitted = _admitted(supported, status, unverified, time_s.shape)
+    admitted = jnp.broadcast_to(admitted, time_s.shape)
     valid = valid & admitted
     time_s = jnp.where(admitted, time_s, nan)
     return ExposureTime(time_s, valid, status)

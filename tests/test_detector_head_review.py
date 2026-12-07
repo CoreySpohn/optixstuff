@@ -448,7 +448,7 @@ def test_score_wall_holds_for_every_bit(bit):
     """Fails if any bit, fatal or unverified, named or not, scores a number.
 
     The scores take no policy: each bit alone gives -inf from ``log_prob``
-    and every pixel of ``pixel_log_prob``, with a zero, finite gradient.
+    and every valid pixel of ``pixel_log_prob``, with a zero, finite gradient.
     ``BITS`` must name every bit of the status module.
     """
     assert set(BITS) == {
