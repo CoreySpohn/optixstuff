@@ -550,7 +550,11 @@ class SelectedInstrument(eqx.Module):
         Returns:
             Electron rates with the total detector gain applied to each source.
             The trial word merges mean and variance status, both kinds of
-            pixel record domain and any non-positive pixel gain.
+            pixel record domain and any non-positive pixel gain. Delivered
+            variance receives the squared gain and the squared taps of the
+            pixel response, which give the exact marginal variance for
+            independent input pixels. The neighbour correlation that the
+            coupling creates is not represented.
 
         Raises:
             ValueError: If the input is not band-integrated electron rates, a
