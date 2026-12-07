@@ -92,6 +92,8 @@ exclude = ["/scripts", "/docs", "/tests", "/.github"]
 addopts = "-p hwoutils.testing.precision"
 default_precision = "float32"
 precision_guard_enforce = true
+# record_property (the detector head tests) warns under the default xunit2 family.
+junit_family = "xunit1"
 filterwarnings = [
     "error",
     # tol_colors constructs colormaps with Matplotlib's pending-deprecated set_bad.
