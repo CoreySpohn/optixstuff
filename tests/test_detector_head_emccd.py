@@ -16,6 +16,7 @@ from test_detector_head_support import bound, make_detector, rates
 from test_error_budget_registry import FRAME_RATES, register
 
 import optixstuff as ox
+from optixstuff import testing
 
 pytestmark = [
     pytest.mark.float64_only(reason="EMCCD likelihood uses float64"),
@@ -46,12 +47,10 @@ def test_h3_binomial_normalizer(frames):
     detector = _detector(0.0, 0.0, shape=(1, frames + 1))
     counts = np.arange(frames + 1)
     obs = bound(detector, counts[None, None, :], ox.FramePlan(1.0, frames))
-    actual = detector.pixel_log_prob(obs, rates([[[math.log(2)]]])).ravel()
     expected = [
         math.log(math.comb(frames, int(k))) - frames * math.log(2) for k in counts
     ]
-    np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-12)
-    assert abs(np.exp(actual).sum() - 1) <= 1e-12
+    testing.check_pixel_normalization(detector, obs, rates([[[math.log(2)]]]), expected)
 
 
 def _reference(lam, threshold, noise, tolerance):

@@ -1,6 +1,5 @@
 """H6 and H7 expected information of the bound scoring law."""
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -14,6 +13,7 @@ from test_detector_head_support import (
 )
 
 import optixstuff as ox
+from optixstuff import testing
 
 pytestmark = pytest.mark.float64_only(reason="expected information uses float64")
 NAMES = sorted(DOCUMENTED - PENDING)
@@ -84,34 +84,20 @@ def _dense_from_law(name, observation, base, hardware):
 def test_h6_dense_expected_information(name, record_property):
     """Use the dense law on the retained covariance and mixed image directions."""
     detector, observation, base, hardware = _case(name)
-    counts = detector.count_law
-    information = detector.information(
-        observation, rates(base), offset=None if counts else 1.0
-    )
     size = base.size
     basis = np.eye(2 * size)
     rng = np.random.default_rng(615)
     directions = np.vstack((basis, rng.normal(size=(3, 2 * size))))
-
-    def product(direction):
-        d_rate, d_offset = direction.reshape((2, *base.shape))
-        if counts:
-            # A count law has no offset block: the direction is refused, and
-            # the dense reference has zero offset rows and columns.
-            rate_part, none = information.product(d_rate)
-            assert none is None
-            return jnp.stack((rate_part, jnp.zeros_like(rate_part))).ravel()
-        return jnp.stack(information.product(d_rate, d_offset)).ravel()
-
-    result = np.asarray(jax.jit(jax.vmap(product))(directions))
     dense, condition = _dense_from_law(name, observation, base, hardware)
-    reference = directions @ dense
-    # Inversion and contraction on the retained covariance, bounded by its
-    # condition number, with room for the rate and offset contractions.
-    tolerance = 32 * condition * np.finfo(np.float64).eps
-    scale = np.linalg.norm(dense, ord=np.inf)
-    error = np.max(np.abs(result - reference)) / scale
-    assert error <= tolerance
+    error = testing.check_dense_information(
+        detector,
+        observation,
+        rates(base),
+        dense,
+        condition,
+        directions,
+        offset=None if detector.count_law else 1.0,
+    )
     print(f"H6 {name}: scaled error {error:.3g}, covariance condition {condition:.3g}")
     record_property("scaled_error", error)
 

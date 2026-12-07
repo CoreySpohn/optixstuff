@@ -31,6 +31,8 @@ from optixstuff.detector import (
     GaussianDetector,
     IdealDetector,
     PoissonDetector,
+    moment_rate,
+    per_pixel_rate,
 )
 from optixstuff.discrepancy import (
     AbstractBasis,
@@ -214,6 +216,8 @@ __all__ = [  # noqa: RUF022
     "load_psflet_pack",
     "measure_remainder",
     "merge_status",
+    "moment_rate",
+    "per_pixel_rate",
     "performance_curves",
     "quadrature_facts",
     "remainder_bound",

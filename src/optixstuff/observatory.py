@@ -468,6 +468,7 @@ class SelectedInstrument(eqx.Module):
         band: Band,
         thermal_electrons: Array | float | None = None,
         conditions: Mapping[str, ArrayLike] | None = None,
+        status: ArrayLike = 0,
     ) -> Rates:
         """Apply the band calibration to the unweighted images of sky sources.
 
@@ -481,6 +482,8 @@ class SelectedInstrument(eqx.Module):
                 broadcastable to the output shape. For a thermal-only image,
                 the spatial shape is the detector shape.
             conditions: Exposure coordinates for installed pixel records.
+            status: Upstream field status word to merge with the detector-frame
+                status. Defaults to zero.
 
         Returns:
             Band-integrated electron/s in Rates with a leading band axis.
@@ -521,7 +524,13 @@ class SelectedInstrument(eqx.Module):
             )
             thermal_electrons = jnp.broadcast_to(thermal_electrons, shape)
         return self.detector_frame(
-            Rates((band,), "electron", thermal=thermal_electrons, **components),
+            Rates(
+                (band,),
+                "electron",
+                thermal=thermal_electrons,
+                status=status,
+                **components,
+            ),
             conditions=conditions,
         )
 
