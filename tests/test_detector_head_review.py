@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.leaves import canonical
 from test_detector_head_support import (
     BANDS,
     bound,
@@ -403,7 +404,7 @@ def test_h32_status_propagates_through_every_rates_builder():
 
     builders = {
         "Rates.integrate": lambda r: r.integrate().status,
-        "Rates.floor": lambda r: r.integrate().floor()[0].status,
+        "Rates.floor": lambda r: r.floor()[0].status,
         "AbstractDetector.electrons": lambda r: detector.electrons(r).status,
     }
     no_input = {"Rates.zeros"}
@@ -413,8 +414,17 @@ def test_h32_status_propagates_through_every_rates_builder():
             outer = spectral(status=bit, variance=spectral())
             nested = spectral(variance=spectral(status=bit))
             for record in (outer, nested):
+                if name == "Rates.floor":
+                    record = record.integrate()
+                    nested_only = spectral(variance=spectral(status=bit)).integrate()
+                    # The nested word is already folded in by construction;
+                    # rebuild the record without that fold to test floor alone.
+                    record = eqx.tree_at(lambda r: r.status, nested_only, jnp.int32(0))
+                    assert int(build(record)) & bit, (name, bit)
+                    continue
                 assert int(build(record)) & bit, (name, bit)
             assert int(build(spectral(variance=spectral()))) == 0, name
+    assert int(spectral(status=4, variance=spectral(status=8)).status) == 12
 
 
 @pytest.mark.parametrize("bit", BITS)
@@ -425,6 +435,7 @@ def test_h33_any_upstream_bit_is_a_wall(bit):
     obs = bound(detector, [[[2.0]]], plan)
     base = rates([[[2.0]]])
     clean = float(detector.log_prob(obs, base))
+    assert clean == pytest.approx(2.0 * math.log(2.0) - 2.0 - math.log(2.0), abs=1e-14)
     assert clean == float(
         detector.log_prob(
             obs, ox.Rates(BANDS, "electron", planet=base.planet, status=0)
@@ -476,3 +487,109 @@ def test_h31_standard_deviation_is_squared_where_the_data_are_built():
         valid=jnp.zeros((1, 1, 1), dtype=bool),
     )
     assert np.isnan(np.asarray(invalid.variance)).all()
+
+
+def test_binomial_gradient_is_finite_far_inside_the_miss_tail():
+    """Four frames at a rate of 400 electrons: the score slope is -2, not -inf."""
+    detector = _emccd(em_gain=1.0, threshold_e=0.0, read_noise_e_rms=0.0)
+    plan = ox.FramePlan(1.0, 4)
+    obs = bound(detector, [[[2.0]]], plan)
+    score = lambda x: detector.log_prob(obs, rates(x.reshape(1, 1, 1)))  # noqa: E731
+    assert float(jax.jit(jax.grad(score))(jnp.asarray(400.0))) == pytest.approx(-2.0)
+
+
+def test_pedestal_tolerance_is_in_the_precision_of_the_datum():
+    """A float32 draw with a fractional pedestal binds, a near miss does not."""
+    detector = make_detector(ox.IdealDetector)
+    plan = ox.FramePlan(1.0, 2)
+    flux = rates([[[10.0]]])
+    pedestal = np.float32(0.1)
+    draw = detector.draw(
+        jax.random.key(0),
+        ox.Rates(BANDS, "electron", planet=flux.planet.astype(jnp.float32)),
+        plan,
+        offset=pedestal,
+    )
+    obs = bound(detector, np.asarray(draw), plan, pedestal=pedestal)
+    assert np.isfinite(detector.log_prob(obs, flux))
+    with pytest.raises(ValueError, match="pedestal"):
+        bound(detector, [[[0.1]]], plan, pedestal=-0.9000000000000005)
+
+
+def test_matching_offset_survives_a_jitted_observation():
+    detector = make_detector(ox.PoissonDetector)
+    plan = ox.FramePlan(1.0, 1)
+    flux = rates([[[2.0]]])
+    obs = bound(detector, [[[2.5]]], plan, pedestal=0.5)
+    eager = detector.log_prob(obs, flux, offset=0.5)
+    jitted = eqx.filter_jit(lambda o: detector.log_prob(o, flux, offset=0.5))(obs)
+    assert float(eager) == float(jitted)
+
+
+def test_count_binding_is_not_scored_as_a_continuous_measurement():
+    count = make_detector(ox.IdealDetector)
+    plan = ox.FramePlan(1.0, 1)
+    obs = bound(count, [[[12.0]]], plan, pedestal=10.0)
+    gaussian = make_detector(ox.GaussianDetector, read_noise_e_rms=1.0)
+    with pytest.raises(ValueError, match="pedestal"):
+        gaussian.log_prob(obs, rates([[[2.0]]]), offset=10.0)
+
+
+def test_trial_wall_covers_pixel_scores_and_masked_exposures():
+    detector = make_detector(ox.IdealDetector, (1, 2))
+    plan = ox.FramePlan(1.0, 1)
+    obs = bound(detector, [[[1.0, 1.0]]], plan)
+    # The head's own word marks its own pixel; an upstream word marks all.
+    pixels = detector.pixel_log_prob(obs, rates([[[-1.0, 2.0]]]))
+    assert np.isneginf(np.asarray(pixels)[0, 0, 0])
+    assert np.isfinite(np.asarray(pixels)[0, 0, 1])
+    flagged_pixels = detector.pixel_log_prob(
+        obs, ox.Rates(BANDS, "electron", planet=jnp.ones((1, 1, 2)), status=2)
+    )
+    assert np.all(np.isneginf(np.asarray(flagged_pixels)))
+    masked = replace(obs, valid=jnp.zeros_like(obs.valid))
+    flagged = ox.Rates(BANDS, "electron", planet=jnp.ones((1, 1, 2)), status=8)
+    assert float(detector.log_prob(masked, flagged)) == -np.inf
+
+
+def test_integer_rate_components_do_not_widen_a_float32_forward():
+    one = jnp.ones((1, 1, 1), dtype=jnp.int32)
+    flux = ox.Rates(
+        BANDS,
+        "electron",
+        **{name: one for name in ox.Rates.component_names()},
+    )
+    detector, plan = canonical(
+        (make_detector(ox.IdealDetector), ox.FramePlan(1.0, 1)), precision="float32"
+    )
+    mean, _ = detector.mean_and_variance(flux, plan)
+    assert mean.dtype == jnp.float32
+
+
+def test_fractional_pedestal_round_trip_and_masked_wall():
+    detector = make_detector(ox.PoissonDetector, **detector_cases()[ox.PoissonDetector])
+    plan = ox.FramePlan(1.0, 3)
+    flux = rates([[[1.8]]])
+    draw = detector.draw(jax.random.key(1), flux, plan, offset=0.5)
+    obs = bound(detector, np.asarray(draw), plan, pedestal=0.5)
+    assert np.isfinite(detector.log_prob(obs, flux))
+    masked = replace(obs, valid=jnp.zeros_like(obs.valid))
+    word = ox.Rates(BANDS, "electron", planet=flux.planet, status=4)
+    assert float(detector.log_prob(masked, word)) == -np.inf
+    assert int(detector.status(masked, word)) == 4
+
+
+def test_nested_variance_needs_an_aperture_on_every_route():
+    detector = make_detector(ox.GaussianDetector, read_noise_e_rms=1.0)
+    plan = ox.FramePlan(1.0, 1)
+    nested = ox.Rates(
+        BANDS, "electron", planet=jnp.ones((1, 1, 1)), variance=rates([[[1.0]]])
+    )
+    obs = bound(detector, [[[1.0]]], plan)
+    for call in (
+        lambda: detector.mean_and_variance(nested, plan),
+        lambda: detector.draw(jax.random.key(0), nested, plan),
+        lambda: detector.log_prob(obs, nested),
+    ):
+        with pytest.raises(ValueError, match=r"variance|per-pixel"):
+            call()

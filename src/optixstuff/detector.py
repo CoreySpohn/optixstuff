@@ -222,7 +222,7 @@ class AbstractDetector(eqx.Module):
             variance=None if rates.variance is None else self.electrons(rates.variance),
             supported=rates.supported,
             static_supported=rates.static_supported,
-            status=rates._carried_status(),
+            status=rates.status,
             **{
                 name: quadrature.integrate(
                     yield_fraction * jnp.broadcast_to(getattr(rates, name), shape)
@@ -339,6 +339,11 @@ class AbstractDetector(eqx.Module):
         if self.count_law:
             _check_count_offset(observation, offset)
             offset = None
+        elif observation.pedestal is not None:
+            raise ValueError(
+                f"{type(self).__name__} scores a continuous law but the "
+                "observation was bound with a count pedestal"
+            )
         dtype = float_dtype()
         floored, below, total = _floored_total(rates, valid, dtype)
         observed = jnp.where(valid, observation.observed.astype(dtype), 0.0)
@@ -380,7 +385,9 @@ class AbstractDetector(eqx.Module):
         Args:
             observation: Bound exposure.
             rates: Band-integrated Rates in electron/s per pixel.
-            offset: Electronic term in the observable unit.
+            offset: Electronic term in the observable unit (electrons or counted
+                frames). A count law accepts only a concrete value equal to the
+                pedestal given to ``bind``, or None.
 
         Returns:
             Scalar joint score, or negative infinity at a trial wall.
@@ -390,10 +397,8 @@ class AbstractDetector(eqx.Module):
         """
         density, status = self._score_terms(observation, rates, offset)
         usable = (rates.status == 0) & jnp.all(status == 0)
-        total = jnp.sum(density)
-        return jnp.where(
-            jnp.any(observation.valid), jnp.where(usable, total, -jnp.inf), 0.0
-        )
+        total = jnp.where(jnp.any(observation.valid), jnp.sum(density), 0.0)
+        return jnp.where(usable, total, -jnp.inf)
 
     def pixel_log_prob(self, observation, rates, *, offset=None) -> Array:
         """Return one log density or mass per pixel for an independent law.
@@ -401,7 +406,9 @@ class AbstractDetector(eqx.Module):
         Args:
             observation: Bound exposure.
             rates: Band-integrated Rates in electron/s per pixel.
-            offset: Electronic term in the observable unit.
+            offset: Electronic term in the observable unit (electrons or counted
+                frames). A count law accepts only a concrete value equal to the
+                pedestal given to ``bind``, or None.
 
         Returns:
             Pixel scores with zero at masked pixels.
@@ -420,7 +427,9 @@ class AbstractDetector(eqx.Module):
         Args:
             observation: Bound exposure.
             rates: Band-integrated Rates in electron/s per pixel.
-            offset: Electronic term in the observable unit.
+            offset: Electronic term in the observable unit (electrons or counted
+                frames). A count law accepts only a concrete value equal to the
+                pedestal given to ``bind``, or None.
 
         Returns:
             Int32 scalar, zero for a trial within the scoring domain.
@@ -471,8 +480,6 @@ def _check_count_offset(observation, offset):
             "a count law takes no traced offset: its pedestal is fixed by "
             "bind(pedestal=...)"
         )
-    if observation.pedestal is not None and not is_concrete(observation.pedestal):
-        raise ValueError("an offset cannot be checked against a traced pedestal")
     given = np.asarray(offset, dtype=np.float64)
     ndim = observation.observed.ndim
     if given.ndim == 1 and ndim > 1:
@@ -484,6 +491,10 @@ def _check_count_offset(observation, offset):
             f"offset of shape {given.shape} would enlarge the observation of "
             f"shape {observation.observed.shape}; give a scalar, band or image offset"
         )
+    if observation.pedestal is not None and not is_concrete(observation.pedestal):
+        # The bound pedestal is a traced argument of the caller's jit, so only
+        # the shape and concreteness of the offset can be checked here.
+        return
     bound = (
         np.zeros(())
         if observation.pedestal is None
@@ -709,7 +720,7 @@ class _FrameDetector(AbstractDetector):
         For a weighted aperture, the rates are summed with w and
         ``rates.variance`` with w**2, each with its own sum of weights in
         ``n_pix``. Without variance rates the variance follows the mean
-        rates; variance rates without ``n_pix`` use the mean's pixel count.
+        rates; variance rates require ``n_pix``.
         F2 scales source, dark and CIC variance. Read noise adds independent
         per-frame variance. With ``sum_bands=True``, sum axis
         zero only, returning ``spatial`` (a scalar for aperture rates).
@@ -728,6 +739,11 @@ class _FrameDetector(AbstractDetector):
         """
         _check_electrons(rates)
         _require_concrete_offset(self, offset)
+        if rates.variance is not None and rates.n_pix is None:
+            raise ValueError(
+                "variance rates describe a weighted aperture and need n_pix; "
+                "per-pixel rates carry no separate variance record"
+            )
         if variance is not None:
             raise ValueError("variance is supplied by this detector's model")
 
@@ -805,7 +821,7 @@ class _FrameDetector(AbstractDetector):
             rates.bands,
             "electron",
             planet=_draw_rate(rates, offset),
-            status=rates._carried_status(),
+            status=rates.status,
         )
 
 
@@ -908,11 +924,13 @@ class _GaussianDetector(_FrameDetector):
 
     Attributes:
         observable: Integrated electrons for the modeled frame law.
+        count_law: The Gaussian law is continuous, so its offset is free.
         has_information: The Gaussian law supplies expected information.
         has_factor: The Gaussian law supplies an information factor.
     """
 
     observable: ClassVar[str] = "electron"
+    count_law: ClassVar[bool] = False
     has_information: ClassVar[bool] = True
     has_factor: ClassVar[bool] = True
 

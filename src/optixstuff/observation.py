@@ -133,7 +133,7 @@ def _binding_plan(plan, bands):
             raise ValueError(f"plan.{name} must be finite and positive")
 
 
-def _remove_pedestal(detector, observed, valid, pedestal):
+def _remove_pedestal(detector, observed, valid, pedestal, datum_dtype):
     """Move a count pedestal from the data onto the lattice it came from."""
     if not detector.count_law:
         raise ValueError(
@@ -156,8 +156,8 @@ def _remove_pedestal(detector, observed, valid, pedestal):
         raise ValueError("pedestal must be finite")
     shifted = observed - pedestal
     lattice = np.rint(shifted)
-    # Four units in the last place of the datum.
-    slack = 4.0 * np.spacing(np.maximum(np.abs(observed), np.abs(pedestal)))
+    # Four units in the last place of the datum, in the precision it was stored.
+    slack = 4.0 * np.spacing(np.abs(observed).astype(datum_dtype))
     if not np.all(~valid | (np.abs(shifted - lattice) <= slack)):
         raise ValueError(
             "pedestal leaves a valid datum off the count lattice: data minus "
@@ -208,7 +208,11 @@ def _bind(detector, data, plan, variance_source, zero_point, pedestal=None):
     if not np.all(np.isfinite(observed)):
         raise ValueError("observed values must be finite on valid pixels")
     if pedestal is not None:
-        observed, pedestal = _remove_pedestal(detector, observed, valid, pedestal)
+        stored = np.asarray(data.image.data).dtype
+        datum_dtype = stored if scale is None and stored.kind == "f" else np.float64
+        observed, pedestal = _remove_pedestal(
+            detector, observed, valid, pedestal, datum_dtype
+        )
         facts["pedestal"] = stamp_tree(pedestal, label="pedestal")
     try:
         detector._check_observed(observed, valid, plan)

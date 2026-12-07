@@ -41,6 +41,13 @@ def test_h1_documented_implementors():
 def test_h1_detector_contract(name):
     """Exercise the public API on every discovered detector."""
     cls = getattr(ox, name)
+    # Every concrete class states its law family: a declared class variable.
+    assert isinstance(cls.count_law, bool)
+    assert any(
+        "count_law" in vars(base)
+        for base in cls.__mro__[:-1]
+        if base is not ox.AbstractDetector
+    )
     detector = make_detector(cls, **detector_cases()[cls])
     plan = ox.FramePlan(1.0, 2)
     variance = jnp.full((1, 1, 1), 2.0)

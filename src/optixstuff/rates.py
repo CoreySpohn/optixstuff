@@ -8,7 +8,6 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_leaf, is_traced
 from hwoutils.numerics import COARSEST
-from hwoutils.precision import float_dtype
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
@@ -100,7 +99,8 @@ class Rates(eqx.Module):
         status: Int32 scalar with upstream trial status bits.
 
     Every operation that builds a Rates from Rates carries the bitwise or of
-    their status words, the nested ``variance`` record included. The word is
+    their status words, the nested ``variance`` record included; the
+    constructor itself folds the nested word into the outer one. The word is
     an integer leaf: differentiate with ``eqx.filter_grad`` or
     ``eqx.filter_jvp``, which skip it. ``jax.grad`` over a Rates raises
     because an integer leaf cannot be differentiated.
@@ -203,6 +203,8 @@ class Rates(eqx.Module):
         self.n_pix = None if n_pix is None else _strong_rate(n_pix, dtype)
         self.variance = variance
         self.status = jnp.asarray(status, dtype=jnp.int32)
+        if variance is not None:
+            self.status = self.status | variance.status
         self.supported = None if supported is None else jnp.asarray(supported, bool)
         self.static_supported = (
             None if static_supported is None else jnp.asarray(static_supported, bool)
@@ -286,12 +288,6 @@ class Rates(eqx.Module):
         shape = _component_shape(self)
         return sum(jnp.broadcast_to(getattr(self, name), shape) for name in _COMPONENTS)
 
-    def _carried_status(self) -> Array:
-        """Status word of this record and of its nested variance record."""
-        if self.variance is None:
-            return self.status
-        return self.status | self.variance._carried_status()
-
     def integrate(self) -> "Rates":
         """Integrate spectral fields over each band, to shape ``(W, *spatial)``.
 
@@ -318,7 +314,7 @@ class Rates(eqx.Module):
             variance=None if self.variance is None else self.variance.integrate(),
             supported=self.supported,
             static_supported=self.static_supported,
-            status=self._carried_status(),
+            status=self.status,
             **{
                 name: quadrature.integrate(jnp.broadcast_to(getattr(self, name), shape))
                 for name in _COMPONENTS
@@ -355,7 +351,7 @@ class Rates(eqx.Module):
             variance=variance,
             supported=self.supported,
             static_supported=self.static_supported,
-            status=self._carried_status(),
+            status=self.status,
         )
         return floored, bad
 
@@ -489,8 +485,8 @@ def _floored_total(rates: Rates, valid=None, dtype=None):
     frame. ``valid`` zeroes the discarded pixels before the sum and the peak.
 
     The sum runs in ``dtype``, by default the common floating type of the
-    components (integer components widen to the lane precision), so a
-    float32 forward model stays float32. Scoring passes the lane precision.
+    components (integer components meet float32), so a float32 forward model
+    stays float32. Scoring passes the lane precision.
 
     Args:
         rates: Record whose components share the band-integrated axes.
@@ -502,9 +498,10 @@ def _floored_total(rates: Rates, valid=None, dtype=None):
         the unfloored total.
     """
     if dtype is None:
-        dtype = jnp.result_type(*(getattr(rates, name) for name in _COMPONENTS))
-        if not jnp.issubdtype(dtype, jnp.inexact):
-            dtype = float_dtype()
+        # Integer components meet float32, so a float32 forward stays float32.
+        dtype = jnp.result_type(
+            *(getattr(rates, name) for name in _COMPONENTS), jnp.float32
+        )
     shape = _component_shape(rates) if valid is None else valid.shape
     ndim = len(shape)
     components = []

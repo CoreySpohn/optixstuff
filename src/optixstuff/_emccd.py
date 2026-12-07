@@ -247,8 +247,12 @@ def _stirling_error(n):
     return jnp.where(small, exact, series)
 
 
-def _deviance(x, mean):
-    """X log(x / mean) + mean - x, by series where the two are close."""
+def _deviance(x, mean, log_mean):
+    """X log(x / mean) + mean - x, by series where the two are close.
+
+    The far branch takes ``log_mean`` so that a mean far below the count never
+    forms the quotient, whose derivative overflows.
+    """
     close = jnp.abs(x - mean) < 0.1 * (x + mean)
     safe_x = jnp.where(close, x, 1.0)
     safe_mean = jnp.where(close, mean, 1.0)
@@ -261,7 +265,8 @@ def _deviance(x, mean):
         series = series + term / (2 * j + 1)
     far_x = jnp.where(close, 1.0, x)
     far_mean = jnp.where(close, 1.0, mean)
-    far = far_x * jnp.log(far_x / far_mean) + far_mean - far_x
+    far_log_mean = jnp.where(close, 0.0, log_mean)
+    far = far_x * (jnp.log(far_x) - far_log_mean) + far_mean - far_x
     return jnp.where(close, series, far)
 
 
@@ -284,12 +289,13 @@ def binomial_log_mass(count, frames, log_p, log_q):
     """
     misses = frames - count
     p, q = jnp.exp(log_p), jnp.exp(log_q)
+    log_frames = jnp.log(frames)
     saddle = (
         _stirling_error(frames)
         - _stirling_error(count)
         - _stirling_error(misses)
-        - _deviance(count, frames * p)
-        - _deviance(misses, frames * q)
+        - _deviance(count, frames * p, log_frames + log_p)
+        - _deviance(misses, frames * q, log_frames + log_q)
     )
     prefactor = 0.5 * (
         jnp.log(frames) - jnp.log(count) - jnp.log(misses) - np.log(2 * np.pi)
