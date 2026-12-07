@@ -61,7 +61,7 @@ def test_wavelength_law_halo_ratio(law, expected):
     field = SinusoidalSpeckle(
         response, jnp.ones(1), jnp.zeros(1), jnp.zeros(1), epoch=Epoch()
     )
-    blue, red = field.realize(wavelength_nm=jnp.array([500, 1000])).data
+    blue, red = field.realize(wavelength_nm=jnp.array([500, 1000])).image.data
     np.testing.assert_allclose(red / blue, expected, rtol=float(ulps(12, 1.0)), atol=0)
 
 
@@ -104,7 +104,7 @@ def test_law_and_cancellation(linear_speckle):
         * field.grid.pixel_area
         / 7.3
     )
-    got = field.realize(wavelength_nm=500.0, elapsed_s=time).data
+    got = field.realize(wavelength_nm=500.0, elapsed_s=time).image.data
     np.testing.assert_allclose(
         got,
         expected,
@@ -131,7 +131,7 @@ def test_law_and_cancellation(linear_speckle):
     naive = (np.abs(np.complex128(1) + 1e-18) ** 2 - 1) / 7.3
     assert naive == 0
     np.testing.assert_allclose(
-        tiny.realize(wavelength_nm=500.0).data,
+        tiny.realize(wavelength_nm=500.0).image.data,
         (2e-18 + 1e-36) * field.grid.pixel_area / 7.3,
         rtol=float(ulps(16, 1.0)),
         atol=0,
@@ -157,8 +157,8 @@ def test_chromatic_linear_and_quadratic_terms(linear_speckle, precision):
         / 7.3
     )
     quadratic = np.abs(delta_e) ** 2 * field.grid.pixel_area / 7.3
-    got = field.realize(wavelength_nm=wavelengths).data
-    quadratic_got = halo.realize(wavelength_nm=wavelengths).data
+    got = field.realize(wavelength_nm=wavelengths).image.data
+    quadratic_got = halo.realize(wavelength_nm=wavelengths).image.data
     floor = 32 * np.finfo(precision).eps
     for i, scale in enumerate([1.0, 0.5]):
         np.testing.assert_allclose(quadratic_got[i], scale**2 * quadratic, rtol=floor)
@@ -188,17 +188,17 @@ def test_broadened_node_integral(linear_speckle):
     expected = np.stack(
         [
             sum(
-                w * np.asarray(field.realize(wavelength_nm=node).data)
+                w * np.asarray(field.realize(wavelength_nm=node).image.data)
                 for node, w in zip(band, weight, strict=True)
             )
             / weight.sum()
             for band, weight in zip(nodes, weights, strict=True)
         ]
     )
-    got = field.broadened(quadrature=quadrature)
+    got = field.broadened(quadrature=quadrature).image
     np.testing.assert_allclose(got.data, expected, rtol=float(ulps(32, 1.0)), atol=0)
     assert got.leading_axes == ("band",)
-    compiled = eqx.filter_jit(field.broadened)(quadrature=quadrature)
+    compiled = eqx.filter_jit(field.broadened)(quadrature=quadrature).image
     np.testing.assert_allclose(
         compiled.data,
         got.data,
@@ -217,8 +217,8 @@ def test_broadened_node_integral(linear_speckle):
     correction -= (500 / np.array([500.0, 700.0])) ** 2
     assert np.all(correction > 0.01)
     difference = (
-        halo.broadened(quadrature=quadrature).data
-        - halo.realize(wavelength_nm=jnp.array([500.0, 700.0])).data
+        halo.broadened(quadrature=quadrature).image.data
+        - halo.realize(wavelength_nm=jnp.array([500.0, 700.0])).image.data
     )
     np.testing.assert_allclose(
         difference,
@@ -314,12 +314,14 @@ def test_elapsed_s_eager_equals_jit_under_x64():
     for got in (host, device, traced):
         assert got.dtype == jnp.float64
         np.testing.assert_array_equal(got, exact)
-    render = eqx.filter_jit(lambda f, t: f.realize(wavelength_nm=500.0, elapsed_s=t))
-    eager = zero.realize(wavelength_nm=500.0, elapsed_s=exact).data
+    render = eqx.filter_jit(
+        lambda f, t: f.realize(wavelength_nm=500.0, elapsed_s=t).image
+    )
+    eager = zero.realize(wavelength_nm=500.0, elapsed_s=exact).image.data
     compiled = render(zero, exact).data
     for elapsed in (host, device, traced):
         np.testing.assert_array_equal(
-            field.realize(wavelength_nm=500.0, elapsed_s=elapsed).data, eager
+            field.realize(wavelength_nm=500.0, elapsed_s=elapsed).image.data, eager
         )
         np.testing.assert_array_equal(render(field, elapsed).data, compiled)
     floor = 64 * np.finfo(np.float64).eps * np.max(np.abs(eager))
@@ -414,7 +416,7 @@ def test_image_geometry_jit_and_time_batching(linear_speckle, precision):
     """
     field = linear_speckle
     nodes = jnp.array([[400.0, 600.0], [700.0, 800.0]])
-    image = field.realize(wavelength_nm=nodes, elapsed_s=0.2)
+    image = field.realize(wavelength_nm=nodes, elapsed_s=0.2).image
     assert isinstance(image, Image)
     assert image.grid == field.grid
     assert image.grid.step == 0.37
@@ -442,19 +444,19 @@ def test_image_geometry_jit_and_time_batching(linear_speckle, precision):
     np.testing.assert_array_equal(far.data, 0.0)
     compiled = eqx.filter_jit(field.realize)(
         wavelength_nm=nodes, elapsed_s=jnp.array(0.2)
-    )
+    ).image
     np.testing.assert_allclose(
         compiled.data, image.data, rtol=32 * np.finfo(precision).eps
     )
     assert compiled.grid == image.grid
     times = jnp.array([0.0, 0.2, 0.7])
     loop = np.stack(
-        [field.realize(wavelength_nm=nodes, elapsed_s=t).data for t in times]
+        [field.realize(wavelength_nm=nodes, elapsed_s=t).image.data for t in times]
     )
-    mapped = jax.vmap(lambda t: field.realize(wavelength_nm=nodes, elapsed_s=t).data)(
-        times
-    )
-    batched = field.realize(wavelength_nm=nodes, elapsed_s=times)
+    mapped = jax.vmap(
+        lambda t: field.realize(wavelength_nm=nodes, elapsed_s=t).image.data
+    )(times)
+    batched = field.realize(wavelength_nm=nodes, elapsed_s=times).image
     assert batched.leading_axes == ("band", "quadrature", "time_0")
     floor = 32 * np.finfo(precision).eps * np.max(np.abs(loop))
     np.testing.assert_allclose(mapped, loop, rtol=0, atol=floor)
@@ -475,7 +477,7 @@ def test_coefficient_gradient(linear_speckle):
 
     def realize_eps(eps):
         changed = eqx.tree_at(lambda f: f.offset_nm, field, eps)
-        return changed.realize(wavelength_nm=650.0).data
+        return changed.realize(wavelength_nm=650.0).image.data
 
     eps = jnp.array([0.03, -0.02])
     gradient = jax.jacfwd(realize_eps)(eps)
@@ -506,28 +508,28 @@ def test_exposure_average(linear_speckle, precision):
     keywords = dict(wavelength_nm=nodes, exposure_s=1.0, start_elapsed_s=0.1)
     expected = np.mean(
         [
-            field.realize(wavelength_nm=nodes, elapsed_s=0.1 + (i + 0.5) / 8).data
+            field.realize(wavelength_nm=nodes, elapsed_s=0.1 + (i + 0.5) / 8).image.data
             for i in range(8)
         ],
         axis=0,
     )
-    average = field.realize_average(**keywords)
+    average = field.realize_average(**keywords).image
     np.testing.assert_allclose(
         average.data, expected, rtol=32 * np.finfo(precision).eps
     )
     assert average.grid == field.grid
     assert average.leading_axes == ("band", "quadrature")
     assert average.reconstruction == "band_limited"
-    compiled = eqx.filter_jit(field.realize_average)(**keywords)
+    compiled = eqx.filter_jit(field.realize_average)(**keywords).image
     np.testing.assert_allclose(
         compiled.data, expected, rtol=32 * np.finfo(precision).eps
     )
     np.testing.assert_allclose(
-        field.realize_average(**keywords, n_sub=1).data,
-        field.realize(wavelength_nm=nodes, elapsed_s=0.6).data,
+        field.realize_average(**keywords, n_sub=1).image.data,
+        field.realize(wavelength_nm=nodes, elapsed_s=0.6).image.data,
         rtol=32 * np.finfo(precision).eps,
     )
-    levels = [field.realize_average(**keywords, n_sub=n).data for n in [4, 8, 16]]
+    levels = [field.realize_average(**keywords, n_sub=n).image.data for n in [4, 8, 16]]
     ratio = np.max(np.abs(levels[0] - levels[1])) / np.max(
         np.abs(levels[1] - levels[2])
     )
@@ -540,13 +542,15 @@ def test_exposure_average(linear_speckle, precision):
         lambda f: (f.offset_nm, f.amplitude_nm), field, (mean_eps, jnp.zeros(2))
     )
     assert (
-        np.max(np.abs(average.data - mean_field.realize(wavelength_nm=nodes).data))
+        np.max(
+            np.abs(average.data - mean_field.realize(wavelength_nm=nodes).image.data)
+        )
         > 1e-5
     )
     static = eqx.tree_at(lambda f: f.amplitude_nm, field, jnp.zeros(2))
     np.testing.assert_allclose(
-        static.realize_average(**keywords).data,
-        static.realize(wavelength_nm=nodes).data,
+        static.realize_average(**keywords).image.data,
+        static.realize(wavelength_nm=nodes).image.data,
         rtol=32 * np.finfo(precision).eps,
     )
     for bad in [0, -1, 1.5]:
@@ -557,7 +561,9 @@ def test_exposure_average(linear_speckle, precision):
 def test_construction_and_optical_path(linear_speckle):
     """Fails if abstractness, ingredient geometry or optional path wiring breaks.
 
-    Structural assertions are exact; malformed fields must fail at construction.
+    Structural assertions are exact; malformed fields must fail at construction,
+    including a remainder record for another number of modes, a negative or
+    vector tolerance and misshaped wavelength nodes.
     """
     field = linear_speckle
     for cls in [ox.AbstractSpeckleField, ox.LinearSpeckleField]:
@@ -577,6 +583,11 @@ def test_construction_and_optical_path(linear_speckle):
         {"G": jnp.ones((2, 4))},
         {"reference_wavelength_nm": 600.0},
         {"grid": PixelGrid.regular((3, 4), 0.37, "arcsec")},
+        {"remainder": _bounded_record(n_modes=1)},
+        {"tolerance": -1.0},
+        {"tolerance": [0.1, 0.2]},
+        {"wavelength_nodes_nm": jnp.ones((1, 2))},
+        {"sampled_wavelength_nm": jnp.ones(2)},
     ]:
         with pytest.raises(ValueError):
             replace(field, response=replace(field.response, **changes))
@@ -601,10 +612,72 @@ def test_realize_accepts_python_sequences(linear_speckle):
     """
     field = linear_speckle
     times = [0.0, 0.17, 0.5]
-    got = field.realize(wavelength_nm=500.0, elapsed_s=times).data
+    got = field.realize(wavelength_nm=500.0, elapsed_s=times).image.data
     expected = field.realize(
         wavelength_nm=500.0,
         elapsed_s=jnp.asarray(times, dtype=field.response.e_nom.real.dtype),
-    ).data
+    ).image.data
     assert got.dtype == expected.dtype
     np.testing.assert_array_equal(got, expected)
+
+
+def _bounded_record(n_modes=2):
+    """A bounded pure-phase record at the 500 nm node of ``linear_speckle``.
+
+    Unit modes on three grid points with a unit path gain: for two modes the
+    bound of a displacement is its squared Euclidean norm.
+    """
+    return ox.LinearRemainder.from_basis(
+        command_law="exponential",
+        bounded=True,
+        pure_phase=True,
+        path_gain=1.0,
+        field=jnp.ones(3),
+        basis=jnp.ones((n_modes, 3)),
+        scale=jnp.ones(n_modes),
+        factor=1j,
+        wavelength_domain_nm=(500.0, 500.0),
+    )
+
+
+def test_realization_carries_the_linear_range_word(linear_speckle):
+    """Fails if a realization omits, inverts or misplaces its linear-range word.
+
+    A response with no remainder record is unbounded, so every realization
+    reports OUT_OF_LINEAR_RANGE. With a bounded record (the bound is the
+    squared norm of the displacement, 0.0030 at 0.25 s and 0.0065 at 0.75 s),
+    a tolerance of 0.004 reports zero at 0.25 s on the record's node, and the
+    range bit at 0.75 s or off the node; the record leaves the numbers alone. A
+    NaN coefficient adds NONFINITE, and nothing else when the record covers the
+    wavelength.
+    ``realize_average`` combines the words of every sample, and ``broadened``
+    the words of every node in a band. Exact.
+    """
+    field = linear_speckle
+    times = jnp.array([0.25, 0.75])
+    missing = field.realize(wavelength_nm=500.0, elapsed_s=times)
+    assert isinstance(missing, ox.SpeckleRealization)
+    assert missing.status.dtype == jnp.int32
+    np.testing.assert_array_equal(missing.status, [ox.OUT_OF_LINEAR_RANGE] * 2)
+
+    response = replace(field.response, remainder=_bounded_record(), tolerance=0.004)
+    bounded = replace(field, response=response)
+    inside = bounded.realize(wavelength_nm=jnp.array([500.0, 600.0]), elapsed_s=times)
+    np.testing.assert_array_equal(
+        inside.status, [[0, ox.OUT_OF_LINEAR_RANGE], [ox.OUT_OF_LINEAR_RANGE] * 2]
+    )
+    np.testing.assert_array_equal(inside.image.data[0], missing.image.data)
+
+    for nan_field, range_bit in ((field, ox.OUT_OF_LINEAR_RANGE), (bounded, 0)):
+        nan = replace(nan_field, offset_nm=jnp.array([jnp.nan, 0.0]))
+        assert nan.realize(wavelength_nm=500.0).status == ox.NONFINITE | range_bit
+
+    average = bounded.realize_average(wavelength_nm=500.0, exposure_s=1.0, n_sub=2)
+    assert average.status == ox.OUT_OF_LINEAR_RANGE
+    first = bounded.realize_average(wavelength_nm=500.0, exposure_s=0.5, n_sub=1)
+    assert first.status == 0
+    nodes = jnp.array([[500.0, 501.0]])
+    band = Quadrature((Band(499.0, 502.0),), nodes, jnp.ones((1, 2)))
+    broad = bounded.broadened(quadrature=band, elapsed_s=0.25)
+    np.testing.assert_array_equal(broad.status, [ox.OUT_OF_LINEAR_RANGE])
+    assert broad.image.leading_axes == ("band",)

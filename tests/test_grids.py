@@ -1331,7 +1331,7 @@ def test_coverage_data_mask_contract():
     with a mask, a mask without ``reconstruction``, and a mask of the wrong
     shape raise. A bare speckle field holds data in every cell.
     """
-    from optixstuff import AbstractSpeckleField
+    from optixstuff import AbstractSpeckleField, SpeckleRealization
     from optixstuff.grids import coverage
 
     n = 24
@@ -1389,6 +1389,7 @@ def test_coverage_data_mask_contract():
             return np.empty(0)
 
         def realize(self, *, wavelength_nm, elapsed_s=0.0):
-            return Image(jnp.zeros((n, n)), native, (), Measure.integral(), "x")
+            image = Image(jnp.zeros((n, n)), native, (), Measure.integral(), "x")
+            return SpeckleRealization(image, 0)
 
     assert Bare().data_mask() is None

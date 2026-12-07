@@ -152,9 +152,14 @@ uses `response.per_pixel()` and returns the excess
 `[2 Re(conj(e_nom) G eps) + |G eps|^2] / input_energy`, with `G` scaled by
 `reference_wavelength_nm / wavelength_nm`.
 
-`realize(wavelength_nm=..., elapsed_s=...)` returns an `Image` on the field's own
-grid, with `Measure.integral()`, `stellar_flux_fraction` and `band_limited`
-metadata; the image is zero past its grid. Wavelength arrays, including quadrature nodes `(W, Q)`, become leading
+`realize(wavelength_nm=..., elapsed_s=...)` returns a `SpeckleRealization`: an
+`Image` on the field's own grid, with `Measure.integral()`,
+`stellar_flux_fraction` and `band_limited` metadata (zero past its grid), and
+an int32 status word per wavelength and time. The word is zero only where the
+response's `remainder` record bounds the linear law within its `tolerance` at
+that wavelength; a response with no record reports `OUT_OF_LINEAR_RANGE`, and
+a nonfinite input or pixel reports `NONFINITE`. Merge it into the status of
+whatever is built from the image. Wavelength arrays, including quadrature nodes `(W, Q)`, become leading
 axes. Each native lambda/D coordinate uses the node wavelength: convert with
 `image.grid.to_arcsec(node_nm)` before resampling that node onto a detector.
 

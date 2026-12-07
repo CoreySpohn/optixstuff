@@ -674,9 +674,15 @@ reference, the halo at 1000 nm is 0.25 times the 500 nm halo for `"opd"`
 and equal to it for `"amplitude"`. Passing `wavelength_law="opd"`
 reproduces the old behavior.
 
-`realize(wavelength_nm=..., elapsed_s=...)` returns an `Image` on `self.grid`,
-with `Measure.integral()`, `stellar_flux_fraction`, `band_limited`, and `zero`
-metadata. Wavelength and time arrays form an outer product; wavelength axes
+`realize(wavelength_nm=..., elapsed_s=...)` returns a `SpeckleRealization`
+holding an `Image` on `self.grid`, with `Measure.integral()`,
+`stellar_flux_fraction`, `band_limited`, and `zero` metadata, and an int32
+status word per wavelength and time. The response's optional `remainder`,
+`tolerance`, `wavelength_nodes_nm` and `sampled_wavelength_nm` set the word:
+a plane is valid only where the record covers its wavelength and bounds the
+field error of its displacement within the tolerance. A response with no record
+is unbounded and reports `OUT_OF_LINEAR_RANGE`; a nonfinite input or pixel
+reports `NONFINITE`. Wavelength and time arrays form an outer product; wavelength axes
 lead time axes, followed by `(y, x)`. A `(W, Q)` wavelength array has axes
 `("band", "quadrature")`. Native coordinates describe lambda/D at each node:
 its angular basis is `grid.basis * grid.frame.lod_to_arcsec(node_nm)`.
@@ -689,7 +695,8 @@ native lambda/D coordinates, dividing the nm weights by their per-band sum.
 The output retains flux-fraction units and the band axis. It cannot replace
 node-level resampling and spectral weighting for a fixed angular detector.
 `realize_average(..., start_elapsed_s=..., exposure_s=..., n_sub=8)` averages
-realized Images with the midpoint rule, retaining metadata.
+realized Images with the midpoint rule, retaining metadata. Both combine the
+status words they read by bitwise or.
 
 A speckle field is a product too, and its grid usually covers less of the
 detector than the static coronagraph products. `Rates.supported` is the strict

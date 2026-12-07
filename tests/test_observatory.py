@@ -559,7 +559,7 @@ def test_t13_speckle_route_keeps_the_released_sign(linear_speckle):
         / 7.3
     )
     np.testing.assert_allclose(
-        view.speckle.realize(wavelength_nm=500.0, elapsed_s=time).data,
+        view.speckle.realize(wavelength_nm=500.0, elapsed_s=time).image.data,
         expected,
         rtol=0,
         atol=float(

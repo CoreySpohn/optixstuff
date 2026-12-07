@@ -5,6 +5,7 @@ import dataclasses
 import equinox as eqx
 import jax.numpy as jnp
 import pytest
+from conftest import make_linear_speckle
 from jaxtyping import Array
 from test_linear_remainder import _record
 
@@ -66,6 +67,12 @@ class _AffineRemainder(ox.LinearRemainder):
     linear_path: bool = eqx.field(static=True, kw_only=True)
 
 
+class _ChannelResponse(ox.FocalResponse):
+    """A downstream response that adds one keyword-only field."""
+
+    channel: str = eqx.field(static=True, kw_only=True)
+
+
 class _PositionalInformation(ox.AbstractInformation):
     """Adds a positional field, which a later base field could displace."""
 
@@ -101,7 +108,8 @@ class _RenamedInformation(ox.AbstractInformation):
 def test_record_subclass_check():
     """Fails if the subclass check passes a positional or unbuildable subclass.
 
-    A keyword-only addition passes, also with NaN probe errors. A positional
+    A keyword-only addition passes, also with NaN probe errors and on a focal
+    response carrying its full linear-range record. A positional
     addition, a positional redeclaration of a base field, a constructor that
     takes an added field positionally, and a constructor that cannot rebuild
     the record from its fields by keyword each fail.
@@ -114,6 +122,18 @@ def test_record_subclass_check():
     nan_errors = fields | {"probe_errors": jnp.full((1, 1), jnp.nan)}
     check_record_subclass(
         _AffineRemainder(**nan_errors, linear_path=True), ox.LinearRemainder
+    )
+    response = make_linear_speckle().response
+    response_fields = {
+        f.name: getattr(response, f.name) for f in dataclasses.fields(response)
+    } | {
+        "remainder": _record(jnp.ones(3), jnp.ones((2, 3)), jnp.ones(2)),
+        "tolerance": 0.1,
+        "wavelength_nodes_nm": jnp.array([500.0]),
+        "sampled_wavelength_nm": jnp.nan,
+    }
+    check_record_subclass(
+        _ChannelResponse(**response_fields, channel="a"), ox.FocalResponse
     )
     weight = jnp.ones(2)
     for record, message in (

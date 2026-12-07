@@ -22,7 +22,14 @@ from jax.typing import ArrayLike
 from jaxtyping import Array
 
 from optixstuff.grids import Image, Measure, PixelGrid
+from optixstuff.linear_remainder import LinearRemainder
 from optixstuff.spectral import Quadrature
+from optixstuff.status import NONFINITE, OUT_OF_LINEAR_RANGE
+
+
+def _optional_float_leaf(value):
+    """Convert an optional physical quantity to a float leaf, keeping None."""
+    return None if value is None else as_float_leaf(value)
 
 
 def _dtype_probe(value):
@@ -77,6 +84,22 @@ class FocalResponse(eqx.Module):
             achromatic and used as given at every wavelength. With ``None``,
             the consumer reads the tabulated arrays at their wavelength nodes
             without scaling.
+        remainder: Record bounding the field error of the linear law in the
+            physical command coordinates of ``G``, keyword-only. None means
+            the law has no bound: every use of the response is out of its
+            linear range.
+        tolerance: Scalar maximum normalized field remainder allowed for each
+            command displacement, keyword-only. None allows none, so only an
+            exact law is in range.
+        wavelength_nodes_nm: Tabulated wavelengths in nm covered by the
+            record, keyword-only; None for a response linearized at one
+            wavelength. A single-plane slice of a table keeps the nodes.
+        sampled_wavelength_nm: For a single-plane slice of a tabulated
+            response, the node it was taken at, or NaN for a slice
+            interpolated between nodes; keyword-only. None otherwise.
+
+    The four record fields set the status word of a realization: see
+    ``wavelength_status`` and ``command_status``.
     """
 
     e_nom: Array = eqx.field(converter=as_complex_leaf)
@@ -87,9 +110,19 @@ class FocalResponse(eqx.Module):
     wavelength_law: Literal["opd", "amplitude"] | None = eqx.field(
         static=True, kw_only=True
     )
+    remainder: LinearRemainder | None = eqx.field(default=None, kw_only=True)
+    tolerance: Array | None = eqx.field(
+        default=None, kw_only=True, converter=_optional_float_leaf
+    )
+    wavelength_nodes_nm: Array | None = eqx.field(
+        default=None, kw_only=True, converter=_optional_float_leaf
+    )
+    sampled_wavelength_nm: Array | None = eqx.field(
+        default=None, kw_only=True, converter=_optional_float_leaf
+    )
 
     def __check_init__(self):
-        """Validate the sampled arrays and their reference."""
+        """Validate the sampled arrays, their reference and the range record."""
         if self.e_nom.ndim not in (2, 3) or self.e_nom.shape[-2:] != self.grid.shape:
             raise ValueError("e_nom must have shape (y, x) or (w, y, x) on grid")
         if (
@@ -116,6 +149,103 @@ class FocalResponse(eqx.Module):
             and self.reference_wavelength_nm != self.grid.frame.reference_wavelength_nm
         ):
             raise ValueError("reference_wavelength_nm must match grid.frame")
+        self._check_record()
+
+    def _check_record(self):
+        """Validate the linear-range record against the sampled arrays."""
+        if self.remainder is not None:
+            if not isinstance(self.remainder, LinearRemainder):
+                raise TypeError("remainder must be a LinearRemainder or None")
+            n_modes = self.G.shape[-3]
+            if self.remainder.scale.shape != (n_modes,):
+                raise ValueError(
+                    f"remainder covers {self.remainder.scale.shape} modes; "
+                    f"G has {n_modes}"
+                )
+        if self.tolerance is not None:
+            if self.tolerance.ndim:
+                raise ValueError("tolerance must be scalar")
+            require_range("tolerance", self.tolerance, 0)
+        nodes = self.wavelength_nodes_nm
+        if nodes is not None and (
+            nodes.ndim != 1
+            or (self.e_nom.ndim == 3 and nodes.shape != self.e_nom.shape[:1])
+        ):
+            raise ValueError(
+                "wavelength_nodes_nm must be one node per wavelength of the table"
+            )
+        if self.sampled_wavelength_nm is not None and (
+            self.sampled_wavelength_nm.ndim or self.e_nom.ndim != 2
+        ):
+            raise ValueError(
+                "sampled_wavelength_nm is one wavelength of a single-plane slice"
+            )
+
+    def wavelength_status(self, wavelength_nm: ArrayLike) -> Array:
+        """Check the wavelengths of use against the range of the record.
+
+        A wavelength is in range when the record covers it: inside the
+        record's wavelength domain and on one of its nodes (the one
+        wavelength of a single-plane record), at the node a slice was taken
+        at, and, for an OPD law, with the reference wavelength inside the
+        domain.
+
+        Args:
+            wavelength_nm: Requested wavelengths in nm, with any shape.
+
+        Returns:
+            Int32 word per wavelength: zero in range, NONFINITE for a
+            nonfinite wavelength, else OUT_OF_LINEAR_RANGE, which a response
+            with no record sets everywhere.
+        """
+        wavelength = as_float_leaf(jnp.asarray(wavelength_nm))
+        finite = jnp.isfinite(wavelength)
+        if self.remainder is None:
+            return jnp.where(
+                finite, jnp.int32(OUT_OF_LINEAR_RANGE), jnp.int32(NONFINITE)
+            )
+        low, high = self.remainder.wavelength_domain_nm
+        if self.wavelength_nodes_nm is None:
+            inside = (low == high) & (wavelength == low)
+        else:
+            inside = jnp.any(wavelength[..., None] == self.wavelength_nodes_nm, axis=-1)
+            inside &= (low <= wavelength) & (wavelength <= high)
+        if self.wavelength_law == "opd":
+            inside &= (low <= self.reference_wavelength_nm) & (
+                self.reference_wavelength_nm <= high
+            )
+        if self.sampled_wavelength_nm is not None:
+            inside &= wavelength == self.sampled_wavelength_nm
+        word = jnp.where(inside, jnp.int32(0), jnp.int32(OUT_OF_LINEAR_RANGE))
+        return jnp.where(finite, word, jnp.int32(NONFINITE))
+
+    def command_status(self, eps: ArrayLike) -> Array:
+        """Check command displacements against the record and the tolerance.
+
+        Args:
+            eps: Physical coefficients of ``G``, shape ``(..., m)``.
+
+        Returns:
+            Int32 word per displacement, shape ``(...)``: NONFINITE where a
+            coefficient or the tolerance is not finite; else
+            OUT_OF_LINEAR_RANGE with no record, for a complex coefficient, or
+            where the record's bound exceeds the tolerance; else zero.
+        """
+        eps = jnp.asarray(eps)
+        finite = jnp.all(jnp.isfinite(eps), axis=-1)
+        if self.remainder is None:
+            return jnp.where(
+                finite, jnp.int32(OUT_OF_LINEAR_RANGE), jnp.int32(NONFINITE)
+            )
+        tolerance = 0 if self.tolerance is None else self.tolerance
+        finite &= jnp.isfinite(tolerance)
+        real = jnp.all(jnp.imag(eps) == 0, axis=-1) & (tolerance >= 0)
+        word = jnp.where(
+            real,
+            self.remainder.status(jnp.real(eps), tolerance),
+            jnp.int32(OUT_OF_LINEAR_RANGE),
+        )
+        return jnp.where(finite, word, jnp.int32(NONFINITE))
 
     def per_pixel(self, *, pixels=None) -> tuple[Array, Array]:
         """Return (e_nom, G) in sqrt(photons) per pixel and per command unit.
@@ -147,6 +277,34 @@ def _sensitivity_scale(response, wavelengths):
     if response.wavelength_law == "amplitude":
         return jnp.ones_like(wavelengths)
     raise ValueError("a tabulated response must be read at its wavelength nodes")
+
+
+class SpeckleRealization(eqx.Module):
+    """A realized speckle image and the status word of each of its planes.
+
+    Attributes:
+        image: Stellar flux fraction excess per cell on the field's grid.
+        status: Int32 word with one entry per leading index of the image
+            (its wavelength and time axes). Zero means the plane is valid;
+            the bits are those of ``optixstuff.status``. Construction adds
+            NONFINITE to each plane holding a nonfinite pixel.
+    """
+
+    image: Image
+    status: Array
+
+    def __init__(self, image: Image, status: ArrayLike):
+        """Store the image and its words, flagging nonfinite planes.
+
+        Args:
+            image: The realized image.
+            status: Int32 word per leading index of the image, or a word that
+                broadcasts to that shape.
+        """
+        finite = jnp.all(jnp.isfinite(image.data), axis=(-2, -1))
+        word = jnp.broadcast_to(jnp.asarray(status, dtype=jnp.int32), finite.shape)
+        self.image = image
+        self.status = word | jnp.where(finite, jnp.int32(0), jnp.int32(NONFINITE))
 
 
 class AbstractSpeckleField(eqx.Module):
@@ -278,18 +436,26 @@ class AbstractSpeckleField(eqx.Module):
         """
 
     @abc.abstractmethod
-    def realize(self, *, wavelength_nm: ArrayLike, elapsed_s: ArrayLike = 0.0) -> Image:
+    def realize(
+        self, *, wavelength_nm: ArrayLike, elapsed_s: ArrayLike = 0.0
+    ) -> SpeckleRealization:
         """Return cell-integrated stellar_flux_fraction excess on the field's grid.
 
         The nominal coronagraph leakage must not be included again. Concrete
         implementations document their wavelength geometry and leading axes.
+        The status word has one entry per leading index of the image. A
+        model with a linear range sets OUT_OF_LINEAR_RANGE where a plane
+        leaves it; a model that is exact at every input, such as a replayed
+        table of images, sets zero. A consumer merges the word into the
+        status of whatever it builds from the image.
 
         Args:
             wavelength_nm: Wavelength in nm, scalar or array.
             elapsed_s: Seconds since the field's clock origin.
 
         Returns:
-            Stellar flux fraction excess per cell on the field's grid.
+            Stellar flux fraction excess per cell on the field's grid, with
+            its status word.
         """
 
     def realize_average(
@@ -299,7 +465,7 @@ class AbstractSpeckleField(eqx.Module):
         exposure_s: ArrayLike,
         start_elapsed_s: ArrayLike = 0.0,
         n_sub: int = 8,
-    ) -> Image:
+    ) -> SpeckleRealization:
         """Time-average realized Images at n_sub exposure midpoints.
 
         Samples ``realize`` at ``start_elapsed_s + (index + 0.5) * step_s``
@@ -307,6 +473,7 @@ class AbstractSpeckleField(eqx.Module):
         clock. This second-order midpoint rule averages intensities, not
         coefficients. Only one image accumulator is held, irrespective of
         n_sub. All image metadata and wavelength leading axes are retained.
+        The status word is the bitwise or of the words of every sample.
 
         Args:
             wavelength_nm: Wavelength in nm, scalar or array.
@@ -316,7 +483,8 @@ class AbstractSpeckleField(eqx.Module):
             n_sub: Number of exposure midpoints averaged.
 
         Returns:
-            Time-averaged stellar flux fraction excess per cell on the field's grid.
+            Time-averaged stellar flux fraction excess per cell on the field's
+            grid, with the combined status word.
 
         Raises:
             ValueError: If n_sub is not a positive integer.
@@ -335,12 +503,16 @@ class AbstractSpeckleField(eqx.Module):
                 elapsed_s=start + (jnp.asarray(index, dtype=dtype) + 0.5) * step,
             )
 
-        def accumulate(index, total):
-            return total + sample(index).data
+        def accumulate(index, carry):
+            total, status = carry
+            realization = sample(index)
+            return total + realization.image.data, status | realization.status
 
         first = sample(0)
-        total = jax.lax.fori_loop(1, n_sub, accumulate, first.data)
-        return replace(first, data=total / n_sub)
+        total, status = jax.lax.fori_loop(
+            1, n_sub, accumulate, (first.image.data, first.status)
+        )
+        return SpeckleRealization(replace(first.image, data=total / n_sub), status)
 
 
 class LinearSpeckleField(AbstractSpeckleField):
@@ -416,7 +588,9 @@ class LinearSpeckleField(AbstractSpeckleField):
             Coefficients eps of shape ``(*time_shape, n_modes)``.
         """
 
-    def realize(self, *, wavelength_nm: ArrayLike, elapsed_s: ArrayLike = 0.0) -> Image:
+    def realize(
+        self, *, wavelength_nm: ArrayLike, elapsed_s: ArrayLike = 0.0
+    ) -> SpeckleRealization:
         """Evaluate ``[2 Re(conj(e_nom) G eps) + |G eps|^2] / input_energy``.
 
         Positive wavelength_nm may be scalar or an array, including (W, Q)
@@ -427,6 +601,11 @@ class LinearSpeckleField(AbstractSpeckleField):
         times use time_0, ... .
         The cross-term form avoids cancellation of nearly equal intensities.
 
+        The status word, shape ``(*wavelength_shape, *time_shape)``, is the
+        bitwise or of the response's ``wavelength_status`` at each wavelength
+        and ``command_status`` at each time. A response with no remainder
+        record therefore reports OUT_OF_LINEAR_RANGE everywhere.
+
         Args:
             wavelength_nm: Positive wavelength in nm, scalar or array, including (W, Q)
                 quadrature nodes.
@@ -434,7 +613,7 @@ class LinearSpeckleField(AbstractSpeckleField):
 
         Returns:
             Stellar flux fraction excess per cell, shape
-            ``(*wavelength_shape, *time_shape, ny, nx)``.
+            ``(*wavelength_shape, *time_shape, ny, nx)``, with its status word.
         """
         dtype = self._working_dtype(wavelength_nm, elapsed_s)
         wavelengths = jnp.asarray(wavelength_nm, dtype=dtype)
@@ -453,7 +632,7 @@ class LinearSpeckleField(AbstractSpeckleField):
         else:
             wave_axes = tuple(f"wavelength_{i}" for i in range(wavelengths.ndim))
         time_axes = tuple(f"time_{i}" for i in range(eps.ndim - 1))
-        return Image(
+        image = Image(
             delta / self.response.input_energy,
             self.grid,
             wave_axes + time_axes,
@@ -461,8 +640,14 @@ class LinearSpeckleField(AbstractSpeckleField):
             "stellar_flux_fraction",
             reconstruction="band_limited",
         )
+        domain = self.response.wavelength_status(wavelengths)
+        command = self.response.command_status(eps)
+        status = domain.reshape(domain.shape + (1,) * command.ndim) | command
+        return SpeckleRealization(image, status)
 
-    def broadened(self, *, quadrature: Quadrature, elapsed_s: ArrayLike = 0.0) -> Image:
+    def broadened(
+        self, *, quadrature: Quadrature, elapsed_s: ArrayLike = 0.0
+    ) -> SpeckleRealization:
         """Integrate realized nodes with unit-sum weights in each band.
 
         The response weights sum to the represented band width in nm.
@@ -474,7 +659,8 @@ class LinearSpeckleField(AbstractSpeckleField):
         This mean is at fixed native lambda/D coordinates. For a fixed
         angular detector, resample EACH node using its wavelength first,
         then integrate with the stellar spectrum and throughput at the nodes.
-        This helper neither applies a spectrum nor produces Rates.
+        This helper neither applies a spectrum nor produces Rates. The word of
+        a band is the bitwise or of the words of its nodes.
 
         Args:
             quadrature: Wavelength nodes and weights of the bands.
@@ -482,8 +668,13 @@ class LinearSpeckleField(AbstractSpeckleField):
 
         Returns:
             Band-mean stellar flux fraction excess per cell, shape
-            ``(W, *time_shape, ny, nx)``.
+            ``(W, *time_shape, ny, nx)``, with its status word.
         """
         nodes = self.realize(wavelength_nm=quadrature.nodes_nm, elapsed_s=elapsed_s)
-        mean = quadrature.mean(nodes.data)
-        return replace(nodes, data=mean, leading_axes=("band", *nodes.leading_axes[2:]))
+        image = nodes.image
+        mean = replace(
+            image,
+            data=quadrature.mean(image.data),
+            leading_axes=("band", *image.leading_axes[2:]),
+        )
+        return SpeckleRealization(mean, jnp.bitwise_or.reduce(nodes.status, axis=1))

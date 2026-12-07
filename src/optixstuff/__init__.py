@@ -105,7 +105,12 @@ from optixstuff.sampling import (
     quadrature_facts,
     require_tiling,
 )
-from optixstuff.speckle import AbstractSpeckleField, FocalResponse, LinearSpeckleField
+from optixstuff.speckle import (
+    AbstractSpeckleField,
+    FocalResponse,
+    LinearSpeckleField,
+    SpeckleRealization,
+)
 from optixstuff.spectral import Band, Quadrature, Reduction, Resolution
 from optixstuff.status import (
     HEAD_ACCURACY,
@@ -196,6 +201,7 @@ __all__ = [  # noqa: RUF022
     "SelectedInstrument",
     "SimplePupil",
     "SourcePSFs",
+    "SpeckleRealization",
     "SpectralSampling",
     "Telescope",
     "TransmissiveElement",

@@ -602,22 +602,22 @@ def _optics_case(entry):
         "elapsed": (ox.AbstractSpeckleField.elapsed_s, (speckle, elapsed), 1),
         "elapsed_scalar": (lambda f: f.elapsed_s(0.5), (speckle,), 1),
         "speckle_average_scalars": (
-            lambda f: f.realize_average(wavelength_nm=600.0, exposure_s=2.0).data,
+            lambda f: f.realize_average(wavelength_nm=600.0, exposure_s=2.0).image.data,
             (speckle,),
             64,
         ),
         "speckle": (
-            lambda f, w, t: f.realize(wavelength_nm=w, elapsed_s=t).data,
+            lambda f, w, t: f.realize(wavelength_nm=w, elapsed_s=t).image.data,
             (speckle, wavelength, elapsed),
             48,
         ),
         "speckle_average": (
-            lambda f, w, t: f.realize_average(wavelength_nm=w, exposure_s=t).data,
+            lambda f, w, t: f.realize_average(wavelength_nm=w, exposure_s=t).image.data,
             (speckle, wavelength, elapsed),
             64,
         ),
         "speckle_broadened": (
-            lambda f, q, t: f.broadened(quadrature=q, elapsed_s=t).data,
+            lambda f, q, t: f.broadened(quadrature=q, elapsed_s=t).image.data,
             (speckle, quadrature, elapsed),
             64,
         ),
@@ -1029,12 +1029,14 @@ def test_speckle_midpoints_include_field_precision(compile_forward):
     def average(f, w, t):
         return f.realize_average(
             wavelength_nm=w, exposure_s=duration, start_elapsed_s=t
-        ).data
+        ).image.data
 
     run = eqx.filter_jit(average) if compile_forward else average
     expected = (
         sum(
-            field.realize(wavelength_nm=wave, elapsed_s=start + (i + 0.5) / 16).data
+            field.realize(
+                wavelength_nm=wave, elapsed_s=start + (i + 0.5) / 16
+            ).image.data
             for i in range(8)
         )
         / 8
@@ -1047,7 +1049,9 @@ def test_speckle_midpoints_include_field_precision(compile_forward):
     explicit = jnp.asarray(start, dtype=np.float64)
     expected = (
         sum(
-            narrow.realize(wavelength_nm=wave, elapsed_s=explicit + (i + 0.5) / 16).data
+            narrow.realize(
+                wavelength_nm=wave, elapsed_s=explicit + (i + 0.5) / 16
+            ).image.data
             for i in range(8)
         )
         / 8
