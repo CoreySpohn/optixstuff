@@ -123,7 +123,11 @@ def test_nonfinite_holdout_keeps_the_precision_floor_error():
 
 
 def test_nonfinite_selection_probes_set_the_status():
-    """Every measured radius giving NaN leaves a flagged record, not a clean one."""
+    """Fails if a NaN residual, an infinite probe radius or a NaN tolerance passes.
+
+    Every measured radius giving NaN, or a physical probe radius that overflows,
+    leaves a flagged record; a NaN tolerance is refused before probing.
+    """
 
     def exact(eps):
         return jnp.where(jnp.all(eps == 0), 0.0, jnp.nan) * jnp.ones(1)
@@ -132,3 +136,14 @@ def test_nonfinite_selection_probes_set_the_status():
     assert measured.suggested_radius == 0
     assert measured.exceedance_upper == 1
     assert measured.probe_status == ox.NONFINITE
+
+    scale = jnp.full(2, jnp.finfo(jnp.ones(()).dtype).max / 2)
+    record = _record(scale, jnp.ones((2, 1)), scale)
+    options = dict(field_norm=1.0, radii=jnp.array([4.0]), n_probes=2, seed=0)
+    overflowed = record.probe(
+        lambda eps: jnp.full(1, 0.25), jnp.zeros_like, tolerance=0.5, **options
+    )
+    assert not np.isfinite(overflowed.probe_radii).all()
+    assert overflowed.probe_status == ox.NONFINITE
+    with pytest.raises(ValueError, match="tolerance"):
+        record.probe(jnp.ones_like, jnp.zeros_like, tolerance=jnp.nan, **options)

@@ -2,6 +2,7 @@
 
 from math import hypot, tau
 
+import equinox as eqx
 import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
@@ -558,9 +559,9 @@ def test_measurement_uses_physical_probes_and_a_holdout(precision):
 def test_status_and_bound_transformations(precision):
     """Kills host branching, ignoring command scales, or a stopped derivative.
 
-    Status words compare exactly; a nonfinite command sets only the nonfinite
-    bit. The derivative of the scaled quadratic compares to eight ulps for an
-    interior proposal.
+    Status words compare exactly; a nonfinite command, a NaN tolerance or a NaN
+    path gain sets only the nonfinite bit. The derivative of the scaled
+    quadratic compares to eight ulps for an interior proposal.
 
     Args:
         precision: Active floating-point test lane.
@@ -578,6 +579,10 @@ def test_status_and_bound_transformations(precision):
     expected = np.array([0, 8, 0, 0, NONFINITE], dtype=np.int32)
     np.testing.assert_array_equal(status, expected, strict=True)
     np.testing.assert_array_equal(record.status(eps, tolerance), expected, strict=True)
+    assert record.status(eps[0], jnp.nan) == NONFINITE
+    assert record.status(eps[0], jnp.inf) == 0
+    broken = eqx.tree_at(lambda r: r.path_gain, record, jnp.asarray(jnp.nan, precision))
+    assert broken.status(eps[0], tolerance) == NONFINITE
 
     derivative = jax.grad(record.bound)(eps[0])
     assert jnp.all(jnp.isfinite(derivative))

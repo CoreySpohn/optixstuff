@@ -140,14 +140,17 @@ class LinearRemainder(eqx.Module):
 
         Returns:
             Int32 words with shape (...): NONFINITE where a coefficient is not
-            finite, else the linear-range bit where the law has no bound or its
-            bound exceeds the tolerance.
+            finite, the tolerance is NaN, or a bounded law has a NaN path gain;
+            else the linear-range bit where the law has no bound or its bound
+            exceeds the tolerance. An infinite tolerance accepts any finite bound.
         """
         finite = jnp.all(jnp.isfinite(jnp.asarray(eps)), axis=-1)
+        finite = finite & ~jnp.isnan(jnp.asarray(tolerance))
         if self.exact or not self.bounded:
             word = 0 if self.exact else OUT_OF_LINEAR_RANGE
             in_range = jnp.full(jnp.shape(eps)[:-1], word, dtype=jnp.int32)
         else:
+            finite = finite & ~jnp.isnan(self.path_gain)
             in_range = jnp.where(
                 self.bound(eps) <= tolerance,
                 jnp.int32(0),
@@ -340,15 +343,18 @@ class LinearRemainder(eqx.Module):
             This record with physical probe norms, relative errors, the largest
             passing scaled radius (zero if none), and a 95 percent
             Clopper-Pearson upper bound on the held-out exceedance probability.
-            A nonfinite probe or held-out error sets the probe status to
-            NONFINITE and returns a radius of zero and an upper bound of one.
+            A nonfinite probe radius, probe error or held-out error sets the probe
+            status to NONFINITE and returns a radius of zero and an upper bound
+            of one.
 
         Raises:
-            ValueError: If the reference norm or probe count is nonpositive, a
-                radius or weight is invalid, weights are all zero, or a residual
-                at a measured radius is below the precision floor.
+            ValueError: If the reference norm or probe count is nonpositive, the
+                tolerance is negative or not finite, a radius or weight is
+                invalid, weights are all zero, or a residual at a measured radius
+                is below the precision floor.
         """
         require_range("field_norm", field_norm, 0, open_low=True)
+        require_range("tolerance", tolerance, 0)
         require_range("radii", radii, 0)
         if n_probes <= 0:
             raise ValueError("n_probes must be positive")
@@ -386,7 +392,9 @@ class LinearRemainder(eqx.Module):
         # A fallback zero radius is used when no measured radius passes.
         if jnp.any(passing) and jnp.any(finite_holdout & (holdout_residuals < floor)):
             raise ValueError("holdout residual is below the precision floor")
-        if jnp.all(finite_holdout) and jnp.all(jnp.isfinite(errors)):
+        probe_radii = l2_norm(proposals, axis=-1)
+        finite = jnp.all(jnp.isfinite(errors)) & jnp.all(jnp.isfinite(probe_radii))
+        if jnp.all(finite_holdout) and finite:
             k = int(jnp.count_nonzero(holdout_errors > tolerance))
             upper = 1.0 if k == n_probes else beta.ppf(0.95, k + 1, n_probes - k)
             probe_status = 0
@@ -405,7 +413,7 @@ class LinearRemainder(eqx.Module):
             ),
             self,
             (
-                l2_norm(proposals, axis=-1),
+                probe_radii,
                 errors,
                 suggested_radius,
                 jnp.asarray(upper, dtype=scale.dtype),
