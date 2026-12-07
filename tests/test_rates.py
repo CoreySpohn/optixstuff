@@ -206,3 +206,18 @@ def test_recheck_replaced_component(entry):
             detector.electrons(rates)
         else:
             getattr(rates, entry)()
+
+
+def test_batch_shape_reads_a_vmapped_record():
+    """Fails if ``batch_shape`` is not the axis ``jax.vmap`` gives the record.
+
+    The constructor requires a scalar status word, so a constructed record has
+    an empty batch shape; a record returned from ``jax.vmap`` has the mapped axis.
+    """
+    bands = (Band(500, 600),)
+
+    def build(planet):
+        return ox.Rates(bands, "electron", planet=planet)
+
+    assert build(jnp.ones((1, 2))).batch_shape == ()
+    assert jax.vmap(build)(jnp.ones((3, 1, 2))).batch_shape == (3,)

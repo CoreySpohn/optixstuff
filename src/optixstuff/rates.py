@@ -104,6 +104,10 @@ class Rates(eqx.Module):
     an integer leaf: differentiate with ``eqx.filter_grad`` or
     ``eqx.filter_jvp``, which skip it. ``jax.grad`` over a Rates raises
     because an integer leaf cannot be differentiated.
+
+    A batched record exists only as the output of ``jax.vmap``: the
+    constructor requires a scalar status word, and every method assumes an
+    unbatched record. ``batch_shape`` reads the mapped axes of such an output.
     """
 
     planet: Array
@@ -264,6 +268,11 @@ class Rates(eqx.Module):
     def spectral(self) -> bool:
         """Whether fields are per-nm integrands at quadrature nodes."""
         return self.quadrature is not None
+
+    @property
+    def batch_shape(self) -> tuple[int, ...]:
+        """Axes ``jax.vmap`` mapped over; empty for a constructed record."""
+        return self.status.shape
 
     @property
     def unit(self) -> str:
