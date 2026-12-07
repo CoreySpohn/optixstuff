@@ -75,6 +75,7 @@ def test_downstream_detector_contract():
     key = jax.random.key(3906)
     hardware = {"backend": make_detector(ox.IdealDetector)}
     detector = make_detector(ToyDetector, **hardware)
+    testing.check_record_subclass(detector, ox.AbstractDetector)
     observation = bound(detector, [[[2.0]]], plan)
     testing.check_detector_contract(detector, observation, rate, key=key)
     testing.check_likelihood_normalization(

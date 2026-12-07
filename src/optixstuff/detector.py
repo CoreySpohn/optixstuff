@@ -116,6 +116,7 @@ class AbstractDetector(eqx.Module):
         pixel_scale_arcsec: Detector pixel size in arcsec.
         shape: Detector pixel shape (ny, nx).
         survival_fraction: Fraction of photons surviving the detector window.
+            Keyword-only.
         registration_mas: Optional (x, y) image displacement in mas.
         pixel_response: Optional charge diffusion and inter-pixel coupling. None
             gives ideal top-hat pixels with no coupling.
@@ -133,7 +134,9 @@ class AbstractDetector(eqx.Module):
 
     pixel_scale_arcsec: float = eqx.field(static=True, converter=float)
     shape: tuple[int, int] = eqx.field(static=True)
-    survival_fraction: Array = eqx.field(default=1.0, converter=as_float_leaf)
+    survival_fraction: Array = eqx.field(
+        default=1.0, converter=as_float_leaf, kw_only=True
+    )
     registration_mas: Array | None = eqx.field(
         default=None, kw_only=True, converter=as_offset_mas_leaf
     )

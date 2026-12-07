@@ -69,8 +69,9 @@ class LinearRemainder(eqx.Module):
             or zero if the held-out measurement was unusable.
         exceedance_upper: One-sided 95 percent upper bound at that radius,
             or one if the held-out measurement was unusable.
-        probe_status: Int32 diagnostic word. A nonfinite probe or held-out
-            error sets NONFINITE. The analytic bound is evaluated separately.
+        probe_status: Int32 diagnostic word, keyword-only. A nonfinite probe or
+            held-out error sets NONFINITE. The analytic bound is evaluated
+            separately.
 
     Before measurement, both probe arrays have shape (0, 0), with a suggested
     radius of zero and an exceedance upper bound of one.
@@ -88,7 +89,7 @@ class LinearRemainder(eqx.Module):
     probe_errors: Array = eqx.field(converter=as_float_leaf)
     suggested_radius: Array = eqx.field(converter=as_float_leaf)
     exceedance_upper: Array = eqx.field(converter=as_float_leaf)
-    probe_status: Array = eqx.field(default=0, converter=jnp.int32)
+    probe_status: Array = eqx.field(default=0, converter=jnp.int32, kw_only=True)
 
     @property
     def exact(self) -> bool:

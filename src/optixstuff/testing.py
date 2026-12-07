@@ -1,9 +1,10 @@
-"""Reusable detector contract checks for downstream test suites.
+"""Reusable contract checks for downstream test suites.
 
-Supply detectors and cases through the public API. The checks use ordinary
-assertions and return diagnostics where a test may want to record them.
+Supply detectors, records and cases through the public API. The checks use
+ordinary assertions and return diagnostics where a test may want to record them.
 """
 
+import dataclasses
 import inspect
 from collections.abc import Iterable
 from math import ceil, floor, isqrt, log2
@@ -34,6 +35,7 @@ __all__ = [
     "check_masked_likelihood",
     "check_pixel_normalization",
     "check_point_mass",
+    "check_record_subclass",
     "check_stacked_likelihood",
     "check_standard_deviation_binding",
     "check_status_lanes",
@@ -77,6 +79,58 @@ def _is_concrete(cls):
         for name in vars(base):
             pending.pop(name, None)
     return not pending
+
+
+def check_record_subclass(record, base: type) -> None:
+    """Check a subclass of an extensible optixstuff record against the field rules.
+
+    Every init field the subclass adds to ``base``, or redeclares, must be
+    keyword-only, so a field later added to ``base`` cannot reorder or break the
+    subclass constructor. The record must also rebuild from its own init fields
+    passed by keyword, to an equal record. Run it over one instance of each of
+    your subclasses of an optixstuff record.
+
+    Args:
+        record: An instance of the subclass.
+        base: The optixstuff record it extends, for example
+            ``optixstuff.LinearRemainder`` or ``optixstuff.AbstractInformation``.
+
+    Raises:
+        AssertionError: If the record is not a subclass of ``base``, a field the
+            subclass adds or redeclares is positional, or keyword construction
+            fails or gives a different record.
+    """
+    cls = type(record)
+    _require(
+        isinstance(record, base) and cls is not base,
+        f"{cls.__name__} is not a subclass of {base.__name__}",
+    )
+    inherited = {field.name: field for field in dataclasses.fields(base)}
+    positional = [
+        field.name
+        for field in dataclasses.fields(cls)
+        if field.init and not field.kw_only and inherited.get(field.name) is not field
+    ]
+    _require(
+        not positional,
+        f"{cls.__name__} adds or redeclares positional fields {positional}; "
+        "declare them with kw_only=True",
+    )
+    values = {
+        field.name: getattr(record, field.name)
+        for field in dataclasses.fields(cls)
+        if field.init
+    }
+    try:
+        rebuilt = cls(**values)
+    except TypeError as error:
+        raise AssertionError(
+            f"{cls.__name__} does not build from its fields by keyword: {error}"
+        ) from error
+    _require(
+        bool(eqx.tree_equal(rebuilt, record)),
+        f"{cls.__name__} built by keyword differs from the record",
+    )
 
 
 def check_detector_set(
