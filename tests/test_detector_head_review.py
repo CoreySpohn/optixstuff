@@ -407,7 +407,12 @@ def test_h32_status_propagates_through_every_rates_builder():
         "Rates.floor": lambda r: r.floor()[0].status,
         "AbstractDetector.electrons": lambda r: detector.electrons(r).status,
     }
-    no_input = {"Rates.zeros"}
+    # detector_frame reads no instrument state, so it runs on the class.
+    builders["SelectedInstrument.detector_frame"] = lambda r: (
+        ox.SelectedInstrument.detector_frame(None, detector.electrons(r)).status
+    )
+    # calibrated_electrons builds from node arrays and takes no Rates input.
+    no_input = {"Rates.zeros", "SelectedInstrument.calibrated_electrons"}
     assert _rates_returning_functions() - no_input == set(builders)
     for name, build in builders.items():
         for bit in BITS:
