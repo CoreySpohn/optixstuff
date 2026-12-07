@@ -59,6 +59,12 @@ def test_absent_and_zero_diffusion(precision):
     assert value == 1
     assert tangent == 0
     assert jax.grad(center)(jnp.asarray(0.5, dtype=precision)) < 0
+    sigma = jnp.asarray(0.5, dtype=precision)
+    plain = ox.PixelResponse(sigma).subpixel_kernel(4)[0]
+    for factor in (np.int32(4), np.uint32(4), np.int8(4)):
+        other = ox.PixelResponse(sigma).subpixel_kernel(factor)[0]
+        assert other.dtype == plain.dtype
+        np.testing.assert_array_equal(other, plain)
 
 
 @vv.case("detector-readout", "code-verification")

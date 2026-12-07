@@ -70,7 +70,10 @@ class PixelResponse(eqx.Module):
 
         Cell centers extend four detector pixels on either side of zero, so
         each factor has length 8 * oversample + 1 even when fitting the width.
-        A zero width concentrates all charge in the central cell.
+        A zero width concentrates all charge in the central cell. The mass
+        beyond four pixels is redistributed over the retained cells, which is
+        negligible for widths up to about one pixel and widens the response
+        correctly only below that range.
 
         Args:
             oversample: Positive static integer giving cells per detector pixel.
@@ -90,6 +93,7 @@ class PixelResponse(eqx.Module):
         sigma = self.diffusion_sigma_px
         if sigma is None:
             return None
+        oversample = int(oversample)
         radius = 4 * oversample
         distance = jnp.abs(jnp.arange(-radius, radius + 1, dtype=sigma.dtype))
         # Below this width the first cell boundary is at least 40 sigma away.

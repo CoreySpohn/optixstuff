@@ -630,6 +630,8 @@ class SelectedInstrument(eqx.Module):
             )
             result = eqx.tree_at(lambda rates: rates.variance, result, propagated)
             status = merge_status(status, word)
+        if kernel is not None:
+            result = _couple_support(result, shape, kernel)
         return eqx.tree_at(lambda rates: rates.status, result, status)
 
     def detector_offset(
@@ -849,8 +851,9 @@ def _apply_pixel_response(
         variance: Apply squared gains and taps for independent input variances.
 
     Returns:
-        Transformed rates and a trial word flagging a nonfinite variance, or a
-        nonfinite or negative coupled value.
+        Transformed rates and a trial word flagging a nonfinite output, or a
+        nonfinite coupled value, or a coupling kernel with a negative, nonfinite
+        or non-unit-sum tap.
 
     Raises:
         ValueError: If rates describe an aperture or incompatible spatial axes.
@@ -871,7 +874,16 @@ def _apply_pixel_response(
         jnp.broadcast_to(_align_band(getattr(rates, name), 3), image_shape)
         for name in names
     )
+    if kernel is not None:
+        # One working dtype before any product, so gain and squared taps keep
+        # the precision of the widest operand.
+        dtype = jnp.result_type(*components, kernel, *(() if gain is None else (gain,)))
+        components = tuple(image.astype(dtype) for image in components)
+        if gain is not None:
+            gain = gain.astype(dtype)
+        kernel = kernel.astype(dtype)
     if gain is not None:
+        gain = jnp.broadcast_to(gain, image_shape)
         components = tuple(image * gain for image in components)
         if variance:
             # Two products keep small variances finite when gain squared overflows.
@@ -880,30 +892,72 @@ def _apply_pixel_response(
         # Batch all sources and bands as independent, single-channel images.
         images = jnp.stack(components)
         taps = kernel**2 if variance else kernel
-        dtype = jnp.result_type(images, taps)
         coupled = lax.conv_general_dilated(
-            images.astype(dtype).reshape(len(names) * len(rates.bands), 1, *shape),
-            taps.astype(dtype)[None, None, :, :],
+            images.reshape(len(names) * len(rates.bands), 1, *shape),
+            taps[None, None, :, :],
             window_strides=(1, 1),
             padding="SAME",
             precision=lax.Precision.HIGHEST,
         )
         components = tuple(coupled.reshape(images.shape))
-    if kernel is not None:
-        # A traced kernel is unchecked, so a negative tap shows as a negative output.
-        usable = jnp.all(
-            jnp.stack([jnp.all(jnp.isfinite(c) & (c >= 0)) for c in components])
-        )
-    elif variance:
+    if kernel is not None or variance:
         usable = jnp.all(jnp.stack([jnp.all(jnp.isfinite(c)) for c in components]))
     else:
         usable = jnp.asarray(True)
+    if kernel is not None:
+        # A traced kernel is unchecked at construction, so its taps are judged
+        # here, independent of the image: signed sources stay valid.
+        tol = 2 * kernel.size * jnp.finfo(kernel.dtype).eps
+        taps_ok = jnp.all(jnp.isfinite(kernel) & (kernel >= 0))
+        taps_ok = taps_ok & (jnp.abs(jnp.sum(kernel) - 1) <= tol)
+        usable = usable & taps_ok
     result = eqx.tree_at(
         lambda item: tuple(getattr(item, name) for name in names),
         rates,
         components,
     )
     return result, jnp.where(usable, 0, INFEASIBLE_RATE)
+
+
+def _couple_support(rates: Rates, shape: tuple[int, int], kernel: Array) -> Rates:
+    """Mark every output that reads an unsupported neighbour as unsupported.
+
+    An unsupported read holds a placeholder zero, so a coupled output with a
+    nonzero tap onto it is incomplete. Reads beyond the frame are not flagged.
+
+    Args:
+        rates: Coupled rates carrying optional support flags.
+        shape: Detector dimensions (ny, nx).
+        kernel: Correlation taps of the coupling.
+
+    Returns:
+        The rates with the support flags widened by the taps.
+    """
+    flags = {
+        name: getattr(rates, name)
+        for name in ("supported", "static_supported")
+        if getattr(rates, name) is not None
+    }
+    if not flags:
+        return rates
+    reads = (kernel != 0).astype(jnp.float32)[None, None, :, :]
+
+    def dilate(flag: Array) -> Array:
+        bad = ~jnp.broadcast_to(flag, (len(rates.bands), *shape))
+        count = lax.conv_general_dilated(
+            bad.astype(jnp.float32)[:, None],
+            reads,
+            window_strides=(1, 1),
+            padding="SAME",
+            precision=lax.Precision.HIGHEST,
+        )[:, 0]
+        return count == 0
+
+    return eqx.tree_at(
+        lambda item: tuple(getattr(item, name) for name in flags),
+        rates,
+        tuple(dilate(flag) for flag in flags.values()),
+    )
 
 
 def _check_pixel_placement(record: PixelDiscrepancy, shape: tuple[int, int]) -> None:

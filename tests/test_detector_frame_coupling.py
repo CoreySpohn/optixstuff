@@ -240,3 +240,63 @@ def test_kernel_gradient_finite_difference(precision):
             signal(kernel.at[index].add(step)) - signal(kernel.at[index].add(-step))
         ) / (2 * step)
         _assert_ulps(grad[index], derivative, precision)
+
+
+@vv.case("detector-readout", "code-verification")
+def test_traced_kernel_is_judged_by_its_taps(precision):
+    """A compiled kernel that creates or destroys charge is flagged for any image.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    rates = ox.Rates(
+        BANDS[:1],
+        "electron",
+        planet=-jnp.ones((1, *SHAPE), dtype=precision),
+        thermal=2 * jnp.ones((1, *SHAPE), dtype=precision),
+    )
+    identity = jnp.zeros((3, 3), dtype=precision).at[1, 1].set(1)
+    tilted = identity.at[1, 1].set(1.125).at[1, 0].set(-0.125)
+    frame = jax.jit(lambda taps: _view(taps).detector_frame(rates).status)
+    assert frame(identity) == 0
+    for bad in (2 * identity, jnp.zeros_like(identity), tilted):
+        assert frame(bad) == INFEASIBLE_RATE
+
+
+@vv.case("detector-readout", "code-verification")
+def test_support_follows_the_taps(precision):
+    """An output with a nonzero tap onto an unsupported read is unsupported.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    flag = np.ones((1, *SHAPE), dtype=bool)
+    flag[0, 1, 2] = False
+    rates = ox.Rates(
+        BANDS[:1],
+        "electron",
+        planet=jnp.ones((1, *SHAPE), dtype=precision),
+        supported=flag,
+    )
+    taps = np.zeros((3, 3))
+    taps[1, 1], taps[1, 2] = 0.75, 0.25
+    result = _view(np.asarray(taps, dtype=precision)).detector_frame(rates)
+    expected = np.ones((1, *SHAPE), dtype=bool)
+    # Output (y, x) reads (y, x + 1), so only the pixel to the left is affected.
+    expected[0, 1, 1:3] = False
+    np.testing.assert_array_equal(result.supported, expected)
+
+
+@vv.case("detector-readout", "code-verification")
+def test_gain_frame_has_explicit_band_axis(precision):
+    """A detector gain map reaches every band without implicit rank promotion.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    delta = jnp.ones((1, *SHAPE), dtype=precision) / 4
+    record = _indexed_record(precision, SHAPE, delta, [1])
+    rates = _rates(precision, BANDS)
+    with jax.numpy_rank_promotion("raise"):
+        result = _view(None, record).detector_frame(rates)
+    _assert_ulps(result.thermal, 1.25 * rates.thermal, precision)

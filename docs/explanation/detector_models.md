@@ -285,6 +285,8 @@ the frame edge is lost there. A supplied per-pixel variance passes through the
 squared taps, which is exact for each pixel's marginal variance when the input
 pixels are independent. The correlation that coupling creates between
 neighbouring pixels is not represented, and the heads score pixels as independent.
+Because both leaves of `PixelResponse` are fit leaves, a fit that frees one cannot
+use an expected-information stage.
 
 ### The yield call
 
