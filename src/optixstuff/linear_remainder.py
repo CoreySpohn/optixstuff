@@ -105,8 +105,12 @@ class LinearRemainder(eqx.Module):
         center: Integer digest words identifying the expansion center.
         probe_radii: Euclidean physical norms per probe and sampled radius.
         probe_errors: Relative field errors per probe and sampled radius.
-        suggested_radius: Largest scaled radius that passed selection probes.
-        exceedance_upper: One-sided 95 percent upper bound at that radius.
+        suggested_radius: Largest scaled radius that passed selection probes,
+            or zero if the held-out measurement was unusable.
+        exceedance_upper: One-sided 95 percent upper bound at that radius,
+            or one if the held-out measurement was unusable.
+        probe_status: Int32 diagnostic word. A nonfinite held-out error sets
+            OUT_OF_LINEAR_RANGE. The analytic bound is evaluated separately.
 
     Before measurement, both probe arrays have shape (0, 0), with a suggested
     radius of zero and an exceedance upper bound of one.
@@ -124,6 +128,7 @@ class LinearRemainder(eqx.Module):
     probe_errors: Array = eqx.field(converter=as_float_leaf)
     suggested_radius: Array = eqx.field(converter=as_float_leaf)
     exceedance_upper: Array = eqx.field(converter=as_float_leaf)
+    probe_status: Array = eqx.field(default=0, converter=jnp.int32)
 
     @property
     def exact(self) -> bool:
@@ -345,7 +350,9 @@ def measure_remainder(
     Returns:
         The record with physical probe norms, relative errors, the largest
         passing scaled radius (zero if none), and a 95 percent Clopper-Pearson
-        upper bound on the held-out exceedance probability.
+        upper bound on the held-out exceedance probability. A nonfinite
+        held-out error sets the probe status to OUT_OF_LINEAR_RANGE and
+        returns a radius of zero and an upper bound of one.
 
     Raises:
         ValueError: If the reference norm or probe count is nonpositive, a
@@ -385,11 +392,18 @@ def measure_remainder(
 
     holdout = sample_directions(jax.random.key(seed + 1)) * suggested_radius
     holdout_residuals = jax.vmap(residual)(holdout)
-    # A fallback zero radius is used when no measured radius passes.
-    if jnp.any(passing) and jnp.any(holdout_residuals < floor):
-        raise ValueError("holdout residual is below the precision floor")
-    k = int(jnp.count_nonzero(holdout_residuals / field_norm > tolerance))
-    upper = 1.0 if k == n_probes else beta.ppf(0.95, k + 1, n_probes - k)
+    holdout_errors = holdout_residuals / field_norm
+    if jnp.all(jnp.isfinite(holdout_errors)):
+        # A fallback zero radius is used when no measured radius passes.
+        if jnp.any(passing) and jnp.any(holdout_residuals < floor):
+            raise ValueError("holdout residual is below the precision floor")
+        k = int(jnp.count_nonzero(holdout_errors > tolerance))
+        upper = 1.0 if k == n_probes else beta.ppf(0.95, k + 1, n_probes - k)
+        probe_status = 0
+    else:
+        suggested_radius = jnp.zeros_like(suggested_radius)
+        upper = 1.0
+        probe_status = OUT_OF_LINEAR_RANGE
 
     return eqx.tree_at(
         lambda r: (
@@ -397,6 +411,7 @@ def measure_remainder(
             r.probe_errors,
             r.suggested_radius,
             r.exceedance_upper,
+            r.probe_status,
         ),
         record,
         (
@@ -404,5 +419,6 @@ def measure_remainder(
             errors,
             suggested_radius,
             jnp.asarray(upper, dtype=scale.dtype),
+            jnp.int32(probe_status),
         ),
     )
