@@ -10,8 +10,8 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.conversions import mas_to_arcsec
 from hwoutils.leaves import as_bulk_leaf, is_traced
-from hwoutils.precision import like
-from hwoutils.provenance import Stamps
+from hwoutils.precision import float_dtype, like
+from hwoutils.provenance import Stamps, build_stamps
 
 from optixstuff.exposure import Exposure
 from optixstuff.grids import Image, SkyOrientation
@@ -21,6 +21,33 @@ ELECTRON_COUNT_QUANTITIES = ("electron", "electrons")
 
 _AXES = ("draw", "event")
 _LEADING_AXES = (("band",), ("event", "band"), ("draw", "band"), (*_AXES, "band"))
+
+
+def _square_deviation(deviation, valid):
+    """Square a standard-deviation plane in the widest available precision.
+
+    This is the one place a delivered standard deviation becomes a variance.
+    A concrete negative or non-finite value on a valid pixel raises before the
+    square can hide its sign. A bad value on an invalid pixel becomes NaN.
+
+    Args:
+        deviation: Standard-deviation plane.
+        valid: Boolean usability mask of the same shape.
+
+    Returns:
+        Variance plane in the dtype of the deviation.
+
+    Raises:
+        ValueError: If a valid pixel holds a negative or non-finite value.
+    """
+    wide = jnp.asarray(deviation, dtype=float_dtype())
+    good = jnp.isfinite(wide) & (wide >= 0)
+    if not is_traced(wide) and not is_traced(valid):
+        if bool(jnp.any(jnp.asarray(valid) & ~good)):
+            raise ValueError(
+                "standard_deviation must be finite and nonnegative on valid pixels"
+            )
+    return jnp.where(good, wide**2, jnp.nan).astype(deviation.dtype)
 
 
 class ExposureData(eqx.Module):
@@ -113,14 +140,17 @@ class ExposureData(eqx.Module):
             plane = jnp.asarray(uncertainty, dtype=dtype)
             if not jnp.issubdtype(plane.dtype, jnp.floating):
                 plane = plane.astype(jnp.result_type(1.0))
-            self.variance = (
-                plane
-                if standard_deviation is None
-                else jnp.where(plane >= 0, plane**2, jnp.nan)
-            )
+            self.variance = plane
         self.flag_names = tuple(flag_names)
         self.invalid_flags = tuple(invalid_flags)
         self.built_at = tuple(built_at)
+        if standard_deviation is not None:
+            self.built_at = tuple(
+                sorted(
+                    self.built_at
+                    + build_stamps(variance_derived_from="standard_deviation")
+                )
+            )
         self.flags = None if flags is None else jnp.asarray(flags)
         if (
             self.flags is not None
@@ -142,6 +172,8 @@ class ExposureData(eqx.Module):
             self.valid = self._flag_valid()
         else:
             self.valid = valid
+        if standard_deviation is not None and self.variance is not None:
+            self.variance = _square_deviation(self.variance, self.valid)
 
     def _flag_mask(self) -> int:
         """Validate the named bit policy and return its integer mask."""

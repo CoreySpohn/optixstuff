@@ -2,6 +2,7 @@
 
 import inspect
 import math
+from dataclasses import replace
 
 import equinox as eqx
 import jax
@@ -13,6 +14,7 @@ from test_detector_head_support import (
     bound,
     detector_cases,
     make_detector,
+    measurement,
     rates,
 )
 
@@ -433,3 +435,44 @@ def test_h33_any_upstream_bit_is_a_wall(bit):
     grad = eqx.filter_grad(lambda r: detector.log_prob(obs, r))(flagged)
     assert np.all(np.isfinite(np.asarray(grad.planet)))
     assert np.all(np.asarray(grad.planet) == 0)
+
+
+def test_h31_standard_deviation_is_squared_where_the_data_are_built():
+    """One squaring site, in float64, with its provenance carried to the binding."""
+    detector = make_detector(ox.DeliveredVarianceDetector)
+    plan = ox.FramePlan(1.0, 1)
+    image = measurement(detector, [[[1.0]]], plan).image
+
+    def plane(value, quantity):
+        return replace(image, quantity=quantity, data=jnp.full((1, 1, 1), value))
+
+    by_sigma = measurement(
+        detector,
+        [[[1.0]]],
+        plan,
+        standard_deviation=plane(3.0, "standard_deviation"),
+    )
+    by_variance = measurement(
+        detector, [[[1.0]]], plan, variance=plane(9.0, "variance")
+    )
+    one = detector.bind(by_sigma, plan, variance_source="delivered")
+    two = detector.bind(by_variance, plan, variance_source="delivered")
+    np.testing.assert_array_equal(one.variance, two.variance)
+    labels = lambda obs: [label for label, _ in obs.built_at]  # noqa: E731
+    assert "variance_derived_from" in labels(one)
+    assert "variance_derived_from" not in labels(two)
+    with pytest.raises(ValueError, match="standard_deviation"):
+        measurement(
+            detector,
+            [[[1.0]]],
+            plan,
+            standard_deviation=plane(-1.0, "standard_deviation"),
+        )
+    invalid = measurement(
+        detector,
+        [[[1.0]]],
+        plan,
+        standard_deviation=plane(-1.0, "standard_deviation"),
+        valid=jnp.zeros((1, 1, 1), dtype=bool),
+    )
+    assert np.isnan(np.asarray(invalid.variance)).all()

@@ -195,6 +195,8 @@ def _bind(detector, data, plan, variance_source, zero_point, pedestal=None):
         "data": stamp_tree(data, label="data"),
         "detector_class": f"{type(detector).__module__}.{type(detector).__qualname__}",
     }
+    if any(label == "variance_derived_from" for label, _ in data.built_at):
+        facts["variance_derived_from"] = "standard_deviation"
     scale = None
     if quantity != observable:
         scale = _conversion_scale(zero_point, quantity, observable, bands)
