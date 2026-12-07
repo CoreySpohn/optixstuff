@@ -2,6 +2,7 @@
 
 from functools import partial
 
+import equinox as eqx
 import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
@@ -141,6 +142,14 @@ def test_default_frame(precision, nested):
         assert actual.frame == expected.frame == "detector"
         with pytest.raises(ValueError, match="already"):
             view.detector_frame(actual)
+        # A leaf of another dtype keeps it, and so does every other leaf.
+        mixed = eqx.tree_at(lambda r: r.planet, rates, rates.planet.astype(jnp.float16))
+        for output, original in zip(
+            jax.tree.leaves(view.detector_frame(mixed)),
+            jax.tree.leaves(mixed),
+            strict=True,
+        ):
+            assert output.dtype == original.dtype
         assert actual.status == rates.status
         for output, default, original in zip(
             jax.tree.leaves(actual),

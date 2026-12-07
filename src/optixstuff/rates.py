@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from typing import Literal
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_leaf, is_traced
@@ -45,7 +46,9 @@ class Rates(eqx.Module):
       pixel records and pixel response, and ``"raw"`` for every other record,
       including the output of ``AbstractDetector.electrons``. The calculator and
       the detector scores refuse raw electrons when a pixel record or a pixel
-      response is installed, which they would otherwise skip.
+      response is installed, which they would otherwise skip. The tag does not
+      name the instrument that framed the record: give framed electrons only to
+      the instrument that framed them.
     - ``quadrature`` is set for spectral integrands, per nm at its nodes, with
       fields shaped ``(W, Q, *spatial)``. It is None once the bands are
       integrated, and the fields are then shaped ``(W, *spatial)``.
@@ -292,7 +295,11 @@ class Rates(eqx.Module):
 
     @property
     def batch_shape(self) -> tuple[int, ...]:
-        """Axes ``jax.vmap`` mapped over; empty for a constructed record."""
+        """Axes ``jax.vmap`` mapped over; empty for a constructed record.
+
+        Read from the status word, so it requires the word to be mapped with
+        the data, as the default ``out_axes`` do.
+        """
         return self.status.shape
 
     @property
@@ -418,8 +425,9 @@ class Rates(eqx.Module):
 def _in_frame(rates: Rates, frame: Literal["raw", "detector"]) -> Rates:
     """Rebuild a record and its variance record with a new frame tag.
 
-    The tag is static, so it cannot be replaced as a leaf; the values pass
-    through the constructor unchanged.
+    The tag is static, so it cannot be replaced as a leaf. The constructor
+    builds the new structure, and the original leaves are put back in it, so
+    no value or dtype changes.
 
     Args:
         rates: Record to retag.
@@ -428,7 +436,7 @@ def _in_frame(rates: Rates, frame: Literal["raw", "detector"]) -> Rates:
     Returns:
         The same values under the new tag.
     """
-    return Rates(
+    retagged = Rates(
         rates.quadrature if rates.spectral else rates.bands,
         rates.carrier,
         n_pix=rates.n_pix,
@@ -438,6 +446,9 @@ def _in_frame(rates: Rates, frame: Literal["raw", "detector"]) -> Rates:
         status=rates.status,
         frame=frame,
         **{name: getattr(rates, name) for name in _COMPONENTS},
+    )
+    return jax.tree_util.tree_unflatten(
+        jax.tree_util.tree_structure(retagged), jax.tree_util.tree_leaves(rates)
     )
 
 
