@@ -28,7 +28,7 @@ def _square_deviation(deviation, valid):
     """Square a standard-deviation plane in the widest available precision.
 
     This is the one place a delivered standard deviation becomes a variance.
-    A concrete negative or non-finite value on a valid pixel raises before the
+    A negative or non-finite value on a valid pixel raises before the
     square can hide its sign. A bad value on an invalid pixel becomes NaN.
 
     Args:
@@ -36,19 +36,21 @@ def _square_deviation(deviation, valid):
         valid: Boolean usability mask of the same shape.
 
     Returns:
-        Variance plane in the dtype of the deviation.
+        Variance plane in the widest available floating dtype.
 
     Raises:
-        ValueError: If a valid pixel holds a negative or non-finite value.
+        ValueError: If a valid pixel holds a concrete negative or non-finite value.
+        equinox.EquinoxRuntimeError: If the same check fails under filter_jit.
     """
     wide = jnp.asarray(deviation, dtype=float_dtype())
     good = jnp.isfinite(wide) & (wide >= 0)
-    if not is_traced(wide) and not is_traced(valid):
-        if bool(jnp.any(jnp.asarray(valid) & ~good)):
-            raise ValueError(
-                "standard_deviation must be finite and nonnegative on valid pixels"
-            )
-    return jnp.where(good, wide**2, jnp.nan).astype(deviation.dtype)
+    bad = jnp.any(valid & ~good)
+    message = "standard_deviation must be finite and nonnegative on valid pixels"
+    if is_traced(bad):
+        wide = eqx.error_if(wide, bad, message)
+    elif bool(bad):
+        raise ValueError(message)
+    return jnp.where(good, wide**2, jnp.nan)
 
 
 class ExposureData(eqx.Module):
@@ -100,7 +102,9 @@ class ExposureData(eqx.Module):
                 plane must declare quantity="variance".
             standard_deviation: Alternative uncertainty plane in the image
                 unit. An Image plane must declare quantity="standard_deviation".
-                Its values are squared for storage.
+                Valid pixels must be finite and nonnegative, including under
+                JIT. The square is computed in the widest available precision
+                before conversion to the stored variance dtype.
             valid: Optional boolean mask at pixel or full image shape.
             flags: Optional unsigned flag array at full image shape.
             flag_names: Bit names in order from least significant.
@@ -130,18 +134,6 @@ class ExposureData(eqx.Module):
             ):
                 raise ValueError(f"{kind} Image must match the image layout")
             uncertainty = uncertainty.data
-        if uncertainty is None:
-            self.variance = None
-        else:
-            dtype = (
-                image.data.dtype
-                if jnp.issubdtype(image.data.dtype, jnp.floating)
-                else jnp.asarray(uncertainty).dtype
-            )
-            plane = jnp.asarray(uncertainty, dtype=dtype)
-            if not jnp.issubdtype(plane.dtype, jnp.floating):
-                plane = plane.astype(jnp.result_type(1.0))
-            self.variance = plane
         self.flag_names = tuple(flag_names)
         self.invalid_flags = tuple(invalid_flags)
         self.built_at = tuple(built_at)
@@ -173,8 +165,21 @@ class ExposureData(eqx.Module):
             self.valid = self._flag_valid()
         else:
             self.valid = valid
-        if standard_deviation is not None and self.variance is not None:
-            self.variance = _square_deviation(self.variance, self.valid)
+        if uncertainty is None:
+            self.variance = None
+        else:
+            dtype = (
+                image.data.dtype
+                if jnp.issubdtype(image.data.dtype, jnp.floating)
+                else jnp.asarray(uncertainty).dtype
+            )
+            if not jnp.issubdtype(dtype, jnp.floating):
+                dtype = jnp.result_type(1.0)
+            if standard_deviation is not None:
+                squared = _square_deviation(uncertainty, self.valid)
+                self.variance = like(squared, jnp.empty((), dtype=dtype))
+            else:
+                self.variance = jnp.asarray(uncertainty, dtype=dtype)
 
     def _flag_mask(self) -> int:
         """Validate the named bit policy and return its integer mask."""

@@ -392,10 +392,13 @@ def _rates_returning_functions():
     return found
 
 
-def test_h32_status_propagates_through_every_rates_builder():
+def test_h32_status_propagates_through_every_rates_builder(simple_pupil):
     """A bit on any input Rates, or on its variance record, reaches the output."""
     quad = ox.Quadrature.build((ox.Band(500, 501),), order=2)
     detector = make_detector(ox.PoissonDetector, (1, 1))
+    selected = ox.SelectedInstrument(
+        ox.Telescope(simple_pupil), ox.Instrument("imager", detector=detector)
+    )
 
     def spectral(status=0, variance=None):
         return ox.Rates(
@@ -406,8 +409,12 @@ def test_h32_status_propagates_through_every_rates_builder():
         "Rates.integrate": lambda r: r.integrate().status,
         "Rates.floor": lambda r: r.floor()[0].status,
         "AbstractDetector.electrons": lambda r: detector.electrons(r).status,
+        "SelectedInstrument.detector_frame": lambda r: (
+            selected.detector_frame(detector.electrons(r)).status
+        ),
     }
-    no_input = {"Rates.zeros"}
+    # These constructors take arrays or sampling metadata, with no input Rates.
+    no_input = {"Rates.zeros", "SelectedInstrument.calibrated_electrons"}
     assert _rates_returning_functions() - no_input == set(builders)
     for name, build in builders.items():
         for bit in BITS:

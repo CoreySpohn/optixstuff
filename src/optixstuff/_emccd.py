@@ -23,14 +23,14 @@ def _poisson_masses(mean, cut):
     """Return masses through cut, keeping every Taylor term at an empty register."""
     n = jnp.arange(cut + 1, dtype=mean.dtype)
     x = mean[..., None]
-    positive = x > 0
-    masses = jnp.exp(n * jnp.log(jnp.where(positive, x, 1.0)) - x - jsp.gammaln(n + 1))
-    # At x = 0 the log form has no derivative. The running product x^n / n!
-    # is polynomial there, so every order of the rate derivative is exact.
-    # It is evaluated only where the log form is not, so it cannot overflow.
-    y = jnp.where(positive, 0.0, x)
+    large = x > 1
+    masses = jnp.exp(n * jnp.log(jnp.where(large, x, 1.0)) - x - jsp.gammaln(n + 1))
+    # At small x, differentiating exp(n log(x)) twice cancels terms of
+    # order 1/x for n=1. The running product x^n / n! has no such terms,
+    # and its factors are bounded by one throughout this branch.
+    y = jnp.where(large, 0.0, x)
     terms = jnp.concatenate((jnp.ones_like(y), y / jnp.maximum(n[1:], 1.0)), axis=-1)
-    return jnp.where(positive, masses, jnp.exp(-y) * jnp.cumprod(terms, axis=-1))
+    return jnp.where(large, masses, jnp.exp(-y) * jnp.cumprod(terms, axis=-1))
 
 
 def _gamma_tails(x, cut):

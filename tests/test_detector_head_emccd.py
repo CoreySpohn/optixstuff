@@ -290,3 +290,62 @@ def test_reverse_score_in_a_rare_resolved_tail():
     np.testing.assert_allclose(
         [log_p, derivative], reference[[0, 2]], atol=0, rtol=detector.accuracy
     )
+
+
+def test_observed_curvature_at_faint_positive_rate():
+    """The empty-frame score approaches the Poisson-mixture curvature at zero."""
+    threshold = 0.5
+    detector = _detector(threshold, 0.0, max_electrons=4, quadrature_order=2)
+    observation = bound(detector, np.zeros((1, 1, 1)), ox.FramePlan(1.0, 1))
+    lam = jnp.asarray(1e-18)
+
+    def score(x):
+        return detector.log_prob(observation, rates(x))
+
+    curvature, status = jax.jit(
+        lambda x: (jax.hessian(score)(x), detector.status(observation, rates(x)))
+    )(lam)
+    assert status == 0
+    # The first two nonempty registers hit with probabilities h and h * (1+t).
+    # Hence p'(0) = h, p''(0) = h * (t-1), and (log(1-p))'' = -p'' - p'^2.
+    hit_one = math.exp(-threshold)
+    expected = hit_one * (1 - threshold) - hit_one**2
+    np.testing.assert_allclose(curvature, expected, rtol=detector.accuracy, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_subnormal_rate_reports_accuracy_before_summing_components(dtype):
+    """A flushed source cannot be certified as an exactly empty frame."""
+    detector = _detector(0.0, 0.0, shape=(1, 3), max_electrons=4, quadrature_order=2)
+    plan = ox.FramePlan(1.0, 1)
+    observation = bound(detector, np.zeros((1, 1, 3)), plan)
+    tiny = dtype(1e-310) if dtype == np.float64 else np.finfo(dtype).smallest_subnormal
+    flux = rates(
+        np.array([[[0, 0, 1]]], dtype=dtype),
+        thermal=jnp.asarray([[[tiny, 0, tiny]]], dtype=dtype),
+    )
+
+    @eqx.filter_jit
+    def evaluate(flux):
+        return (
+            detector.status(observation, flux),
+            detector.log_prob(observation, flux),
+            detector.pixel_log_prob(observation, flux),
+            *detector.mean_and_variance(flux, plan),
+            detector.draw(jax.random.key(0), flux, plan),
+        )
+
+    status, joint, pixels, *forward = evaluate(flux)
+    assert status == (ox.HEAD_ACCURACY if dtype == np.float64 else 0)
+    assert np.isneginf(joint) if dtype == np.float64 else np.isfinite(joint)
+    expected = -np.inf if dtype == np.float64 else -float(tiny)
+    np.testing.assert_array_equal(pixels, [[[expected, 0.0, -1.0]]])
+    for value in forward:
+        assert value[0, 0, 1] == 0 and np.isfinite(value[0, 0, 2])
+    mean, variance, draw = (value[0, 0, 0] for value in forward)
+    if dtype == np.float64:
+        assert np.all(np.isnan([mean, variance, draw]))
+    else:
+        np.testing.assert_array_equal(
+            [mean, variance, draw], [float(tiny), float(tiny), 0]
+        )

@@ -1,6 +1,7 @@
 """One photon-to-electron contract for detector statistics and sampling."""
 
 import abc
+from functools import partial
 from math import isfinite
 from typing import ClassVar, Literal, final
 
@@ -15,7 +16,7 @@ from hwoutils.precision import float_dtype, require_float64
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
-from optixstuff._emccd import binomial_log_mass, count_logs
+from optixstuff._emccd import _subnormal, binomial_log_mass, count_logs
 from optixstuff._offset import as_offset_mas_leaf
 from optixstuff.exposure import FramePlan
 from optixstuff.grids import PixelGrid
@@ -57,7 +58,7 @@ def _check_electrons(rates):
         )
 
 
-def _per_pixel_rate(rates):
+def _per_pixel_rate(rates, dtype=None):
     """Total electron/s of per-pixel rates, the only kind draw can sample.
 
     The total is floored at zero; a total below the floor raises, because a
@@ -66,7 +67,7 @@ def _per_pixel_rate(rates):
     _check_electrons(rates)
     if rates.n_pix is not None or rates.variance is not None:
         raise ValueError("draw samples per-pixel rates, not a weighted aperture")
-    rate, bad, _ = _floored_total(rates)
+    rate, bad, _ = _floored_total(rates, dtype=dtype)
     return eqx.error_if(
         rate,
         bad,
@@ -76,13 +77,13 @@ def _per_pixel_rate(rates):
     )
 
 
-def _moment_total(rates):
-    """Total rate for moments: the shared assembly, unfloored and in its own type.
+def _moment_total(rates, dtype=None):
+    """Sum rate components for moments, widening to the requested precision.
 
     Moments describe the rates as given. Scoring and sampling floor a total
     that rounding left slightly negative, and refuse one beyond the floor.
     """
-    return _floored_total(rates)[2]
+    return _floored_total(rates, dtype=dtype)[2]
 
 
 class AbstractDetector(eqx.Module):
@@ -140,7 +141,13 @@ class AbstractDetector(eqx.Module):
             TypeError: If the class overrides the score without declaring both.
         """
         super().__init_subclass__(**kwargs)
-        scoring = ("log_prob", "pixel_log_prob", "_pixel_score", "_score_terms")
+        scoring = (
+            "log_prob",
+            "pixel_log_prob",
+            "_pixel_score",
+            "_score_terms",
+            "_joint_score",
+        )
         defined = [name for name in scoring if name in cls.__dict__]
         missing = [
             flag
@@ -382,6 +389,12 @@ class AbstractDetector(eqx.Module):
         valid = observation.valid
         return jnp.where(valid, density, 0.0), jnp.where(valid, status | law_status, 0)
 
+    def _joint_score(self, observation, rates, offset):
+        """Reduce the valid pixel scores and their status into one trial."""
+        density, status = self._score_terms(observation, rates, offset)
+        total = jnp.where(jnp.any(observation.valid), jnp.sum(density), 0.0)
+        return total, rates.status | jnp.bitwise_or.reduce(status, axis=None)
+
     def log_prob(self, observation, rates, *, offset=None) -> Array:
         """Return the float64 joint log density or mass of the valid pixels.
 
@@ -398,13 +411,14 @@ class AbstractDetector(eqx.Module):
         Raises:
             NotImplementedError: If a joint-pixel subclass omits its own score.
         """
-        density, status = self._score_terms(observation, rates, offset)
-        usable = (rates.status == 0) & jnp.all(status == 0)
-        total = jnp.where(jnp.any(observation.valid), jnp.sum(density), 0.0)
-        return jnp.where(usable, total, -jnp.inf)
+        total, status = self._joint_score(observation, rates, offset)
+        return jnp.where(status == 0, total, -jnp.inf)
 
     def pixel_log_prob(self, observation, rates, *, offset=None) -> Array:
         """Return one log density or mass per pixel for an independent law.
+
+        The detector judges its own status bits per pixel, while an upstream
+        status word, a per-proposal scalar, applies to every pixel.
 
         Args:
             observation: Bound exposure.
@@ -437,8 +451,8 @@ class AbstractDetector(eqx.Module):
         Returns:
             Int32 scalar, zero for a trial within the scoring domain.
         """
-        _, status = self._score_terms(observation, rates, offset)
-        return rates.status | jnp.bitwise_or.reduce(status, axis=None)
+        _, status = self._joint_score(observation, rates, offset)
+        return status
 
     def information(self, observation, rates, *, offset=None) -> AbstractInformation:
         """Return the local expected-information operator, where supported.
@@ -550,9 +564,9 @@ def _offset_mean(mean, offset):
     return mean + offset
 
 
-def _draw_rate(rates, offset):
+def _draw_rate(rates, offset, dtype=None):
     """Repeat a rate where an offset image is specified per pixel."""
-    rate = _per_pixel_rate(rates)
+    rate = _per_pixel_rate(rates, dtype=dtype)
     return rate if offset is None else _broadcast_offset(rate, offset)[0]
 
 
@@ -755,7 +769,7 @@ class _FrameDetector(AbstractDetector):
         read = self.read_noise_e_rms
         excess = self.excess_noise_factor_sq
         valid_charge = jnp.isfinite(dark) & jnp.isfinite(cic)
-        valid_variance = jnp.isfinite(read) & jnp.isfinite(excess)
+        valid_variance = jnp.isfinite(read**2) & jnp.isfinite(excess)
         # Keep the transpose of moment arithmetic finite on rejected trials.
         dark = jnp.where(valid_charge, dark, jnp.zeros_like(dark))
         cic = jnp.where(valid_charge, cic, jnp.zeros_like(cic))
@@ -781,7 +795,7 @@ class _FrameDetector(AbstractDetector):
         variance_pixels = n_pix
         shot_variance = mean
         if rates.variance is not None:
-            shot_total = rates.variance.total()
+            shot_total = _moment_total(rates.variance, dtype=mean.dtype)
             if rates.variance.n_pix is not None:
                 variance_pixels = _per_band_pixels(rates.variance.n_pix, shot_total)
             shot_variance = poisson_counts(shot_total, variance_pixels)
@@ -922,6 +936,45 @@ class _PoissonDetector(_FrameDetector):
         return jnp.where(positive, root, 0.0)
 
 
+def _gaussian_value_and_slopes(observed, mean, variance, model_variance):
+    """Evaluate the log density and its local mean and variance derivatives."""
+    sigma = jnp.sqrt(variance)
+    residual = observed - mean
+    # Opposite-sign observations and means can overflow before scaling.
+    z = jnp.where(
+        jnp.isfinite(residual), residual / sigma, observed / sigma - mean / sigma
+    )
+    penalty = (0.5 * z) * z
+    term = -penalty - 0.5 * (jnp.log(2.0 * jnp.pi) + jnp.log(variance))
+    mean_slope = z / sigma
+    variance_slope = (penalty - 0.5) / variance
+    bad = ~jnp.isfinite(term) | ~jnp.isfinite(mean_slope)
+    # A delivered variance is fixed while fitting rates and offsets.
+    if model_variance:
+        bad |= ~jnp.isfinite(variance_slope)
+    return (
+        jnp.where(bad, -jnp.inf, term),
+        jnp.where(bad, 0.0, mean_slope),
+        jnp.where(bad | ~jnp.isfinite(variance_slope), 0.0, variance_slope),
+    )
+
+
+@partial(jax.custom_jvp, nondiff_argnums=(3,))
+def _gaussian_log_density(observed, mean, variance, model_variance):
+    """Return the pixel value, with negative infinity marking a numerical wall."""
+    return _gaussian_value_and_slopes(observed, mean, variance, model_variance)[0]
+
+
+@_gaussian_log_density.defjvp
+def _gaussian_log_density_jvp(model_variance, primals, tangents):
+    """Use finite local coefficients before applying a tangent or cotangent."""
+    term, mean_slope, variance_slope = _gaussian_value_and_slopes(
+        *primals, model_variance
+    )
+    d_observed, d_mean, d_variance = tangents
+    return term, mean_slope * (d_mean - d_observed) + variance_slope * d_variance
+
+
 class _GaussianDetector(_FrameDetector):
     """Independent Gaussian scoring shared by modeled and delivered laws.
 
@@ -961,11 +1014,16 @@ class _GaussianDetector(_FrameDetector):
         mean, variance, status = self._gaussian_moments(
             observation, rates, observed, offset
         )
-        # The standardized residual and the log variance never form the
-        # product 2 pi V or the square of a residual, which overflow first.
-        z = (observed - mean) / jnp.sqrt(variance)
-        term = -0.5 * z**2 - 0.5 * (jnp.log(2.0 * jnp.pi) + jnp.log(variance))
-        return term, status
+        term = _gaussian_log_density(
+            observed, mean, variance, observation.variance_source == "model"
+        )
+        bad = ~jnp.isfinite(term)
+        return jnp.where(bad, 0.0, term), status | _rate_status(bad)
+
+    def _joint_score(self, observation, rates, offset):
+        """Flag sums beyond the finite range while preserving each pixel score."""
+        total, status = super()._joint_score(observation, rates, offset)
+        return total, status | _rate_status(~jnp.isfinite(total))
 
     def information(self, observation, rates, *, offset=None) -> AbstractInformation:
         """Return information including the covariance derivative of the law.
@@ -1355,6 +1413,9 @@ class DeliveredVarianceDetector(_GaussianDetector):
 
     Conditioning treats the variance as fixed. This is an approximation
     when the pipeline estimates the variance from the measured counts.
+    Given electron rates and delivered variance, the score is independent of
+    QE, survival fraction, registration, read time, dark current, clock-induced
+    charge, read noise and excess noise factor.
 
     Attributes:
         observable: Static choice of electron/s (default) or electron.
@@ -1609,19 +1670,45 @@ class EMCCDDetector(_FrameDetector):
         )
         return log_p, log_q, failed | ~ok | ~hardware_ok
 
+    def _unresolved_source(self, rates, total):
+        """Detect a tiny source whose lost components may exceed its budget."""
+        subnormal = jnp.asarray(False)
+        for name in rates.component_names():
+            component = getattr(rates, name)
+            if component.dtype == float_dtype():
+                subnormal |= _align_band(_subnormal(component), total.ndim)
+        # Each flushed component can lose up to the smallest normal rate.
+        # A source safely larger than that combined error remains resolved.
+        bound = len(rates.component_names()) * jnp.finfo(total.dtype).tiny
+        return subnormal & (jnp.abs(total) * self.accuracy <= bound)
+
+    def _scoring_inputs(self, observation, rates, offset):
+        """Check the raw source bits before the scoring total loses subnormals."""
+        prepared, observed, offset, bits, active = super()._scoring_inputs(
+            observation, rates, offset
+        )
+        unresolved = self._unresolved_source(rates, prepared.planet)
+        bits = bits | jnp.where(unresolved, jnp.int32(HEAD_ACCURACY), jnp.int32(0))
+        return prepared, observed, offset, bits, active
+
     def _frame_input(self, rates, plan, *, sampling=False, offset=None):
         """Apply dark current during collection and input CIC once per frame."""
         _check_electrons(rates)
         require_float64("EMCCD count law")
         if rates.n_pix is not None or rates.variance is not None:
             raise ValueError("EMCCD thresholding requires per-pixel rates")
-        rate = _draw_rate(rates, offset) if sampling else _moment_total(rates)
-        rate = rate.astype(float_dtype())
+        dtype = float_dtype()
+        rate = (
+            _draw_rate(rates, offset, dtype=dtype)
+            if sampling
+            else _moment_total(rates, dtype=dtype)
+        )
         _, frames = plan._for_bands(rates.bands, rate.ndim, rate)
         time = _align_band(plan.frame_time_s.astype(rate.dtype), rate.ndim)
         lam = (
             rate + self.dark_current_e_per_pixel_s
         ) * time + self.clock_induced_charge_e_per_pixel_frame
+        lam = jnp.where(self._unresolved_source(rates, rate), jnp.nan, lam)
         return lam, time, frames
 
     def _pixel_score(self, observation, rates, observed, offset):
