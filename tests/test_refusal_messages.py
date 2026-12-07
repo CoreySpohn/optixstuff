@@ -43,14 +43,6 @@ DETECTOR_CASES = [
         {"excess_noise_factor_sq": 0.5},
         "excess_noise_factor_sq must be finite and in [1.0, inf)",
     ),
-    (
-        {"photon_counting": True, "read_noise_e_rms": 0.5},
-        "read_noise_e_rms must be finite and in [0.0, 0.0]",
-    ),
-    (
-        {"photon_counting": True, "excess_noise_factor_sq": 2.0},
-        "excess_noise_factor_sq must be finite and in [1.0, 1.0]",
-    ),
     ({"qe": 1.1}, "QE must be finite and in [0.0, 1.0]"),
     ({"qe": -0.1}, "QE must be finite and in [0.0, 1.0]"),
     (
@@ -64,6 +56,27 @@ DETECTOR_CASES = [
 def test_detector_refusal_messages(kwargs, message):
     """Fails if a detector refusal stops naming the parameter and range."""
     assert _refusal(_detector, **kwargs) == message
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        (
+            {"read_noise_e_rms": 0.5},
+            "read_noise_e_rms must be finite and in [0.0, 0.0]",
+        ),
+        (
+            {"excess_noise_factor_sq": 2.0},
+            "excess_noise_factor_sq must be finite and in [1.0, 1.0]",
+        ),
+    ],
+)
+def test_poisson_detector_refusal_messages(kwargs, message):
+    """Poisson hardware refuses read and excess noise by field name."""
+    assert (
+        _refusal(ox.PoissonDetector, pixel_scale_arcsec=0.01, shape=(1, 1), **kwargs)
+        == message
+    )
 
 
 @pytest.mark.parametrize(

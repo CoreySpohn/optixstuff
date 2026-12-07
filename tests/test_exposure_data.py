@@ -72,8 +72,8 @@ def test_exposure_data_construction(measurement):
     np.testing.assert_array_equal(integer_data.target_px(), measurement.target_px())
     with pytest.raises(ValueError, match=r"image\.data"):
         ExposureData(replace(counts, quantity="photons"), exposure)
-    with pytest.raises(ValueError, match="variance"):
-        ExposureData(counts, exposure, variance=variance)
+    count_variance = ExposureData(counts, exposure, variance=variance)
+    np.testing.assert_array_equal(count_variance.variance, variance)
     with pytest.raises(ValueError, match="valid"):
         ExposureData(image, exposure, valid=np.ones((4, 4)))
     with pytest.raises(ValueError, match="flags"):

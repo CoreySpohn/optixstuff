@@ -187,6 +187,33 @@ class FramePlan(eqx.Module):
         )
 
 
+class RampPlan(eqx.Module):
+    """Equally spaced nondestructive reads with a fixed group count.
+
+    Attributes:
+        group_time_s: Seconds between successive reads.
+        n_groups: Static integer number of reads in one integration.
+        n_integrations: Number of independent integrations.
+    """
+
+    group_time_s: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    n_groups: int = eqx.field(static=True)
+    n_integrations: jnp.ndarray = eqx.field(converter=as_leaf)
+
+    def __check_init__(self):
+        """Require finite spacing, at least two groups and whole integrations."""
+        if type(self.n_groups) is not int or self.n_groups < 2:
+            raise ValueError("n_groups must be a static integer of at least two")
+        _band_shape(self.group_time_s.shape, self.n_integrations.shape)
+        require_range("group_time_s", self.group_time_s, 0.0, open_low=True)
+        if not is_traced(self.n_integrations):
+            count = np.asarray(self.n_integrations)
+            if np.iscomplexobj(count) or not np.all(
+                np.isfinite(count) & (count >= 0) & (count == np.floor(count))
+            ):
+                raise ValueError("n_integrations must be a nonnegative whole number")
+
+
 def frames_for_time(time_s, frame_time_s) -> FramePlan:
     """Round requested collecting seconds up to a whole-frame plan.
 
@@ -306,7 +333,7 @@ class Exposure(eqx.Module):
         time_d: Start of collection in days from ``epoch``, a float leaf of the
             active dtype.
         pointing: Commanded roll and optional detector-frame offset.
-        plan: Whole-frame integration plan; None when only an instant rate is
+        plan: Frame or ramp integration plan; None when only an instant rate is
             wanted.
         epoch: Day zero of ``time_d``; static host metadata.
         instrument: Name of the instrument configuration; static.
@@ -316,7 +343,7 @@ class Exposure(eqx.Module):
 
     time_d: jnp.ndarray | float = eqx.field(converter=as_float_leaf)
     pointing: Pointing
-    plan: FramePlan | None = None
+    plan: FramePlan | RampPlan | None = None
     epoch: Epoch = eqx.field(static=True, kw_only=True)
     instrument: str = eqx.field(static=True, kw_only=True)
     bands: tuple[Band, ...] = eqx.field(static=True, converter=tuple, kw_only=True)
@@ -328,8 +355,14 @@ class Exposure(eqx.Module):
         check_name(self.instrument, "instrument")
         if not self.bands or not all(isinstance(band, Band) for band in self.bands):
             raise ValueError("bands must be a nonempty tuple of Band")
-        if self.plan is not None and jnp.ndim(self.time_d) == 0:
-            for leaf in (self.plan.frame_time_s, self.plan.n_frames):
+        if self.plan is not None:
+            if isinstance(self.plan, FramePlan):
+                fields = (self.plan.frame_time_s, self.plan.n_frames)
+            elif isinstance(self.plan, RampPlan):
+                fields = (self.plan.group_time_s, self.plan.n_integrations)
+            else:
+                raise TypeError("plan must be a FramePlan or RampPlan")
+            for leaf in fields if jnp.ndim(self.time_d) == 0 else ():
                 if not is_traced(leaf) and leaf.shape not in (
                     (),
                     (len(self.bands),),
@@ -396,6 +429,13 @@ class Exposure(eqx.Module):
         """
         if self.plan is None:
             return jnp.zeros((), dtype=self.time_d.dtype)
+        if isinstance(self.plan, RampPlan):
+            return (
+                0.5
+                * self.plan.group_time_s
+                * (self.plan.n_groups - 1)
+                * self.plan.n_integrations
+            )
         return self.plan.collection_midpoint_s(
             read_time_s=read_time_s, overlaps_read=overlaps_read
         )

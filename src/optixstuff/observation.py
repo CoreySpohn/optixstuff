@@ -1,0 +1,189 @@
+"""Host binding of measured detector data for traced likelihood evaluations."""
+
+from collections.abc import Sequence
+from dataclasses import replace
+from typing import Literal
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+from hwoutils.leaves import is_concrete
+from hwoutils.precision import require_float64
+from hwoutils.provenance import Stamps, build_stamps, stamp_tree
+from jaxtyping import Array
+
+from optixstuff.data import ELECTRON_COUNT_QUANTITIES
+from optixstuff.exposure import FramePlan, RampPlan
+
+
+class Observation(eqx.Module):
+    """One exposure in the detector observable, with sanitized invalid pixels.
+
+    Attributes:
+        observed: Float64 band image, shape (W, ny, nx).
+        valid: Boolean usability mask with the same shape.
+        variance: Delivered variance in the squared observable unit, if used.
+        plan: Frame or ramp integration plan.
+        observable: Static name of the stored quantity.
+        variance_source: Static choice of detector or delivered variance.
+        built_at: Static data, detector and optional zero-point stamps.
+    """
+
+    observed: Array
+    valid: Array
+    variance: Array | None
+    plan: FramePlan | RampPlan
+    observable: str = eqx.field(static=True)
+    variance_source: Literal["model", "delivered"] = eqx.field(static=True)
+    built_at: Stamps = eqx.field(static=True)
+
+
+def stack_observations(observations: Sequence[Observation]) -> Observation:
+    """Stack separately bound exposures for a mapped likelihood.
+
+    The resulting static stamps store the ordered provenance of all exposures.
+    Each slice has the shape of an individual observation under vmap.
+
+    Args:
+        observations: Nonempty sequence with aligned array and plan layouts.
+
+    Returns:
+        Observation PyTree with a leading exposure axis on each array leaf.
+
+    Raises:
+        ValueError: If the sequence is empty or layouts differ.
+    """
+    if not observations:
+        raise ValueError("observations must be nonempty")
+    detector_class = dict(observations[0].built_at).get("detector_class")
+    if any(
+        dict(item.built_at).get("detector_class") != detector_class
+        for item in observations[1:]
+    ):
+        raise ValueError("observations must be bound to the same detector class")
+    stamps = build_stamps(observations=tuple(item.built_at for item in observations))
+    aligned = [replace(item, built_at=stamps) for item in observations]
+    first = aligned[0]
+    structure = jax.tree.structure(first)
+    shapes = tuple(leaf.shape for leaf in jax.tree.leaves(first))
+    if first.observed.ndim != 3 or any(
+        jax.tree.structure(item) != structure
+        or tuple(leaf.shape for leaf in jax.tree.leaves(item)) != shapes
+        for item in aligned[1:]
+    ):
+        raise ValueError(
+            "observations must have matching observable, variance source "
+            "and plan layout"
+        )
+    return jax.tree.map(lambda *leaves: jnp.stack(leaves), *aligned)
+
+
+def _observable_quantity(quantity):
+    """Normalize the two existing spellings of integrated electron counts."""
+    return "electron" if quantity in ELECTRON_COUNT_QUANTITIES else quantity
+
+
+def _conversion_scale(zero_point, quantity, observable, bands):
+    """Read a named, positive multiplicative calibration on the host."""
+    if (
+        zero_point is None
+        or _observable_quantity(getattr(zero_point, "source_quantity", None))
+        != quantity
+        or _observable_quantity(getattr(zero_point, "target_quantity", None))
+        != observable
+        or not hasattr(zero_point, "scale")
+    ):
+        raise ValueError(
+            f"image.quantity {quantity!r} cannot convert to {observable!r}"
+        )
+    if not is_concrete(zero_point.scale):
+        raise ValueError("bind requires a concrete zero_point.scale")
+    scale = np.asarray(zero_point.scale, dtype=np.float64)
+    if scale.shape not in ((), (bands,)) or not np.all(
+        np.isfinite(scale) & (scale > 0)
+    ):
+        raise ValueError(
+            "zero_point.scale must be finite and positive, scalar or per band"
+        )
+    return scale.reshape((-1, 1, 1))
+
+
+def _binding_plan(plan, bands):
+    """Check the plan's host shape and require at least one integration."""
+    if isinstance(plan, FramePlan):
+        time_name, count_name = "frame_time_s", "n_frames"
+    else:
+        time_name, count_name = "group_time_s", "n_integrations"
+    for name in (time_name, count_name):
+        value = np.asarray(getattr(plan, name))
+        if value.shape not in ((), (bands,)):
+            raise ValueError(f"plan.{name} must be scalar or match the image band axis")
+        if name == count_name and not np.all(
+            np.isfinite(value) & (value >= 1) & (value == np.floor(value))
+        ):
+            raise ValueError(f"plan.{name} must be finite, whole and at least one")
+        if name == time_name and not np.all(np.isfinite(value) & (value > 0)):
+            raise ValueError(f"plan.{name} must be finite and positive")
+
+
+def _bind(detector, data, plan, variance_source, zero_point):
+    """Validate and convert one concrete exposure before tracing."""
+    if not isinstance(plan, detector.plan_type):
+        raise ValueError(f"plan must be a {detector.plan_type.__name__}")
+    if variance_source not in detector.variance_sources:
+        raise ValueError(
+            f"unsupported variance_source {variance_source!r} "
+            f"for {type(detector).__name__}"
+        )
+    if not is_concrete((data, plan, zero_point)):
+        raise ValueError("bind requires concrete data, plan and zero_point")
+    require_float64("Observation binding")
+    if (
+        data.image.leading_axes != ("band",)
+        or data.image.data.shape[1:] != detector.shape
+    ):
+        raise ValueError("image shape must be (band, ny, nx) on the detector")
+    bands = data.image.data.shape[0]
+    _binding_plan(plan, bands)
+    quantity = _observable_quantity(data.image.quantity)
+    observable = _observable_quantity(detector.observable)
+    if quantity == observable and data.image.measure.kind != "integral":
+        raise ValueError("image.measure must be integral per detector pixel")
+    valid = np.asarray(data.valid)
+    observed = np.where(valid, np.asarray(data.image.data, dtype=np.float64), 0.0)
+    facts = {
+        "data": stamp_tree(data, label="data"),
+        "detector_class": f"{type(detector).__module__}.{type(detector).__qualname__}",
+    }
+    scale = None
+    if quantity != observable:
+        scale = _conversion_scale(zero_point, quantity, observable, bands)
+        with np.errstate(over="ignore", invalid="ignore"):
+            observed = observed * scale
+        facts["zero_point"] = stamp_tree(
+            (quantity, observable, scale), label="zero_point"
+        )
+    if not np.all(np.isfinite(observed)):
+        raise ValueError("observed values must be finite on valid pixels")
+    detector._check_observed(observed, valid, plan)
+    variance = None
+    if variance_source == "delivered":
+        if data.variance is None:
+            raise ValueError("variance_source='delivered' requires a variance plane")
+        variance = np.where(valid, np.asarray(data.variance, dtype=np.float64), 1.0)
+        if scale is not None:
+            with np.errstate(over="ignore", invalid="ignore"):
+                variance = np.where(valid, (variance * scale) * scale, 1.0)
+        if not np.all(np.isfinite(variance) & (variance > 0)):
+            raise ValueError("variance must be finite and positive on valid pixels")
+        variance = jnp.asarray(variance)
+    return Observation(
+        jnp.asarray(observed),
+        jnp.asarray(valid),
+        variance,
+        plan,
+        detector.observable,
+        variance_source,
+        build_stamps(**facts),
+    )
