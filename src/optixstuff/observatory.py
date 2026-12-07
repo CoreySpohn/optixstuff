@@ -531,7 +531,18 @@ class SelectedInstrument(eqx.Module):
         *,
         conditions: Mapping[str, ArrayLike] | None = None,
     ) -> Rates:
-        """Apply installed pixel responses to band-integrated electron rates.
+        """Apply pixel gain followed by inter-pixel coupling in each band.
+
+        For each source, output (y, x) sums tap (i, j) times the gain-scaled
+        rate at (y + i - 1, x + j - 1). The central tap is (1, 1). Rates
+        outside the frame are zero, so charge can leave through the edges.
+        Independent input variances acquire the squared gain followed by
+        correlation with the elementwise squared taps, which is exact for each
+        output pixel's marginal variance. The covariance coupling creates between
+        neighbouring pixels is not represented, and heads score pixels as
+        independent. When variance is absent, the detector computes its model
+        variance from the coupled mean.
+        Electronic offsets are available separately through detector_offset.
 
         Args:
             electron_rates: Band-integrated Rates in electron/s.
@@ -539,9 +550,10 @@ class SelectedInstrument(eqx.Module):
                 coordinate in the installed pixel record domains.
 
         Returns:
-            Electron rates with the total detector gain applied to each source.
+            Gain-scaled and coupled electron rates for each source.
             The trial word merges mean and variance status, both kinds of
-            pixel record domain and any non-positive pixel gain.
+            pixel record domain, invalid gains, nonfinite variance and nonfinite or
+            negative coupled values.
 
         Raises:
             ValueError: If the input is not band-integrated electron rates, a
@@ -561,18 +573,20 @@ class SelectedInstrument(eqx.Module):
                 "the photon route must go through detector.electrons first"
             )
         records = _pixel_records(self.instrument)
+        detector = self.detector
+        response = detector.pixel_response
+        kernel = None if response is None else response.ipc_kernel
         variance = electron_rates.variance
         if not records:
             if conditions is not None:
                 raise NotImplementedError(
                     "no detector response records are installed yet"
                 )
-            if variance is None:
+            if variance is None and kernel is None:
                 return electron_rates
         elif conditions is not None and not isinstance(conditions, Mapping):
             raise ValueError("conditions must be a coordinate mapping")
 
-        detector = self.detector
         if any(record.kind == "offset" for record in records):
             _check_offset_law(detector)
         shape = detector.shape
@@ -603,34 +617,22 @@ class SelectedInstrument(eqx.Module):
                 )
                 gain = placed if gain is None else gain * placed
 
-        if gain is None:
+        if gain is None and kernel is None:
             return eqx.tree_at(lambda rates: rates.status, electron_rates, status)
-        usable = jnp.all(jnp.isfinite(gain) & (gain > 0))
-        status = merge_status(status, jnp.where(usable, 0, INFEASIBLE_RATE))
-        gain = jnp.broadcast_to(gain, (len(electron_rates.bands), *shape))
-        names = electron_rates.component_names()
-        scaled = _scale_rates(electron_rates, gain, shape)
-        if variance is None:
-            return eqx.tree_at(
-                lambda rates: (rates.status, *(getattr(rates, n) for n in names)),
-                electron_rates,
-                (status, *(getattr(scaled, name) for name in names)),
+        if gain is not None:
+            usable = jnp.all(jnp.isfinite(gain) & (gain > 0))
+            status = merge_status(status, jnp.where(usable, 0, INFEASIBLE_RATE))
+        result, word = _apply_pixel_response(electron_rates, shape, gain, kernel)
+        status = merge_status(status, word)
+        if variance is not None:
+            propagated, word = _apply_pixel_response(
+                variance, shape, gain, kernel, variance=True
             )
-        # A rate multiplied by g has its variance multiplied by g squared; the
-        # gain is applied twice so a representable product does not overflow.
-        scaled_variance = _scale_rates(_scale_rates(variance, gain, shape), gain, shape)
-        names = variance.component_names()
-        finite = jnp.all(
-            jnp.stack(
-                [jnp.all(jnp.isfinite(getattr(scaled_variance, n))) for n in names]
-            )
-        )
-        status = merge_status(status, jnp.where(finite, 0, INFEASIBLE_RATE))
-        return eqx.tree_at(
-            lambda rates: (rates.status, rates.variance),
-            scaled,
-            (status, scaled_variance),
-        )
+            result = eqx.tree_at(lambda rates: rates.variance, result, propagated)
+            status = merge_status(status, word)
+        if kernel is not None:
+            result = _couple_support(result, shape, kernel)
+        return eqx.tree_at(lambda rates: rates.status, result, status)
 
     def detector_offset(
         self, *, conditions: Mapping[str, ArrayLike] | None = None
@@ -831,8 +833,31 @@ def _check_offset_law(detector: AbstractDetector) -> None:
         raise ValueError(f"pixel offset is unsupported for {type(detector).__name__}")
 
 
-def _scale_rates(rates: Rates, factor: Array, shape: tuple[int, int]) -> Rates:
-    """Multiply every source component of per-pixel rates by a detector image."""
+def _apply_pixel_response(
+    rates: Rates,
+    shape: tuple[int, int],
+    gain: Array | None,
+    kernel: Array | None,
+    *,
+    variance: bool = False,
+) -> tuple[Rates, Array]:
+    """Transform each component on the detector grid and flag invalid output.
+
+    Args:
+        rates: Per-pixel source components.
+        shape: Detector dimensions (ny, nx).
+        gain: Combined response map, or None for unit gain.
+        kernel: Correlation taps, or None for independent pixels.
+        variance: Apply squared gains and taps for independent input variances.
+
+    Returns:
+        Transformed rates and a trial word flagging a nonfinite output, or a
+        nonfinite coupled value, or a coupling kernel with a negative, nonfinite
+        or non-unit-sum tap.
+
+    Raises:
+        ValueError: If rates describe an aperture or incompatible spatial axes.
+    """
     if rates.n_pix is not None:
         raise ValueError("pixel responses require per-pixel rates")
     spatial = _component_shape(rates)[1:]
@@ -844,11 +869,94 @@ def _scale_rates(rates: Rates, factor: Array, shape: tuple[int, int]) -> Rates:
     ):
         raise ValueError("rate spatial axes must match the detector shape")
     names = rates.component_names()
+    image_shape = (len(rates.bands), *shape)
     components = tuple(
-        _align_band(getattr(rates, name), factor.ndim) * factor for name in names
+        jnp.broadcast_to(_align_band(getattr(rates, name), 3), image_shape)
+        for name in names
     )
+    if kernel is not None:
+        # One working dtype before any product, so gain and squared taps keep
+        # the precision of the widest operand.
+        dtype = jnp.result_type(*components, kernel, *(() if gain is None else (gain,)))
+        components = tuple(image.astype(dtype) for image in components)
+        if gain is not None:
+            gain = gain.astype(dtype)
+        kernel = kernel.astype(dtype)
+    if gain is not None:
+        gain = jnp.broadcast_to(gain, image_shape)
+        components = tuple(image * gain for image in components)
+        if variance:
+            # Two products keep small variances finite when gain squared overflows.
+            components = tuple(image * gain for image in components)
+    if kernel is not None:
+        # Batch all sources and bands as independent, single-channel images.
+        images = jnp.stack(components)
+        taps = kernel**2 if variance else kernel
+        coupled = lax.conv_general_dilated(
+            images.reshape(len(names) * len(rates.bands), 1, *shape),
+            taps[None, None, :, :],
+            window_strides=(1, 1),
+            padding="SAME",
+            precision=lax.Precision.HIGHEST,
+        )
+        components = tuple(coupled.reshape(images.shape))
+    if kernel is not None or variance:
+        usable = jnp.all(jnp.stack([jnp.all(jnp.isfinite(c)) for c in components]))
+    else:
+        usable = jnp.asarray(True)
+    if kernel is not None:
+        # A traced kernel is unchecked at construction, so its taps are judged
+        # here, independent of the image: signed sources stay valid.
+        tol = 2 * kernel.size * jnp.finfo(kernel.dtype).eps
+        taps_ok = jnp.all(jnp.isfinite(kernel) & (kernel >= 0))
+        taps_ok = taps_ok & (jnp.abs(jnp.sum(kernel) - 1) <= tol)
+        usable = usable & taps_ok
+    result = eqx.tree_at(
+        lambda item: tuple(getattr(item, name) for name in names),
+        rates,
+        components,
+    )
+    return result, jnp.where(usable, 0, INFEASIBLE_RATE)
+
+
+def _couple_support(rates: Rates, shape: tuple[int, int], kernel: Array) -> Rates:
+    """Mark every output that reads an unsupported neighbour as unsupported.
+
+    An unsupported read holds a placeholder zero, so a coupled output with a
+    nonzero tap onto it is incomplete. Reads beyond the frame are not flagged.
+
+    Args:
+        rates: Coupled rates carrying optional support flags.
+        shape: Detector dimensions (ny, nx).
+        kernel: Correlation taps of the coupling.
+
+    Returns:
+        The rates with the support flags widened by the taps.
+    """
+    flags = {
+        name: getattr(rates, name)
+        for name in ("supported", "static_supported")
+        if getattr(rates, name) is not None
+    }
+    if not flags:
+        return rates
+    reads = (kernel != 0).astype(jnp.float32)[None, None, :, :]
+
+    def dilate(flag: Array) -> Array:
+        bad = ~jnp.broadcast_to(flag, (len(rates.bands), *shape))
+        count = lax.conv_general_dilated(
+            bad.astype(jnp.float32)[:, None],
+            reads,
+            window_strides=(1, 1),
+            padding="SAME",
+            precision=lax.Precision.HIGHEST,
+        )[:, 0]
+        return count == 0
+
     return eqx.tree_at(
-        lambda item: tuple(getattr(item, name) for name in names), rates, components
+        lambda item: tuple(getattr(item, name) for name in flags),
+        rates,
+        tuple(dilate(flag) for flag in flags.values()),
     )
 
 

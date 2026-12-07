@@ -22,6 +22,7 @@ from optixstuff.exposure import FramePlan
 from optixstuff.grids import PixelGrid
 from optixstuff.information import AbstractInformation, _DiagonalInformation
 from optixstuff.observation import Observation, _bind
+from optixstuff.pixel_response import PixelResponse
 from optixstuff.rates import (
     RATE_FLOOR_RTOL,
     Rates,
@@ -98,6 +99,8 @@ class AbstractDetector(eqx.Module):
         shape: Detector pixel shape (ny, nx).
         survival_fraction: Fraction of photons surviving the detector window.
         registration_mas: Optional (x, y) image displacement in mas.
+        pixel_response: Optional charge diffusion and inter-pixel coupling. None
+            gives ideal top-hat pixels with no coupling.
         observable: Unit of the detector's data.
         law: Relationship of the scoring law to its sampler.
         pixels_independent: Whether the joint law factors over pixels.
@@ -116,6 +119,7 @@ class AbstractDetector(eqx.Module):
     registration_mas: Array | None = eqx.field(
         default=None, kw_only=True, converter=as_offset_mas_leaf
     )
+    pixel_response: PixelResponse | None = eqx.field(default=None, kw_only=True)
 
     observable: eqx.AbstractClassVar[str]
     law: eqx.AbstractClassVar[Literal["exact", "moment_matched"]]
@@ -620,6 +624,7 @@ class _FrameDetector(AbstractDetector):
         read_time_s: ArrayLike = 0.0,
         overlaps_read: bool = False,
         registration_mas: ArrayLike | None = None,
+        pixel_response: PixelResponse | None = None,
     ):
         """Create hardware with constant ``qe`` or a measured ``qe_curve``.
 
@@ -645,6 +650,7 @@ class _FrameDetector(AbstractDetector):
             registration_mas: Optional (x, y) displacement of the image on the
                 detector in mas, (columns, rows), positive toward increasing
                 pixel index.
+            pixel_response: Optional charge diffusion and inter-pixel coupling.
         """
         self._qe = None if qe is None else as_float_leaf(qe)
         if qe_curve is None:
@@ -658,6 +664,7 @@ class _FrameDetector(AbstractDetector):
             shape=shape,
             survival_fraction=survival_fraction,
             registration_mas=registration_mas,
+            pixel_response=pixel_response,
         )
         self.dark_current_e_per_pixel_s = as_float_leaf(dark_current_e_per_pixel_s)
         self.clock_induced_charge_e_per_pixel_frame = as_float_leaf(
@@ -1133,6 +1140,7 @@ class IdealDetector(_PoissonDetector):
         read_time_s: ArrayLike = 0.0,
         overlaps_read: bool = False,
         registration_mas: ArrayLike | None = None,
+        pixel_response: PixelResponse | None = None,
     ):
         """Create ideal hardware; survival and read overhead remain configurable.
 
@@ -1145,6 +1153,7 @@ class IdealDetector(_PoissonDetector):
             registration_mas: Optional (x, y) displacement of the image on the
                 detector in mas, (columns, rows), positive toward increasing
                 pixel index.
+            pixel_response: Optional charge diffusion and inter-pixel coupling.
         """
         super().__init__(
             pixel_scale_arcsec=pixel_scale_arcsec,
@@ -1154,6 +1163,7 @@ class IdealDetector(_PoissonDetector):
             read_time_s=read_time_s,
             overlaps_read=overlaps_read,
             registration_mas=registration_mas,
+            pixel_response=pixel_response,
         )
 
     def spectral_breaks_nm(self) -> np.ndarray:
@@ -1208,9 +1218,14 @@ class IdealDetector(_PoissonDetector):
             One-line summary string.
         """
         ny, nx = self.shape
+        response = (
+            f", pixel_response={self.pixel_response!r}"
+            if self.pixel_response is not None
+            else ""
+        )
         return (
             f"IdealDetector({ny}x{nx} @ {self.pixel_scale_arcsec:.3g} arcsec/px, "
-            f"QE=1.00, survival={self.survival_fraction:.3g})"
+            f"QE=1.00, survival={self.survival_fraction:.3g}{response})"
         )
 
 
@@ -1326,6 +1341,11 @@ class Detector(_GaussianDetector):
             One-line summary string.
         """
         ny, nx = self.shape
+        response = (
+            f", pixel_response={self.pixel_response!r}"
+            if self.pixel_response is not None
+            else ""
+        )
         qe = 1.0 if self._qe is None else self._qe
         qe_str = "spectral" if self._qe_knots is not None else f"{qe:.2f}"
         return (
@@ -1334,7 +1354,7 @@ class Detector(_GaussianDetector):
             f"dark={self.dark_current_e_per_pixel_s:.2g} e-/s/px, "
             f"RN={self.read_noise_e_rms:.2g} e-/read, "
             f"CIC={self.clock_induced_charge_e_per_pixel_frame:.2g} e-/frame, "
-            f"F2={self.excess_noise_factor_sq:.3g})"
+            f"F2={self.excess_noise_factor_sq:.3g}{response})"
         )
 
 
@@ -1441,6 +1461,7 @@ class DeliveredVarianceDetector(_GaussianDetector):
         read_time_s: ArrayLike = 0.0,
         overlaps_read: bool = False,
         registration_mas: ArrayLike | None = None,
+        pixel_response: PixelResponse | None = None,
     ):
         """Set the observable and photon conversion for delivered data.
 
@@ -1454,6 +1475,7 @@ class DeliveredVarianceDetector(_GaussianDetector):
             read_time_s: Seconds spent reading a frame.
             overlaps_read: Whether collection continues during the read.
             registration_mas: Optional (x, y) image displacement in mas.
+            pixel_response: Optional charge diffusion and inter-pixel coupling.
         """
         self.observable = observable
         super().__init__(
@@ -1465,6 +1487,7 @@ class DeliveredVarianceDetector(_GaussianDetector):
             read_time_s=read_time_s,
             overlaps_read=overlaps_read,
             registration_mas=registration_mas,
+            pixel_response=pixel_response,
         )
 
     def __check_init__(self):
@@ -1602,8 +1625,8 @@ class EMCCDDetector(_FrameDetector):
             accuracy: Relative budget for the hit and miss probabilities.
             max_electrons: Positive integer cutoff of the Poisson mixture.
             quadrature_order: Positive integer order of the read integral.
-            **hardware: Frame detector QE, registration, timing, dark current,
-                input CIC and output read noise settings.
+            **hardware: Frame detector QE, registration, pixel response, timing,
+                dark current, input CIC and output read noise settings.
         """
         if "excess_noise_factor_sq" in hardware:
             raise TypeError(
