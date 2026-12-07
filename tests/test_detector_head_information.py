@@ -22,6 +22,9 @@ NAMES = sorted(DOCUMENTED - PENDING)
 def _case(name):
     cls = getattr(ox, name)
     hardware = detector_cases()[cls]
+    if name == "EMCCDDetector":
+        # In the strict zero-threshold limit, any input electron is counted.
+        hardware = hardware | dict(read_noise_e_rms=0.0, threshold_e=0.0)
     detector = make_detector(cls, (2, 3), **hardware)
     plan = ox.FramePlan(0.75, 4)
     base = np.linspace(0.2, 1.8, 6).reshape(1, 2, 3)
@@ -50,6 +53,14 @@ def _dense_from_law(name, observation, base, hardware):
     if name in ("PoissonDetector", "IdealDetector"):
         jac = np.column_stack((time * selection, zeros))
         return (jac.T / intensity) @ jac, intensity.max() / intensity.min()
+    if name == "EMCCDDetector":
+        lam = intensity / frames
+        missed = np.exp(-lam)
+        counted = -np.expm1(-lam)
+        # Fisher metric of N Bernoulli trials with d p / d rate = t_frame * q.
+        jac = np.column_stack(((time / frames) * missed[:, None] * selection, zeros))
+        covariance = counted * missed / frames
+        return (jac.T / covariance) @ jac, covariance.max() / covariance.min()
     if name == "DeliveredVarianceDetector":
         jac = np.column_stack((selection, selection))
         covariance = np.diag(np.asarray(observation.variance).ravel()[valid])

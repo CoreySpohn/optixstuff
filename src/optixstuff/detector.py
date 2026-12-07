@@ -15,6 +15,7 @@ from hwoutils.precision import float_dtype, require_float64
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
+from optixstuff._emccd import count_logs
 from optixstuff._offset import as_offset_mas_leaf
 from optixstuff.exposure import FramePlan
 from optixstuff.grids import PixelGrid
@@ -28,7 +29,7 @@ from optixstuff.rates import (
     floor_rate,
 )
 from optixstuff.spectral import Knots, as_knots
-from optixstuff.status import INFEASIBLE_RATE
+from optixstuff.status import HEAD_ACCURACY, INFEASIBLE_RATE
 
 
 def _per_band_pixels(n_pix, rate):
@@ -1028,6 +1029,21 @@ class Detector(_GaussianDetector):
     For example, at a mean of two electrons and zero read noise, the draw
     has an atom at zero with probability exp(-2).
 
+    Empirical variance of the rate score divided by model information, from
+    131,072 independent draws per cell in one 1 s frame. Columns give source
+    electrons per pixel. The base setup uses 0.2 dark electrons/s, 0.3 CIC
+    electrons/frame, 1.5 electrons rms read noise and F squared of 1.4.
+
+    ==============  ======  ======  ======
+    Noise setting     0.01       1     100
+    ==============  ======  ======  ======
+    Base             1.200   1.254   1.016
+    Zero dark        1.171   1.244   1.016
+    Zero CIC         1.126   1.257   1.009
+    No read noise    3.984   2.143   1.016
+    F squared = 1    1.062   1.097   1.012
+    ==============  ======  ======  ======
+
     Attributes:
         law: Gaussian approximation matched to the analog moments.
     """
@@ -1157,6 +1173,21 @@ class PoissonDetector(_PoissonDetector):
 @final
 class GaussianDetector(_GaussianDetector):
     """Independent Gaussian draw with the analog detector's count moments.
+
+    Empirical variance of the rate score divided by model information, from
+    131,072 independent draws per cell in one 1 s frame. Columns give source
+    electrons per pixel. The base setup uses 0.2 dark electrons/s, 0.3 CIC
+    electrons/frame, 1.5 electrons rms read noise and F squared of 1.4.
+
+    ==============  ======  ======  ======
+    Noise setting     0.01       1     100
+    ==============  ======  ======  ======
+    Base             0.997   1.004   0.997
+    Zero dark        1.000   1.005   0.999
+    Zero CIC         0.993   1.000   0.994
+    No read noise    1.011   0.997   1.006
+    F squared = 1    0.996   0.983   1.003
+    ==============  ======  ======  ======
 
     Attributes:
         law: Exact for the Gaussian draw.
@@ -1300,3 +1331,303 @@ class DeliveredVarianceDetector(_GaussianDetector):
             Sampled band image in the observable unit.
         """
         return self._draw_gaussian(key, rates, plan, offset, variance)
+
+
+@final
+class EMCCDDetector(_FrameDetector):
+    """Count frames whose amplified charge plus read noise exceeds a threshold.
+
+    Frames are independent with identical illumination. Rates must be constant
+    over the frames of one Observation. Bind each constant segment separately
+    for time-varying illumination. Input electrons are Poisson with mean
+    (rate + dark) * frame_time + CIC, with CIC referred to the register input.
+    An ideal high-gain register produces Gamma(n, scale=em_gain) output for
+    n electrons and exactly zero for an empty register. Independent Gaussian
+    output read noise precedes strict thresholding. The model excludes charge
+    generated partway through the multiplication register. See Basden, Haniff
+    and Mackay (2003) and Hirsch et al. (2013).
+
+    The default float64 rule covers 0.01 to 2 input electrons per frame,
+    thresholds from 0 to 50 gains and read noise from 0 to 1 gain rms. Other
+    settings are accepted when the probability and rate-derivative bounds
+    meet accuracy. These include the remaining Poisson tail, Gaussian read
+    tails, Gauss-Legendre remainder and floating-point summation allowance.
+    HEAD_ACCURACY marks an unresolved probability or rate derivative.
+    A deterministic count has a point mass and undefined Fisher information.
+    An electronic pedestal translates the count lattice and is held fixed
+    for information.
+
+    Attributes:
+        observable: Number of frames counted at each pixel.
+        law: Exact binomial within the probability accuracy domain.
+        aperture_reducible: Thresholding acts on each pixel before summation.
+        em_gain: Mean output electrons per input electron.
+        threshold_e: Strict count threshold in output electrons.
+        accuracy: Static relative error budget for both frame probabilities.
+        max_electrons: Last input electron count retained explicitly.
+        quadrature_order: Static Gauss-Legendre order on each read-noise panel.
+    """
+
+    observable: ClassVar[str] = "counted frame"
+    law: ClassVar[Literal["exact"]] = "exact"
+    aperture_reducible: ClassVar[bool] = False
+    em_gain: Array
+    threshold_e: Array
+    accuracy: float = eqx.field(static=True)
+    max_electrons: int = eqx.field(static=True)
+    quadrature_order: int = eqx.field(static=True)
+
+    def __init__(
+        self,
+        *,
+        pixel_scale_arcsec,
+        shape,
+        em_gain=1000.0,
+        threshold_e=100.0,
+        accuracy=1e-9,
+        max_electrons=64,
+        quadrature_order=48,
+        **hardware,
+    ):
+        """Set the register properties and the numerical accuracy domain.
+
+        Args:
+            pixel_scale_arcsec: Pixel size in arcsec.
+            shape: Pixel dimensions (ny, nx).
+            em_gain: Positive register multiplication gain.
+            threshold_e: Count threshold in output electrons.
+            accuracy: Relative budget for the hit and miss probabilities.
+            max_electrons: Positive integer cutoff of the Poisson mixture.
+            quadrature_order: Positive integer order of the read integral.
+            **hardware: Frame detector QE, registration, timing, dark current,
+                input CIC and output read noise settings.
+        """
+        super().__init__(
+            pixel_scale_arcsec=pixel_scale_arcsec,
+            shape=shape,
+            excess_noise_factor_sq=2.0,
+            **hardware,
+        )
+        self.em_gain = as_float_leaf(em_gain)
+        self.threshold_e = as_float_leaf(threshold_e)
+        require_range("em_gain", self.em_gain, 0.0, open_low=True)
+        require_range("threshold_e", self.threshold_e)
+        require_range("accuracy", accuracy, 0.0, 1.0, open_low=True, open_high=True)
+        for name, value in (
+            ("max_electrons", max_electrons),
+            ("quadrature_order", quadrature_order),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, np.integer))
+                or value < 1
+            ):
+                raise ValueError(f"{name} must be a positive integer")
+        self.accuracy = float(accuracy)
+        self.max_electrons = int(max_electrons)
+        self.quadrature_order = int(quadrature_order)
+
+    def count_log_probabilities(self, lam):
+        """Compute log hit and miss probabilities for a single frame per pixel.
+
+        Args:
+            lam: Expected input electrons per frame, including dark and CIC.
+
+        Returns:
+            Log hit probability, log miss probability and an accuracy-failure
+            mask, broadcast to the common pixel shape.
+        """
+        require_float64("EMCCD probability")
+        dtype = float_dtype()
+        lam = jnp.asarray(lam, dtype=dtype)
+        gain = self.em_gain.astype(dtype)
+        noise = self.read_noise_e_rms.astype(dtype)
+        threshold = self.threshold_e.astype(dtype)
+        hardware_ok = (
+            jnp.isfinite(gain)
+            & (gain > 0)
+            & jnp.isfinite(noise)
+            & (noise >= 0)
+            & jnp.isfinite(threshold)
+        )
+        ok = jnp.isfinite(lam) & (lam >= 0)
+        gain = jnp.where(hardware_ok, gain, 1.0)
+        log_p, log_q, failed = count_logs(
+            jnp.where(ok, lam, 0.0),
+            jnp.where(hardware_ok, threshold, 0.0) / gain,
+            jnp.where(hardware_ok, noise, 0.0) / gain,
+            self.max_electrons,
+            self.quadrature_order,
+            self.accuracy,
+        )
+        return log_p, log_q, failed | ~ok | ~hardware_ok
+
+    def _frame_input(self, rates, plan, *, sampling=False, offset=None):
+        """Apply dark current during collection and input CIC once per frame."""
+        _check_electrons(rates)
+        require_float64("EMCCD count law")
+        if rates.n_pix is not None or rates.variance is not None:
+            raise ValueError("EMCCD thresholding requires per-pixel rates")
+        rates = jax.tree.map(
+            lambda x: x.astype(float_dtype()) if eqx.is_inexact_array(x) else x, rates
+        )
+        rate = _draw_rate(rates, offset) if sampling else rates.total()
+        _, frames = plan._for_bands(rates.bands, rate.ndim, rate)
+        time = _align_band(plan.frame_time_s.astype(rate.dtype), rate.ndim)
+        lam = (
+            rate + self.dark_current_e_per_pixel_s
+        ) * time + self.clock_induced_charge_e_per_pixel_frame
+        return lam, time, frames
+
+    def _pixel_score(self, observation, rates, observed, offset):
+        """Score the binomial count on its translated finite support."""
+        lam, _, frames = self._frame_input(rates, observation.plan)
+        log_p, log_q, failed = self.count_log_probabilities(lam)
+        count = jnp.rint(observed - offset)
+        support = (observed == count + offset) & (count >= 0) & (count <= frames)
+        count = jnp.where(support, count, 0.0)
+        misses = frames - count
+        # C(N, k) = 1 / [r B(r, N-r+1)], r=min(k,N-k). This avoids
+        # differencing two large log factorials for nearly saturated pixels.
+        r = jnp.minimum(count, misses)
+        safe_r = jnp.where(r > 0, r, 1.0)
+        # Log factorials are accurate at modest frame counts. Use log beta
+        # at long exposures, where subtracting them can lose the whole mass
+        # of a small number of missed frames.
+        log_choose = jnp.where(
+            frames < 4096,
+            jsp.gammaln(frames + 1) - jsp.gammaln(count + 1) - jsp.gammaln(misses + 1),
+            -jnp.log(safe_r) - jsp.betaln(safe_r, jnp.maximum(count, misses) + 1),
+        )
+        log_choose = jnp.where(
+            r == 0, 0.0, jnp.where(r == 1, jnp.log(frames), log_choose)
+        )
+        value = (
+            log_choose
+            + count * jnp.where(count > 0, log_p, 0.0)
+            + misses * jnp.where(misses > 0, log_q, 0.0)
+        )
+        return jnp.where(support, value, -jnp.inf), jnp.where(
+            failed, jnp.int32(HEAD_ACCURACY), jnp.int32(0)
+        )
+
+    def mean_and_variance(
+        self, rates, plan, *, offset=None, variance=None, sum_bands=False
+    ):
+        """Return the moments of the translated number of counted frames.
+
+        Args:
+            rates: Input electron/s per pixel.
+            plan: Frame integration plan.
+            offset: Additive pedestal in counted frames.
+            variance: Reserved for delivered-variance laws.
+            sum_bands: Sum independent band moments along the leading axis.
+
+        Returns:
+            Counted-frame mean and variance.
+        """
+        if variance is not None:
+            raise ValueError("variance is supplied by this detector's model")
+        lam, _, frames = self._frame_input(rates, plan)
+        log_p, log_q, _ = self.count_log_probabilities(lam)
+        # exp(log_p) alone loses the right derivative at the empty-register
+        # atom. The miss log resolves small hit probabilities down to zero.
+        p = jnp.where(log_p < log_q, -jnp.expm1(log_q), jnp.exp(log_p))
+        mean = _offset_mean(frames * p, offset)
+        variance = frames * p * jnp.exp(log_q)
+        variance = jnp.broadcast_to(_align_band(variance, mean.ndim), mean.shape)
+        if sum_bands:
+            return mean.sum(axis=0), variance.sum(axis=0)
+        return mean, variance
+
+    def draw(self, key, rates, plan, *, offset=None, variance=None):
+        """Draw a binomial count at each pixel from the threshold probability.
+
+        Args:
+            key: JAX random key.
+            rates: Input electron/s per pixel.
+            plan: Frame integration plan.
+            offset: Electronic pedestal in counted frames.
+            variance: Reserved for delivered-variance laws.
+
+        Returns:
+            Sampled counts plus the pedestal.
+        """
+        if variance is not None:
+            raise ValueError("variance is supplied by this detector's model")
+        lam, _, frames = self._frame_input(rates, plan, sampling=True, offset=offset)
+        log_p, log_q, _ = self.count_log_probabilities(lam)
+        # Sample the rarer outcome to retain misses even when exp(log_p)
+        # rounds to unity.
+        misses = log_q < log_p
+        rare = jax.random.binomial(
+            key, frames, jnp.exp(jnp.minimum(log_q, log_p)), dtype=float_dtype()
+        )
+        return _offset_mean(jnp.where(misses, frames - rare, rare), offset)
+
+    def simulate_frames(self, key, lam):
+        """Simulate physical register outputs and threshold one frame per entry.
+
+        Args:
+            key: JAX random key.
+            lam: Expected input electron counts including dark and CIC.
+
+        Returns:
+            Boolean hit for each independently realized frame.
+        """
+        require_float64("EMCCD frame simulation")
+        lam, gain, noise, threshold = jnp.broadcast_arrays(
+            jnp.asarray(lam, dtype=float_dtype()),
+            self.em_gain,
+            self.read_noise_e_rms,
+            self.threshold_e,
+        )
+        input_key, gain_key, read_key = jax.random.split(key, 3)
+        electrons = jax.random.poisson(input_key, lam)
+        output = (
+            jax.random.gamma(gain_key, jnp.maximum(electrons, 1), dtype=lam.dtype)
+            * gain
+        )
+        read = noise * jax.random.normal(read_key, shape=lam.shape, dtype=lam.dtype)
+        return jnp.where(electrons > 0, output, 0.0) + read > threshold
+
+    def information(self, observation, rates, *, offset=None):
+        """Return the binomial information factor with the pedestal held fixed.
+
+        Args:
+            observation: Bound counted-frame exposure.
+            rates: Input electron/s per pixel.
+            offset: Fixed count pedestal.
+
+        Returns:
+            Rate information with a status bit at deterministic probabilities.
+        """
+        prepared, _, _, bits, active = self._scoring_inputs(observation, rates, offset)
+        lam, time, frames = self._frame_input(prepared, observation.plan)
+
+        def logs(value):
+            log_p, log_q, failed = self.count_log_probabilities(value)
+            return (log_p, log_q), failed
+
+        (log_p, log_q), (dlog_p, dlog_q), failed = jax.jvp(
+            logs, (lam,), (jnp.ones_like(lam),), has_aux=True
+        )
+        interior = jnp.isfinite(log_p) & jnp.isfinite(log_q)
+        bits = (
+            bits
+            | _rate_status(~interior)
+            | jnp.where(failed, jnp.int32(HEAD_ACCURACY), jnp.int32(0))
+        )
+        status = rates.status | jnp.bitwise_or.reduce(
+            jnp.where(observation.valid, bits, 0), axis=None
+        )
+        # Differentiate the smaller probability to avoid loss of significance
+        # at either end of the binomial parameter interval.
+        delta = jnp.where(interior, log_p - log_q, 0.0)
+        slope = jnp.where(delta <= 0, dlog_p, -dlog_q) * jnp.exp(-0.5 * jnp.abs(delta))
+        weight = jnp.where(
+            observation.valid & active & (status == 0),
+            jnp.sqrt(frames) * time * slope,
+            0.0,
+        )
+        return _DiagonalInformation(weight, None, None, status)

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from math import fsum
 
 TOTAL_LEVEL = 1e-3
-# Reserve 8e-4 for H4, H5, H8, H13-H16 and H22 in the next pass.
+# The remaining 8e-4 covers calibration, information, frame simulation and coverage.
 H2_LEVEL = 2e-4
 
 

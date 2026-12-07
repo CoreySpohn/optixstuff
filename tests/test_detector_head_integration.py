@@ -6,7 +6,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from test_detector_head_contract import _CountedFrameDetector
 from test_detector_head_support import (
     BANDS,
     DOCUMENTED,
@@ -51,7 +50,7 @@ def test_h18_observable_units(name):
     np.testing.assert_array_max_ulp(means[1], ratio * means[0], maxulp=2)
 
 
-@pytest.mark.parametrize("cls", [ox.DeliveredVarianceDetector, _CountedFrameDetector])
+@pytest.mark.parametrize("cls", [ox.DeliveredVarianceDetector, ox.EMCCDDetector])
 def test_h19_calculator_declines_irreducible_laws(cls):
     """Both public calculator entry points refuse non-reducible detector laws."""
     detector = make_detector(cls)

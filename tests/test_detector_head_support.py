@@ -7,6 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.epoch import Epoch
+from scipy.optimize import brentq
 
 import optixstuff as ox
 
@@ -19,8 +20,7 @@ DOCUMENTED = {
     "DeliveredVarianceDetector",
     "EMCCDDetector",
 }
-# Pass 2 removes EMCCDDetector from PENDING when its implementation lands.
-PENDING = {"EMCCDDetector"}
+PENDING = set()
 
 
 def concrete_detectors(base=ox.AbstractDetector):
@@ -134,6 +134,8 @@ def detector_cases():
         ox.Detector: poisson | analog,
         ox.GaussianDetector: poisson | analog,
         ox.DeliveredVarianceDetector: {},
+        ox.EMCCDDetector: poisson
+        | dict(em_gain=10.0, threshold_e=5.0, read_noise_e_rms=1.5),
     }
 
 
@@ -154,3 +156,22 @@ def stack_observations(observation, values):
         lambda x: jnp.broadcast_to(x, (count, *x.shape)), observation
     )
     return replace_leaf(stacked, lambda obs: obs.observed, values)
+
+
+@eqx.filter_jit
+def _emccd_count_probability(detector, lam):
+    log_p, _, failed = detector.count_log_probabilities(lam)
+    return jnp.where(failed, jnp.nan, jnp.exp(log_p))
+
+
+def emccd_signal_rate(detector, signal, frames):
+    """Find the source rate for the specified net signal in one-second frames."""
+    background = float(detector.dark_current_e_per_pixel_s) + float(
+        detector.clock_induced_charge_e_per_pixel_frame
+    )
+
+    def probability(rate):
+        return float(_emccd_count_probability(detector, jnp.asarray(background + rate)))
+
+    target = probability(0.0) + signal / frames
+    return brentq(lambda rate: probability(rate) - target, 0.0, 10.0)

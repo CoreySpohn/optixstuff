@@ -7,6 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.precision import PrecisionError
 from test_detector_head_support import (
     DOCUMENTED,
     PENDING,
@@ -26,27 +27,44 @@ import optixstuff as ox
 FLOAT64 = pytest.mark.float64_only(
     reason="observation binding and likelihood use float64"
 )
-NAMES = sorted(DOCUMENTED - {"EMCCDDetector"})
+NAMES = sorted(DOCUMENTED - PENDING)
 
 
 def test_h1_documented_implementors():
     """Every concrete optixstuff detector has a contract test case."""
-    check_detector_set(DOCUMENTED, pending=PENDING, package="optixstuff")
+    classes = check_detector_set(DOCUMENTED, pending=PENDING, package="optixstuff")
+    assert set(classes) == set(detector_cases())
 
 
 @FLOAT64
-def test_h1_detector_contract():
+@pytest.mark.parametrize("name", NAMES)
+def test_h1_detector_contract(name):
     """Exercise the public API on every discovered detector."""
-    classes = check_detector_set(DOCUMENTED, pending=PENDING, package="optixstuff")
-    assert set(classes) == set(detector_cases())
-    for index, cls in enumerate(classes):
-        detector = make_detector(cls, **detector_cases()[cls])
-        plan = ox.FramePlan(1.0, 2)
-        variance = jnp.full((1, 1, 1), 2.0)
-        observation = bound(detector, [[[2.0]]], plan, variance=variance)
-        check_contract(
-            detector, observation, rates([[[1.8]]]), key=jax.random.key(3900 + index)
-        )
+    cls = getattr(ox, name)
+    detector = make_detector(cls, **detector_cases()[cls])
+    plan = ox.FramePlan(1.0, 2)
+    variance = jnp.full((1, 1, 1), 2.0)
+    observation = bound(detector, [[[2.0]]], plan, variance=variance)
+    check_contract(
+        detector,
+        observation,
+        rates([[[1.8]]]),
+        key=jax.random.key(3900 + NAMES.index(name)),
+    )
+
+
+@pytest.mark.float32_only(reason="check the EMCCD binary64 precision guard")
+def test_emccd_requires_binary64():
+    """Computing threshold probabilities, moments or draws requires binary64."""
+    detector = make_detector(ox.EMCCDDetector)
+    plan = ox.FramePlan(1.0, 2)
+    rate = rates([[[1.0]]])
+    with pytest.raises(PrecisionError):
+        detector.count_log_probabilities(jnp.asarray(1.0))
+    with pytest.raises(PrecisionError):
+        detector.mean_and_variance(rate, plan)
+    with pytest.raises(PrecisionError):
+        detector.draw(jax.random.key(20), rate, plan)
 
 
 @FLOAT64
@@ -61,52 +79,51 @@ def test_h3_normalizes(name, record_property):
     observation = bound(detector, [[[2.0]]], plan, variance=variance)
     mean, var = detector.mean_and_variance(rate, plan, variance=variance)
     mean, sigma = mean.item(), np.sqrt(var.item())
-    poisson = name in ("IdealDetector", "PoissonDetector")
-    grids = (
-        [np.arange(80)]
-        if poisson
-        else [
+    discrete = name in ("IdealDetector", "PoissonDetector", "EMCCDDetector")
+    if name == "EMCCDDetector":
+        grids = [np.arange(int(plan.n_frames) + 1)]
+    elif discrete:
+        grids = [np.arange(80)]
+    else:
+        grids = [
             np.linspace(mean - 12 * sigma, mean + 12 * sigma, num)
             for num in (1025, 2049)
         ]
-    )
     errors = []
     for grid in grids:
         batch = stack_observations(observation, grid[:, None, None, None])
         density = np.exp(
             jax.jit(jax.vmap(lambda obs: detector.log_prob(obs, rate)))(batch)
         )
-        total = density.sum() if poisson else np.trapezoid(density, grid)
+        total = density.sum() if discrete else np.trapezoid(density, grid)
         errors.append(abs(total - 1))
         assert errors[-1] <= 1e-12
     print(f"H3 {name}: mass error {max(errors):.3g}")
     record_property("max_mass_error", max(errors))
 
 
-class _CountedFrameDetector(ox.AbstractDetector):
-    """Exercise the counted-frame binding independently of its likelihood."""
-
-    observable = "counted frame"
-    law = "exact"
-    pixels_independent = True
-    plan_type = ox.FramePlan
-    variance_sources = ("model",)
-    aperture_reducible = False
-
-    quantum_efficiency = ox.IdealDetector.quantum_efficiency
-    spectral_breaks_nm = ox.IdealDetector.spectral_breaks_nm
-    mean_and_variance = ox.IdealDetector.mean_and_variance
-    draw = ox.IdealDetector.draw
-
-
 @FLOAT64
 @pytest.mark.parametrize("value", [-1.0, 0.5, 4.0])
 def test_h3_h17_impossible_counted_frames(value):
     """Counted frames must be whole and within the plan's support."""
-    detector = make_detector(_CountedFrameDetector)
+    detector = make_detector(ox.EMCCDDetector)
     plan = ox.FramePlan(1.0, 3)
     with pytest.raises(ValueError, match="observed"):
         bound(detector, [[[value]]], plan)
+
+
+@FLOAT64
+def test_h17_counted_frame_binding():
+    """The frame count and modeled variance are fixed when binding data."""
+    detector = make_detector(ox.EMCCDDetector)
+    plan = ox.FramePlan(1.0, 2)
+    data = measurement(detector, [[[1.0]]], plan)
+    with pytest.raises(ValueError, match="plan"):
+        detector.bind(data, ox.RampPlan(1.0, 2, 1))
+    with pytest.raises(ValueError, match="variance_source"):
+        detector.bind(data, plan, variance_source="delivered")
+    with pytest.raises(ValueError, match="n_frames"):
+        detector.bind(data, ox.FramePlan(1.0, 0))
 
 
 @FLOAT64
@@ -117,7 +134,7 @@ def test_h10_joint_mask_and_empty(name):
     detector = make_detector(cls, shape=(1, 3), **detector_cases()[cls])
     plan = ox.FramePlan(1.0, 3)
     valid = [[[True, False, True]]]
-    observed = [[[2.0, np.nan, 6.0]]]
+    observed = [[[2.0, np.nan, 3.0]]]
     variance = [[[2.0, np.nan, 3.0]]]
     observation = bound(detector, observed, plan, variance=variance, valid=valid)
     assert observation.observed[0, 0, 1] == 0
@@ -130,6 +147,7 @@ def test_h10_joint_mask_and_empty(name):
     masked_nan = clean.at[0, 0, 1].set(jnp.nan)
     joint, grad = score(masked_nan)
     expected, expected_grad = score(clean)
+    assert np.isfinite(joint) and np.all(np.isfinite(grad))
     np.testing.assert_array_equal(joint, expected)
     np.testing.assert_array_equal(grad, expected_grad)
     assert grad[0, 0, 1] == 0
@@ -182,6 +200,40 @@ def test_h12_poisson_endpoint(name):
 
 
 @FLOAT64
+@pytest.mark.parametrize(("threshold", "forced_count"), [(0.0, 0), (-1.0, 3)])
+def test_h12_binomial_endpoint(threshold, forced_count):
+    """With no input or read noise, the strict threshold fixes every frame."""
+    detector = make_detector(
+        ox.EMCCDDetector, threshold_e=threshold, read_noise_e_rms=0.0
+    )
+    plan = ox.FramePlan(1.0, 3)
+    rate = rates([[[0.0]]])
+    forced = bound(detector, [[[forced_count]]], plan)
+    impossible = bound(detector, [[[3 - forced_count]]], plan)
+    assert detector.status(forced, rate) == 0
+    assert detector.log_prob(forced, rate) == 0
+    assert detector.log_prob(impossible, rate) == -np.inf
+    assert detector.information(forced, rate).status == ox.INFEASIBLE_RATE
+
+
+@FLOAT64
+def test_emccd_electronic_offset_shifts_support():
+    """A pedestal translates the measured count and leaves its variance fixed."""
+    detector = make_detector(ox.EMCCDDetector, **detector_cases()[ox.EMCCDDetector])
+    plan = ox.FramePlan(1.0, 4)
+    rate = rates([[[0.5]]])
+    raw = bound(detector, [[[1.0]]], plan)
+    shifted = bound(detector, [[[3.0]]], plan)
+    mean, variance = detector.mean_and_variance(rate, plan)
+    shifted_mean, shifted_variance = detector.mean_and_variance(rate, plan, offset=2.0)
+    np.testing.assert_array_equal(mean + 2, shifted_mean)
+    np.testing.assert_array_equal(variance, shifted_variance)
+    assert detector.log_prob(raw, rate) == detector.log_prob(shifted, rate, offset=2.0)
+    assert detector.log_prob(raw, rate, offset=2.0) == -np.inf
+    assert detector.log_prob(raw, rate, offset=0.5) == -np.inf
+
+
+@FLOAT64
 @pytest.mark.parametrize("name", ["Detector", "GaussianDetector"])
 @pytest.mark.parametrize("factor", [1.0, -1.0, np.inf, np.nan])
 def test_h12_gaussian_variance_wall(name, factor):
@@ -230,9 +282,14 @@ def test_h17_binding_and_variance_quantity():
 
 
 @FLOAT64
-def test_h21_status_vmap_lanes():
+@pytest.mark.parametrize("cls", [ox.GaussianDetector, ox.EMCCDDetector])
+def test_h21_status_vmap_lanes(cls):
     """One bad rate and an upstream status produce isolated zero-gradient walls."""
-    detector = make_detector(ox.GaussianDetector, read_noise_e_rms=1.0)
+    detector = (
+        make_detector(cls, read_noise_e_rms=1.0)
+        if cls is ox.GaussianDetector
+        else make_detector(cls, **detector_cases()[cls])
+    )
     plan = ox.FramePlan(1.0, 2)
     observation = bound(detector, [[[1.0]]], plan)
 
@@ -333,3 +390,13 @@ def test_h21_vmap_independently_bound_observations():
 @pytest.mark.skip(reason="Photomancy stage selection deferred")
 def test_h20_stage_selection():
     """Reserve the stage selection check for the fit consumer."""
+
+
+@pytest.mark.skip(reason="EMCCD flux coverage requires the photomancy ImageTerm")
+def test_h22_emccd_flux_coverage():
+    """Reserve repeated-exposure fitted flux coverage."""
+
+
+@pytest.mark.skip(reason="Cross-library migration deferred")
+def test_h24_detector_migration():
+    """Reserve the seven-library migration check."""
