@@ -82,6 +82,7 @@ from optixstuff.performance import (
     SampledProfile,
     performance_curves,
 )
+from optixstuff.pixel_response import PixelResponse
 from optixstuff.psflet_pack import (
     TEMPLATE_ORIGIN,
     PsfletPack,
@@ -171,6 +172,7 @@ __all__ = [  # noqa: RUF022
     "PerformanceCurves",
     "PixelDiscrepancy",
     "PixelGrid",
+    "PixelResponse",
     "plane_power",
     "plane_unit",
     "Pointing",

@@ -276,6 +276,11 @@ linearly and zero outside its wavelength range. Both constructors are
 keyword-only. `quantum_efficiency(wavelength_nm)` returns an array with
 the same shape as the input, including for constant QE.
 
+All detector classes accept an optional `PixelResponse`. Its
+`subpixel_kernel(oversample)` supplies the diffusion weights for pixel integration.
+On the detector grid, `SelectedInstrument.detector_frame` applies per-pixel gain
+followed by inter-pixel coupling. Electronic offsets are read through `detector_offset`.
+
 ### The yield call
 
 `electrons` is the only place detector yield is applied: it integrates
