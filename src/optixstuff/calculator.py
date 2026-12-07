@@ -12,6 +12,8 @@ A record carries what its producer fills: ``jaxedith.rates`` fills ``thermal``
 from ``Instrument.warm_emission``, and the stray-light companions are zero.
 """
 
+from collections.abc import Mapping
+
 import equinox as eqx
 import jax.numpy as jnp
 from hwoutils.leaves import as_float_leaf, require_range
@@ -20,6 +22,7 @@ from jaxtyping import Array
 
 from optixstuff.detector import AbstractDetector
 from optixstuff.exposure import FramePlan
+from optixstuff.observatory import SelectedInstrument
 from optixstuff.rates import Rates
 
 
@@ -105,16 +108,19 @@ def _like(value, shape):
     )
 
 
-def _supported(rates, shape):
-    """Boolean support of the read broadcast to shape, or None when all True."""
-    return None if rates.supported is None else _like(rates.supported, shape)
-
-
-def _statistics(rates, detector, frame_time_s, post_processing):
-    """Return planet electrons/s, variance per live second and squared floor."""
+def _statistics(rates, hardware, frame_time_s, post_processing, conditions):
+    """Return the planet rate, variance rate, squared floor and support mask."""
+    selected = isinstance(hardware, SelectedInstrument)
+    detector = hardware.detector if selected else hardware
     if not detector.aperture_reducible:
         raise ValueError(f"{type(detector).__name__} is not aperture_reducible")
-    electrons = detector.electrons(rates) if rates.carrier == "photon" else rates
+    if conditions is not None and (not selected or rates.carrier != "photon"):
+        raise ValueError("conditions require photon rates and a selected instrument")
+    electrons = rates
+    if rates.carrier == "photon":
+        electrons = detector.electrons(rates)
+        if selected:
+            electrons = hardware.detector_frame(electrons, conditions=conditions)
     frame_time_s = jnp.asarray(frame_time_s)
     # An undefined cadence (NaN, infinite or not positive) gives NaN statistics,
     # so the target reads as unreachable instead of raising in the plan.
@@ -141,16 +147,21 @@ def _statistics(rates, detector, frame_time_s, post_processing):
     # m = 1 adds exactly zero, leaving the detector variance unchanged.
     factor = _per_band(post_processing.background_variance_factor, b.ndim)
     b = b + (factor - 1.0) * (b - planet_variance)
-    return _like(electrons.planet, b.shape), b, floor_sq
+    supported = rates.supported
+    if selected:
+        frame_valid = electrons.status == 0
+        supported = frame_valid if supported is None else supported & frame_valid
+    return _like(electrons.planet, b.shape), b, floor_sq, supported
 
 
 def snr(
     rates: Rates,
-    detector: AbstractDetector,
+    detector: AbstractDetector | SelectedInstrument,
     time_s: ArrayLike,
     *,
     frame_time_s: ArrayLike,
     post_processing: PostProcessing,
+    conditions: Mapping[str, ArrayLike] | None = None,
 ) -> Array:
     """Return S/N per band, shape (W,), after ``time_s`` live seconds.
 
@@ -172,38 +183,51 @@ def snr(
     may carry trailing batch axes after the band axis.
 
     Args:
-        rates: One aperture's Rates, in photon/s/nm (the detector applies its
-            yield) or electron/s.
-        detector: Detector supplying yield and count variance.
+        rates: Rates in photon/s/nm or electron/s. A pixel response requires
+            per-pixel photon rates and gives a result per detector pixel.
+        detector: Detector supplying yield and count variance, or a selected
+            instrument that also applies pixel records to photon inputs.
+            Electron inputs are already in the detector frame. A nonzero
+            status on the selected instrument's electron rates gives NaN S/N.
         time_s: Live seconds, scalar or shape (W,).
         frame_time_s: Seconds per frame, scalar or shape (W,); CIC and read noise
             accrue once per frame.
         post_processing: Residual fractions and background variance factor of the
             subtraction.
+        conditions: Exposure coordinates for pixel records on a selected
+            instrument, used with photon inputs.
 
     Returns:
         S/N per band, shape (W,), plus any trailing batch axes of the rates.
+
+    Raises:
+        ValueError: If conditions are supplied without both photon rates
+            and a selected instrument, or the detector cannot reduce apertures.
     """
-    p, b, floor_sq = _statistics(rates, detector, frame_time_s, post_processing)
+    p, b, floor_sq, supported = _statistics(
+        rates, detector, frame_time_s, post_processing, conditions
+    )
     time_s = _per_band(time_s, p.ndim)
     variance = b * time_s + floor_sq * time_s**2
     # Only an exact zero is replaced; a NaN variance propagates.
     result = p * time_s / jnp.sqrt(jnp.where(variance == 0, 1, variance))
-    supported = _supported(rates, result.shape)
     return (
         result
         if supported is None
-        else jnp.where(supported, result, result.dtype.type(jnp.nan))
+        else jnp.where(
+            _like(supported, result.shape), result, result.dtype.type(jnp.nan)
+        )
     )
 
 
 def exposure_time(
     rates: Rates,
-    detector: AbstractDetector,
+    detector: AbstractDetector | SelectedInstrument,
     target_snr: ArrayLike,
     *,
     frame_time_s: ArrayLike,
     post_processing: PostProcessing,
+    conditions: Mapping[str, ArrayLike] | None = None,
 ) -> ExposureTime:
     """Return the continuous live time reaching each band's target S/N.
 
@@ -218,19 +242,30 @@ def exposure_time(
     nonpositive target needs zero time, except on an unsupported read.
 
     Args:
-        rates: One aperture's Rates, in photon/s/nm (the detector applies its
-            yield) or electron/s.
-        detector: Detector supplying yield and count variance.
+        rates: Rates in photon/s/nm or electron/s. A pixel response requires
+            per-pixel photon rates and gives a result per detector pixel.
+        detector: Detector supplying yield and count variance, or a selected
+            instrument that also applies pixel records to photon inputs.
+            Electron inputs are already in the detector frame. A nonzero
+            status on the selected instrument's electron rates gives an invalid time.
         target_snr: Target S/N, scalar or shape (W,).
         frame_time_s: Seconds per frame, scalar or shape (W,); CIC and read noise
             accrue once per frame.
         post_processing: Residual fractions and background variance factor of the
             subtraction.
+        conditions: Exposure coordinates for pixel records on a selected
+            instrument, used with photon inputs.
 
     Returns:
         Live seconds per band and the mask of bands where the target is reachable.
+
+    Raises:
+        ValueError: If conditions are supplied without both photon rates
+            and a selected instrument, or the detector cannot reduce apertures.
     """
-    p, b, floor_sq = _statistics(rates, detector, frame_time_s, post_processing)
+    p, b, floor_sq, supported = _statistics(
+        rates, detector, frame_time_s, post_processing, conditions
+    )
     target_snr = _per_band(target_snr, p.ndim)
     denominator = p**2 - target_snr**2 * floor_sq
     # Feasibility compares rates, not a difference of squares, so a target
@@ -247,8 +282,8 @@ def exposure_time(
     valid = reachable | trivial
     zero, nan = time_s.dtype.type(0), time_s.dtype.type(jnp.nan)
     time_s = jnp.where(trivial, zero, jnp.where(reachable, time_s, nan))
-    supported = _supported(rates, time_s.shape)
     if supported is not None:
+        supported = _like(supported, time_s.shape)
         valid = valid & supported
         time_s = jnp.where(supported, time_s, nan)
     return ExposureTime(time_s, valid)
