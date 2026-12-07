@@ -28,11 +28,12 @@ def l2_norm(values: ArrayLike, axis: int | tuple[int, ...] | None = None) -> Arr
     """Euclidean norm that keeps range when the sum of squares would not.
 
     Where the peak magnitude along the reduced axes could overflow or underflow
-    once squared, the values are divided by that peak first and the norm is
-    scaled back. The derivative at a zero vector is zero, not NaN.
+    once squared, the values are scaled by the power of two nearest that peak
+    first and the norm is scaled back, both exactly. The derivative at a zero
+    vector is zero, not NaN.
 
     Args:
-        values: Real or complex values.
+        values: Floating or complex values; an integer array is not accepted.
         axis: Axis or axes to reduce; None reduces all of them.
 
     Returns:
@@ -44,11 +45,12 @@ def l2_norm(values: ArrayLike, axis: int | tuple[int, ...] | None = None) -> Arr
     min_peak = sqrt(limits.tiny)
     max_peak = sqrt(float(limits.max) / max(magnitude.size, 1))
     rescale = (peak < min_peak) | (peak >= max_peak)
-    scale = jax.lax.stop_gradient(
-        jnp.where(rescale & (peak > 0) & jnp.isfinite(peak), peak, 1)
-    )
-    squared = jnp.sum((magnitude / scale) ** 2, axis=axis)
-    return jnp.squeeze(scale, axis=axis) * _sqrt_at_zero(squared)
+    usable = rescale & (peak > 0) & jnp.isfinite(peak)
+    # Dividing by a peak near the largest float multiplies by a subnormal
+    # reciprocal, which the CPU flushes to zero; a power of two is exact.
+    exponent = jnp.where(usable, jnp.frexp(peak)[1], 0)
+    squared = jnp.sum(jnp.ldexp(magnitude, -exponent) ** 2, axis=axis)
+    return jnp.ldexp(_sqrt_at_zero(squared), jnp.squeeze(exponent, axis=axis))
 
 
 class LinearRemainder(eqx.Module):

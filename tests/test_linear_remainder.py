@@ -589,14 +589,15 @@ def test_l2_norm_keeps_range_at_extreme_magnitudes(precision):
     """Fails if the public norm squares before rescaling, overflowing or underflowing.
 
     Rows (3, 4) scaled by the largest and smallest normal powers of two that keep
-    the norm representable have the exact norm 5 times the scale: rescaling by
-    a power-of-two peak is exact. Two rounding operations allowed.
+    the norm representable have the exact norm 5 times the scale. The large row
+    has a peak whose reciprocal is subnormal, so dividing by the peak flushes
+    to zero. Two rounding operations allowed.
 
     Args:
         precision: Active floating-point test lane.
     """
     info = np.finfo(precision)
-    scales = np.array([2.0 ** (info.maxexp - 4), 2.0**info.minexp], dtype=precision)
+    scales = np.array([2.0 ** (info.maxexp - 3), 2.0**info.minexp], dtype=precision)
     values = jnp.asarray(scales[:, None] * np.array([3.0, 4.0], dtype=precision))
     _assert_ulps(l2_norm(values, axis=-1), jnp.asarray(5 * scales), 2)
     _assert_ulps(l2_norm(values[0]), jnp.asarray(5 * scales[0]), 2)
