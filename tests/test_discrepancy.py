@@ -236,7 +236,12 @@ def test_stacked_pixel_corrections(precision):
             *records, offset, other_offset, head=ox.GaussianDetector
         )
         assert pixels_only.image_reads() == plain
-    assert _selected(field).detector_frame(rates) is rates
+    framed = _selected(field).detector_frame(rates)
+    assert framed.frame == "detector"
+    for output, original in zip(
+        jax.tree.leaves(framed), jax.tree.leaves(rates), strict=True
+    ):
+        assert np.asarray(output).tobytes() == np.asarray(original).tobytes()
 
 
 @vv.case("detector-readout", "code-verification")
@@ -870,7 +875,7 @@ def test_status_word_plumbing(precision):
     assert integrated.floor()[0].status == 10
     assert _selected().detector.electrons(rates).status == 10
     existing = _rates(precision, status=10)
-    assert _selected().detector_frame(existing) is existing
+    assert _selected().detector_frame(existing).status == 10
 
 
 @vv.case("detector-readout", "code-verification")

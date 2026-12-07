@@ -109,7 +109,9 @@ class AbstractDetector(eqx.Module):
     """Photon conversion and the scoring law for one detector exposure.
 
     Geometry is static because resampling operators and the bound image use
-    that geometry. The law consumes band-integrated electron/s per pixel.
+    that geometry. The law consumes band-integrated electron/s per pixel. With a
+    ``pixel_response`` installed, the scores accept only detector-frame rates,
+    the output of ``SelectedInstrument.detector_frame``.
     Rate and electronic-offset tangents have the shape of the bound image.
 
     Attributes:
@@ -263,6 +265,19 @@ class AbstractDetector(eqx.Module):
             },
         )
 
+    def _require_frame(self, rates: Rates) -> None:
+        """Refuse electrons that skipped this detector's pixel response.
+
+        Raises:
+            ValueError: If a pixel response is installed and the rates are not
+                in the detector frame.
+        """
+        if self.pixel_response is not None and rates.frame != "detector":
+            raise ValueError(
+                f"{type(self).__name__} has a pixel_response, which raw electron "
+                "rates skipped: score the output of SelectedInstrument.detector_frame"
+            )
+
     def bind(
         self, data, plan, *, variance_source="model", zero_point=None, pedestal=None
     ) -> Observation:
@@ -344,6 +359,7 @@ class AbstractDetector(eqx.Module):
     def _scoring_inputs(self, observation, rates, offset):
         """Prepare finite inputs and per-pixel rate status for a bound exposure."""
         _check_electrons(rates)
+        self._require_frame(rates)
         require_float64("Detector log density")
         if rates.n_pix is not None or rates.variance is not None:
             raise ValueError("an observation requires per-pixel rates")
@@ -392,7 +408,13 @@ class AbstractDetector(eqx.Module):
         offset = jnp.where(valid, offset, 0.0)
         bad = below | ~jnp.isfinite(offset) | ~jnp.isfinite(observed)
         return (
-            Rates(rates.bands, "electron", planet=floored, status=rates.status),
+            Rates(
+                rates.bands,
+                "electron",
+                planet=floored,
+                status=rates.status,
+                frame=rates.frame,
+            ),
             jnp.where(bad, 0.0, observed),
             jnp.where(bad, 0.0, offset),
             _rate_status(bad),
@@ -435,7 +457,10 @@ class AbstractDetector(eqx.Module):
 
         Raises:
             NotImplementedError: If a joint-pixel subclass omits its own score.
+            ValueError: If a pixel response is installed and the rates are raw
+                electrons, not the output of ``SelectedInstrument.detector_frame``.
         """
+        self._require_frame(rates)
         total, status = self._joint_score(observation, rates, offset)
         return jnp.where(status == 0, total, -jnp.inf)
 
@@ -457,7 +482,10 @@ class AbstractDetector(eqx.Module):
 
         Raises:
             NotImplementedError: If the law couples pixels.
+            ValueError: If a pixel response is installed and the rates are raw
+                electrons.
         """
+        self._require_frame(rates)
         density, status = self._score_terms(observation, rates, offset)
         return jnp.where(
             observation.valid & ((status | rates.status) != 0), -jnp.inf, density
@@ -475,7 +503,12 @@ class AbstractDetector(eqx.Module):
 
         Returns:
             Int32 scalar, zero for a trial within the scoring domain.
+
+        Raises:
+            ValueError: If a pixel response is installed and the rates are raw
+                electrons.
         """
+        self._require_frame(rates)
         _, status = self._joint_score(observation, rates, offset)
         return status
 
@@ -857,6 +890,7 @@ class _FrameDetector(AbstractDetector):
                 "Fisher root here. Override fisher_root with the root of that law."
             )
         _check_electrons(rates)
+        self._require_frame(rates)
         require_float64("Detector Fisher information", self, rates, plan)
         return self.mean_and_variance(rates, plan)
 
@@ -867,6 +901,7 @@ class _FrameDetector(AbstractDetector):
             "electron",
             planet=_draw_rate(rates, offset),
             status=rates.status,
+            frame=rates.frame,
         )
 
 

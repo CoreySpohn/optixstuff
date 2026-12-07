@@ -26,7 +26,7 @@ from optixstuff.exposure import Exposure, FramePlan, Pointing
 from optixstuff.instrument import Instrument, WarmEmission, train_throughput
 from optixstuff.optical_elements import AbstractOpticalElement, check_element_names
 from optixstuff.pupil import AbstractPupil, check_pupil_matches_frame
-from optixstuff.rates import Rates, _component_shape
+from optixstuff.rates import Rates, _component_shape, _in_frame
 from optixstuff.speckle import AbstractSpeckleField
 from optixstuff.spectral import Band
 from optixstuff.status import INFEASIBLE_RATE, OUT_OF_CALIBRATION_DOMAIN, merge_status
@@ -559,7 +559,8 @@ class SelectedInstrument(eqx.Module):
                 coordinate in the installed pixel record domains.
 
         Returns:
-            Gain-scaled and coupled electron rates for each source.
+            Gain-scaled and coupled electron rates for each source, tagged as
+            the detector frame even when nothing is installed.
             The trial word merges mean and variance status, both kinds of
             pixel record domain, invalid gains, nonfinite variance and nonfinite or
             negative coupled values. Delivered variance receives the squared gain and
@@ -568,7 +569,7 @@ class SelectedInstrument(eqx.Module):
             coupling creates is not represented.
 
         Raises:
-            ValueError: If the input is not band-integrated electron rates, a
+            ValueError: If the input is not band-integrated raw electron rates, a
                 pixel record does not fit, required conditions are missing,
                 a response is applied to incompatible rate geometry, or an
                 offset is installed with a count-law detector.
@@ -584,6 +585,11 @@ class SelectedInstrument(eqx.Module):
                 "detector_frame requires band-integrated electron Rates; "
                 "the photon route must go through detector.electrons first"
             )
+        if electron_rates.frame == "detector":
+            raise ValueError(
+                "electron rates are already in the detector frame; "
+                "detector_frame applies the pixel records once"
+            )
         records = _pixel_records(self.instrument)
         detector = self.detector
         response = detector.pixel_response
@@ -595,7 +601,7 @@ class SelectedInstrument(eqx.Module):
                     "no detector response records are installed yet"
                 )
             if variance is None and kernel is None:
-                return electron_rates
+                return _in_frame(electron_rates, "detector")
         elif conditions is not None and not isinstance(conditions, Mapping):
             raise ValueError("conditions must be a coordinate mapping")
 
@@ -630,7 +636,8 @@ class SelectedInstrument(eqx.Module):
                 gain = placed if gain is None else gain * placed
 
         if gain is None and kernel is None:
-            return eqx.tree_at(lambda rates: rates.status, electron_rates, status)
+            result = eqx.tree_at(lambda rates: rates.status, electron_rates, status)
+            return _in_frame(result, "detector")
         if gain is not None:
             usable = jnp.all(jnp.isfinite(gain) & (gain > 0))
             status = merge_status(status, jnp.where(usable, 0, INFEASIBLE_RATE))
@@ -644,7 +651,8 @@ class SelectedInstrument(eqx.Module):
             status = merge_status(status, word)
         if kernel is not None:
             result = _couple_support(result, shape, kernel)
-        return eqx.tree_at(lambda rates: rates.status, result, status)
+        result = eqx.tree_at(lambda rates: rates.status, result, status)
+        return _in_frame(result, "detector")
 
     def detector_offset(
         self, *, conditions: Mapping[str, ArrayLike] | None = None

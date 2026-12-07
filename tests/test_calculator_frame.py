@@ -65,7 +65,8 @@ def test_response_changes_photon_snr_and_exposure_time(precision):
     """Compare each pixel with Poisson counts under a known gain and pedestal.
 
     Four rounding operations cover integration, square root and division.
-    Reusing calibrated electron rates must give the same S/N byte for byte.
+    Reusing calibrated electron rates must give the same S/N byte for byte,
+    and raw electrons, which skip the installed records, are refused.
 
     Args:
         precision: Active floating-point dtype.
@@ -90,7 +91,12 @@ def test_response_changes_photon_snr_and_exposure_time(precision):
         solved.time_s, 4 / expected_rates, rtol=ulps(4, 1.0), atol=0
     )
 
-    electrons = selected.detector_frame(selected.detector.electrons(photons))
+    raw = selected.detector.electrons(photons)
+    for solve in (ox.snr, ox.exposure_time):
+        with pytest.raises(ValueError, match="detector_frame"):
+            solve(raw, selected, 1.0, **kwargs)
+    electrons = selected.detector_frame(raw)
+    assert electrons.frame == "detector"
     assert ox.snr(electrons, selected, 1.0, **kwargs).tobytes() == snr.tobytes()
 
 
@@ -180,6 +186,7 @@ def test_calculator_carries_pixel_response_coupling(precision):
 
     A planet-only photon image on a Poisson-limited head gives S/N equal to the
     square root of the coupled rate times the live time, per detector pixel.
+    Fails if electrons that skipped the coupling reach the S/N.
 
     Args:
         precision: Active floating-point dtype.
@@ -213,7 +220,10 @@ def test_calculator_carries_pixel_response_coupling(precision):
             coupled += taps[i, j] * window
     snr = ox.snr(photons, selected, 1.0, **kwargs)
     np.testing.assert_allclose(snr, np.sqrt(coupled)[None], rtol=ulps(8, 1.0), atol=0)
-    bare = ox.snr(photons, detector, 1.0, **kwargs)
-    assert not np.allclose(snr, bare)
-    electrons = selected.detector_frame(detector.electrons(photons))
+    # A bare detector cannot couple its pixels, and raw electrons skipped it.
+    raw = detector.electrons(photons)
+    for rates, hardware in ((photons, detector), (raw, detector), (raw, selected)):
+        with pytest.raises(ValueError, match="detector_frame"):
+            ox.snr(rates, hardware, 1.0, **kwargs)
+    electrons = selected.detector_frame(raw)
     assert ox.snr(electrons, selected, 1.0, **kwargs).tobytes() == snr.tobytes()

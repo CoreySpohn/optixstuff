@@ -22,6 +22,7 @@ _COMPONENTS = (
     "field_sources",
 )
 _CARRIERS = ("photon", "electron")
+_FRAMES = ("raw", "detector")
 
 
 def _strong_rate(value, dtype):
@@ -35,10 +36,16 @@ def _strong_rate(value, dtype):
 class Rates(eqx.Module):
     """Rates of the additive sources, with their carrier and sampling tagged.
 
-    Three things tell records apart, and all three are read off the record:
+    Four things tell records apart, and all four are read off the record:
 
     - ``carrier`` (static) is ``"photon"`` before detector yield and
       ``"electron"`` after it.
+    - ``frame`` (static) is ``"detector"`` for band-integrated electrons that
+      ``SelectedInstrument.detector_frame`` has passed through the installed
+      pixel records and pixel response, and ``"raw"`` for every other record,
+      including the output of ``AbstractDetector.electrons``. The calculator and
+      the detector scores refuse raw electrons when a pixel record or a pixel
+      response is installed, which they would otherwise skip.
     - ``quadrature`` is set for spectral integrands, per nm at its nodes, with
       fields shaped ``(W, Q, *spatial)``. It is None once the bands are
       integrated, and the fields are then shaped ``(W, *spatial)``.
@@ -97,6 +104,7 @@ class Rates(eqx.Module):
         static_supported: Boolean flag of the same shape for every product but
             the speckle field, or None when the record does not distinguish.
         status: Int32 scalar with upstream trial status bits.
+        frame: ``"detector"`` once the detector frame is applied, else ``"raw"``.
 
     Every operation that builds a Rates from Rates carries the bitwise or of
     their status words, the nested ``variance`` record included; the
@@ -124,6 +132,7 @@ class Rates(eqx.Module):
     supported: Array | None
     static_supported: Array | None
     status: Array
+    frame: Literal["raw", "detector"] = eqx.field(static=True)
 
     def __init__(
         self,
@@ -141,6 +150,7 @@ class Rates(eqx.Module):
         supported: ArrayLike | None = None,
         static_supported: ArrayLike | None = None,
         status: ArrayLike = 0,
+        frame: Literal["raw", "detector"] = "raw",
     ):
         """Store rates sampled on a Quadrature (per nm) or integrated over bands.
 
@@ -167,6 +177,8 @@ class Rates(eqx.Module):
             static_supported: Boolean flag, False where the products other than the
                 speckle field do not cover the read; None means not distinguished.
             status: Upstream int32 status word for this trial.
+            frame: ``"detector"`` for band-integrated electrons that went through
+                ``SelectedInstrument.detector_frame``; ``"raw"`` otherwise.
         """
         if isinstance(sampling, Quadrature):
             self.quadrature = sampling
@@ -175,6 +187,7 @@ class Rates(eqx.Module):
             self.quadrature = None
             self.bands = tuple(sampling)
         self.carrier = carrier
+        self.frame = frame
         components = tuple(
             jnp.asarray(value) if isinstance(value, (tuple, list)) else value
             for value in (
@@ -218,6 +231,12 @@ class Rates(eqx.Module):
         """Require a known carrier, aligned components and a like variance."""
         if self.carrier not in _CARRIERS:
             raise ValueError(f"carrier must be one of {_CARRIERS}")
+        if self.frame not in _FRAMES:
+            raise ValueError(f"frame must be one of {_FRAMES}")
+        if self.frame == "detector" and (self.carrier != "electron" or self.spectral):
+            raise ValueError(
+                "only band-integrated electron rates can be in the detector frame"
+            )
         if self.quadrature is not None and self.quadrature.bands != self.bands:
             raise ValueError("bands must be the quadrature's bands")
         _component_shape(self)
@@ -238,6 +257,8 @@ class Rates(eqx.Module):
                 raise ValueError("mean and variance rates must have the same unit")
             if other.variance is not None:
                 raise ValueError("variance rates cannot carry their own variance")
+            if other.frame != self.frame:
+                raise ValueError("mean and variance rates must share their frame")
 
     def _check_flags(self):
         """Require ``supported`` to imply ``static_supported`` on concrete flags."""
@@ -302,8 +323,8 @@ class Rates(eqx.Module):
 
         Dimensional weights are in nm, so photon/s/nm becomes photon/s.
         Scalar absent terms broadcast to the shape shared by the sources.
-        The carrier, ``n_pix`` and both support flags are kept; ``variance`` is
-        integrated too.
+        The carrier, frame, ``n_pix`` and both support flags are kept;
+        ``variance`` is integrated too.
 
         Returns:
             Band-integrated Rates of the same carrier.
@@ -324,6 +345,7 @@ class Rates(eqx.Module):
             supported=self.supported,
             static_supported=self.static_supported,
             status=self.status,
+            frame=self.frame,
             **{
                 name: quadrature.integrate(jnp.broadcast_to(getattr(self, name), shape))
                 for name in _COMPONENTS
@@ -335,7 +357,7 @@ class Rates(eqx.Module):
 
         The total is clipped at zero as ``floor_rate`` does, against the frame
         peak of the summed absolute component rates over the spatial axes of
-        each band. The result keeps the sampling, carrier, ``n_pix`` and
+        each band. The result keeps the sampling, carrier, frame, ``n_pix`` and
         support flags. The floored total is a single rate, so it sits in
         ``planet`` and the other sources are absent.
 
@@ -361,6 +383,7 @@ class Rates(eqx.Module):
             supported=self.supported,
             static_supported=self.static_supported,
             status=self.status,
+            frame=self.frame,
         )
         return floored, bad
 
@@ -390,6 +413,32 @@ class Rates(eqx.Module):
             dtype = empty.quadrature.weights_nm.dtype
         zero = jnp.zeros((*empty._leading_shape, *spatial_shape), dtype=dtype)
         return cls(sampling, carrier, **dict.fromkeys(_COMPONENTS, zero))
+
+
+def _in_frame(rates: Rates, frame: Literal["raw", "detector"]) -> Rates:
+    """Rebuild a record and its variance record with a new frame tag.
+
+    The tag is static, so it cannot be replaced as a leaf; the values pass
+    through the constructor unchanged.
+
+    Args:
+        rates: Record to retag.
+        frame: The new frame.
+
+    Returns:
+        The same values under the new tag.
+    """
+    return Rates(
+        rates.quadrature if rates.spectral else rates.bands,
+        rates.carrier,
+        n_pix=rates.n_pix,
+        variance=None if rates.variance is None else _in_frame(rates.variance, frame),
+        supported=rates.supported,
+        static_supported=rates.static_supported,
+        status=rates.status,
+        frame=frame,
+        **{name: getattr(rates, name) for name in _COMPONENTS},
+    )
 
 
 def _component_shape(rates: Rates) -> tuple[int, ...]:

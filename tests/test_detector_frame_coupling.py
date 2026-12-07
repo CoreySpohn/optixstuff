@@ -7,6 +7,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from test_detector_head_support import bound, make_detector
+from test_detector_head_support import rates as pixel_rates
 from test_discrepancy import _assert_ulps, _indexed_record, _selected
 
 import optixstuff as ox
@@ -136,8 +138,9 @@ def test_default_frame(precision, nested):
             shape=SHAPE, head=partial(ox.GaussianDetector, pixel_response=response)
         )
         actual = view.detector_frame(rates)
-        if not nested:
-            assert actual is expected is rates
+        assert actual.frame == expected.frame == "detector"
+        with pytest.raises(ValueError, match="already"):
+            view.detector_frame(actual)
         assert actual.status == rates.status
         for output, default, original in zip(
             jax.tree.leaves(actual),
@@ -300,3 +303,40 @@ def test_gain_frame_has_explicit_band_axis(precision):
     with jax.numpy_rank_promotion("raise"):
         result = _view(None, record).detector_frame(rates)
     _assert_ulps(result.thermal, 1.25 * rates.thermal, precision)
+
+
+@pytest.mark.float64_only(reason="detector scores are float64")
+@pytest.mark.parametrize("head", [ox.IdealDetector, ox.GaussianDetector])
+def test_scores_refuse_raw_electrons_with_a_pixel_response(head):
+    """Fails if a detector with a pixel response scores electrons that skipped it.
+
+    Raw electrons raise in every scoring entry point. The same values tagged as
+    detector-frame electrons score, as raw electrons do with no response.
+
+    Args:
+        head: Count-law and continuous-law detector classes.
+    """
+    plan = ox.FramePlan(1.0, 2)
+    values = [[[1.5, 0.5], [2.0, 1.0]]]
+    plain = make_detector(head, shape=(2, 2))
+    coupled = make_detector(
+        head, shape=(2, 2), pixel_response=ox.PixelResponse(ipc_kernel=TAPS)
+    )
+    raw, framed = pixel_rates(values), pixel_rates(values, frame="detector")
+    observation = bound(coupled, [[[2.0, 1.0], [3.0, 0.0]]], plan)
+    scores = [
+        lambda d, r: d.log_prob(observation, r),
+        lambda d, r: d.pixel_log_prob(observation, r),
+        lambda d, r: d.status(observation, r),
+        lambda d, r: d.information(observation, r),
+        lambda d, r: d.fisher_root(r, plan),
+    ]
+    if head is ox.GaussianDetector:
+        residual = jnp.zeros((1, 2, 2))
+        scores.append(lambda d, r: d.whiten(observation, residual, r))
+    for score in scores:
+        with pytest.raises(ValueError, match="detector_frame"):
+            score(coupled, raw)
+        score(coupled, framed)
+        score(plain, raw)
+    assert coupled.log_prob(observation, framed) == plain.log_prob(observation, raw)

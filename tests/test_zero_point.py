@@ -610,8 +610,9 @@ def test_second_header_scales_the_pixel_prediction(precision):
 def test_detector_frame_accepts_only_integrated_electrons(precision):
     """Fails if the frame alters electron rates or accepts unsupported inputs.
 
-    The valid record passes through by identity. Photon carriers, spectral
-    electron rates and supplied conditions are rejected by type of error.
+    The valid record passes through with its values unchanged, tagged as the
+    detector frame. Photon carriers, spectral electron rates and supplied
+    conditions are rejected by type of error.
 
     Args:
         precision: Active floating-point dtype.
@@ -621,7 +622,9 @@ def test_detector_frame_accepts_only_integrated_electrons(precision):
     quad = Quadrature((BAND,), nodes[None, :], weights[None, :])
     pixels = jnp.array([[[2.0, 3.0]]], dtype=precision)
     electrons = ox.Rates((BAND,), "electron", planet=pixels)
-    assert selected.detector_frame(electrons) is electrons
+    framed = selected.detector_frame(electrons)
+    assert framed.frame == "detector"
+    assert framed.planet.tobytes() == electrons.planet.tobytes()
     with pytest.raises(ValueError, match=r"detector\.electrons"):
         selected.detector_frame(ox.Rates((BAND,), "photon", planet=pixels))
     spectral = ox.Rates(quad, "electron", planet=jnp.repeat(pixels[:, None], 3, axis=1))

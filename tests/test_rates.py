@@ -221,3 +221,26 @@ def test_batch_shape_reads_a_vmapped_record():
 
     assert build(jnp.ones((1, 2))).batch_shape == ()
     assert jax.vmap(build)(jnp.ones((3, 1, 2))).batch_shape == (3,)
+
+
+def test_frame_tag_defaults_raw_and_survives_reductions():
+    """Fails if the frame tag defaults to the detector frame, is lost, or is mixed.
+
+    Only band-integrated electrons can be in the detector frame, a variance
+    record shares its mean's frame, and a floored record keeps its frame.
+    """
+    bands = (Band(500, 600),)
+    planet = jnp.ones((1, 2))
+    raw = ox.Rates(bands, "electron", planet=planet)
+    framed = ox.Rates(bands, "electron", planet=planet, frame="detector")
+    assert raw.frame == "raw"
+    assert framed.floor()[0].frame == "detector"
+    q = Quadrature.build(bands, order=1)
+    for build in (
+        lambda: ox.Rates(bands, "electron", frame="calibrated"),
+        lambda: ox.Rates(bands, "photon", frame="detector"),
+        lambda: ox.Rates(q, "electron", frame="detector"),
+        lambda: ox.Rates(bands, "electron", planet=planet, variance=framed),
+    ):
+        with pytest.raises(ValueError, match="frame"):
+            build()

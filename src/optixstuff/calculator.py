@@ -22,7 +22,7 @@ from jaxtyping import Array
 
 from optixstuff.detector import AbstractDetector
 from optixstuff.exposure import FramePlan
-from optixstuff.observatory import SelectedInstrument
+from optixstuff.observatory import SelectedInstrument, _pixel_records
 from optixstuff.rates import Rates
 from optixstuff.status import merge_status
 
@@ -122,6 +122,15 @@ def _statistics(rates, hardware, frame_time_s, post_processing, conditions):
         electrons = detector.electrons(rates)
         if selected:
             electrons = hardware.detector_frame(electrons, conditions=conditions)
+    installed = detector.pixel_response is not None or (
+        selected and _pixel_records(hardware.instrument)
+    )
+    if installed and electrons.frame != "detector":
+        raise ValueError(
+            "raw electron rates skip the installed pixel records or pixel response: "
+            "give photon rates with a SelectedInstrument, or the electrons from "
+            "SelectedInstrument.detector_frame"
+        )
     frame_time_s = jnp.asarray(frame_time_s)
     # An undefined cadence (NaN, infinite or not positive) gives NaN statistics,
     # so the target reads as unreachable instead of raising in the plan.
@@ -191,7 +200,8 @@ def snr(
             per-pixel photon rates and gives a result per detector pixel.
         detector: Detector supplying yield and count variance, or a selected
             instrument that also applies pixel records to photon inputs.
-            Electron inputs are already in the detector frame. A nonzero
+            Electron inputs with pixel records or a pixel response installed
+            must be in the detector frame. A nonzero
             status on the selected instrument's electron rates gives NaN S/N.
         time_s: Live seconds, scalar or shape (W,).
         frame_time_s: Seconds per frame, scalar or shape (W,); CIC and read noise
@@ -206,7 +216,9 @@ def snr(
 
     Raises:
         ValueError: If conditions are supplied without both photon rates
-            and a selected instrument, or the detector cannot reduce apertures.
+            and a selected instrument, the detector cannot reduce apertures, or
+            pixel records or a pixel response are installed and the electrons
+            that reach the statistics are raw.
     """
     p, b, floor_sq, supported = _statistics(
         rates, detector, frame_time_s, post_processing, conditions
@@ -250,7 +262,8 @@ def exposure_time(
             per-pixel photon rates and gives a result per detector pixel.
         detector: Detector supplying yield and count variance, or a selected
             instrument that also applies pixel records to photon inputs.
-            Electron inputs are already in the detector frame. A nonzero
+            Electron inputs with pixel records or a pixel response installed
+            must be in the detector frame. A nonzero
             status on the selected instrument's electron rates gives an invalid time.
         target_snr: Target S/N, scalar or shape (W,).
         frame_time_s: Seconds per frame, scalar or shape (W,); CIC and read noise
@@ -265,7 +278,9 @@ def exposure_time(
 
     Raises:
         ValueError: If conditions are supplied without both photon rates
-            and a selected instrument, or the detector cannot reduce apertures.
+            and a selected instrument, the detector cannot reduce apertures, or
+            pixel records or a pixel response are installed and the electrons
+            that reach the statistics are raw.
     """
     p, b, floor_sq, supported = _statistics(
         rates, detector, frame_time_s, post_processing, conditions

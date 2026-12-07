@@ -288,6 +288,13 @@ neighbouring pixels is not represented, and the heads score pixels as independen
 Because both leaves of `PixelResponse` are fit leaves, a fit that frees one cannot
 use an expected-information stage.
 
+A `Rates` record carries a static `frame` tag: `"detector"` once `detector_frame`
+has applied the installed pixel records and response, `"raw"` for everything
+else, including the output of `electrons`. When a pixel record or a pixel response
+is installed, `snr`, `exposure_time` and the detector scores refuse raw electrons,
+which would otherwise skip them, and `detector_frame` refuses rates already in the
+detector frame. With nothing installed, raw electrons pass as before.
+
 ### The yield call
 
 `electrons` is the only place detector yield is applied: it integrates
