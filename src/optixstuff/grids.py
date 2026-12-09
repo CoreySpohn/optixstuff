@@ -345,6 +345,40 @@ class PixelGrid:
         rows, columns = jnp.indices(self.shape, dtype=dtype)
         return self.pixel_to_unit(columns, rows)
 
+    def refined(self, factor: int, margin: int = 0) -> "PixelGrid":
+        """Return this grid padded by a native margin and refined by an integer.
+
+        Each native pixel becomes ``factor`` by ``factor`` sub-pixels. The
+        basis is divided by ``factor``. The native pixel centre ``c`` sits at
+        ``c + margin`` once ``margin`` native pixels are added on every side,
+        and at ``factor * (c + margin + 0.5) - 0.5`` in sub-pixel coordinates,
+        so every native pixel keeps its footprint and the optical axis keeps
+        its physical position.
+
+        Args:
+            factor: Positive integer refinement per axis.
+            margin: Nonnegative number of native pixels added on every side.
+
+        Returns:
+            The padded, refined grid in the same unit, frame and orientation.
+
+        Raises:
+            ValueError: If ``factor`` is not positive or ``margin`` is negative.
+        """
+        factor, margin = index(factor), index(margin)
+        if factor < 1 or margin < 0:
+            raise ValueError("factor must be positive and margin nonnegative")
+        ny, nx = self.shape
+        return PixelGrid(
+            (factor * (ny + 2 * margin), factor * (nx + 2 * margin)),
+            factor * (self.center_x + margin + 0.5) - 0.5,
+            factor * (self.center_y + margin + 0.5) - 0.5,
+            tuple(tuple(value / factor for value in row) for row in self.basis),
+            self.unit,
+            self.frame,
+            self.orientation,
+        )
+
     def corners(self) -> np.ndarray:
         """Return the four outer (x, y) corners, starting at pixel (-0.5, -0.5).
 
