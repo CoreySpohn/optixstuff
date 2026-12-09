@@ -730,7 +730,7 @@ def _draw_rate(rates, offset, dtype=None):
     return rate if offset is None else _broadcast_offset(rate, offset)[0]
 
 
-class _FrameDetector(AbstractDetector):
+class AbstractFrameDetector(AbstractDetector):
     """Shared frame timing, QE and compound-count moments.
 
     Attributes:
@@ -1007,7 +1007,7 @@ class _FrameDetector(AbstractDetector):
         )
 
 
-class _PoissonDetector(_FrameDetector):
+class AbstractPoissonDetector(AbstractFrameDetector):
     """Poisson count law shared by ideal and dark-current detectors.
 
     Attributes:
@@ -1142,7 +1142,7 @@ def _gaussian_log_density_jvp(model_variance, primals, tangents):
     return term, mean_slope * (d_mean - d_observed) + variance_slope * d_variance
 
 
-class _GaussianDetector(_FrameDetector):
+class AbstractGaussianDetector(AbstractFrameDetector):
     """Independent Gaussian scoring shared by modeled and delivered laws.
 
     Attributes:
@@ -1288,7 +1288,7 @@ class _GaussianDetector(_FrameDetector):
 
 
 @final
-class IdealDetector(_PoissonDetector):
+class IdealDetector(AbstractPoissonDetector):
     """QE-one detector with no dark, CIC, read, or excess noise."""
 
     def __init__(
@@ -1390,7 +1390,7 @@ class IdealDetector(_PoissonDetector):
         )
 
 
-class Detector(_GaussianDetector):
+class Detector(AbstractGaussianDetector):
     """Analog Poisson, gamma gain and Gaussian read noise.
 
     The Gaussian score matches the analog draw's first two moments. At
@@ -1520,7 +1520,7 @@ class Detector(_GaussianDetector):
 
 
 @final
-class PoissonDetector(_PoissonDetector):
+class PoissonDetector(AbstractPoissonDetector):
     """Poisson electron counts with independent dark current and CIC."""
 
     def draw(
@@ -1546,7 +1546,7 @@ class PoissonDetector(_PoissonDetector):
 
 
 @final
-class GaussianDetector(_GaussianDetector):
+class GaussianDetector(AbstractGaussianDetector):
     """Independent Gaussian draw with the analog detector's count moments.
 
     Empirical variance of the rate score divided by model information, from
@@ -1589,7 +1589,7 @@ class GaussianDetector(_GaussianDetector):
 
 
 @final
-class DeliveredVarianceDetector(_GaussianDetector):
+class DeliveredVarianceDetector(AbstractGaussianDetector):
     """Independent Gaussian conditional on a supplied variance plane.
 
     Conditioning treats the variance as fixed. This is an approximation
@@ -1715,7 +1715,7 @@ class DeliveredVarianceDetector(_GaussianDetector):
 
 
 @final
-class EMCCDDetector(_FrameDetector):
+class EMCCDDetector(AbstractFrameDetector):
     """Count frames whose amplified charge plus read noise exceeds a threshold.
 
     Frames are independent with identical illumination. Rates must be constant

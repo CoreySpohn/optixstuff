@@ -25,6 +25,9 @@ from optixstuff.data import (
 )
 from optixstuff.detector import (
     AbstractDetector,
+    AbstractFrameDetector,
+    AbstractGaussianDetector,
+    AbstractPoissonDetector,
     DeliveredVarianceDetector,
     Detector,
     EMCCDDetector,
@@ -152,6 +155,9 @@ __all__ = [  # noqa: RUF022
     "PLANE_QUANTITIES",
     "AbstractCoronagraph",
     "AbstractDetector",
+    "AbstractFrameDetector",
+    "AbstractGaussianDetector",
+    "AbstractPoissonDetector",
     "AbstractBasis",
     "AbstractDiscrepancy",
     "AbstractDisperser",
