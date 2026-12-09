@@ -1,6 +1,7 @@
 """One photon-to-electron contract for detector statistics and sampling."""
 
 import abc
+from dataclasses import replace
 from functools import partial
 from math import isfinite
 from typing import ClassVar, Literal, final
@@ -19,7 +20,12 @@ from jaxtyping import Array
 from optixstuff._emccd import _subnormal, binomial_log_mass, count_logs
 from optixstuff._offset import as_offset_mas_leaf
 from optixstuff.exposure import FramePlan
-from optixstuff.grids import PixelGrid
+from optixstuff.grids import (
+    Image,
+    PixelGrid,
+    footprint_overlap,
+    integrate_footprints,
+)
 from optixstuff.information import AbstractInformation, _DiagonalInformation
 from optixstuff.observation import Observation, _bind
 from optixstuff.pixel_response import PixelResponse
@@ -134,6 +140,10 @@ class AbstractDetector(eqx.Module):
         has_factor: Whether the information operator exposes a factor.
         count_law: Whether the observable lives on a lattice of counts, which
             has no free offset.
+        correlated: Whether the pixels of a draw are correlated (inter-pixel
+            coupling), so that the scores, which use the marginal variance of
+            each pixel, omit the neighbour covariance. A subclass whose
+            coupling is optional makes this a property.
     """
 
     pixel_scale_arcsec: float = eqx.field(static=True, converter=float)
@@ -155,6 +165,7 @@ class AbstractDetector(eqx.Module):
     has_information: ClassVar[bool] = False
     has_factor: ClassVar[bool] = False
     count_law: ClassVar[bool] = False
+    correlated: ClassVar[bool] = False
 
     def __init_subclass__(cls, **kwargs):
         """Require a class that defines the score to declare its information.
@@ -220,6 +231,87 @@ class AbstractDetector(eqx.Module):
         Returns:
             Wavelengths in nm where the quantum efficiency has a kink or a jump.
         """
+
+    def collect(self, image: Image, grid: PixelGrid) -> Image:
+        """Integrate a continuous irradiance over the pixels of ``grid``.
+
+        This is the optical pixel integration and nothing else: no flat, no
+        coupling, no time (see ``charge_rate`` and the detector statistics).
+        The default is an ideal pixel, the exact overlap of every source cell
+        with every target pixel, which treats each source cell as uniform.
+        A subclass with a spatial response overrides it.
+
+        An image already tagged ``footprint="box"`` is a true cell integral. On
+        ``grid`` it passes through unchanged; on any other grid it is refused,
+        because its pixel box cannot be re-integrated.
+
+        Args:
+            image: Integral or density image of any leading axes, in a frame
+                common with ``grid``. An intensive image is refused.
+            grid: Native target pixel grid, in a fit the crop of the exposure.
+
+        Returns:
+            Integral image on exactly ``grid``, tagged ``footprint="box"``.
+
+        Raises:
+            ValueError: If the image is intensive, or a box image is on another
+                grid.
+        """
+        if image.measure.kind == "intensive":
+            raise ValueError("an intensive image has no pixel integral to collect")
+        if image.footprint == "box":
+            if image.grid != grid:
+                raise ValueError(
+                    "an image tagged footprint='box' is already a cell integral on "
+                    "its own grid and cannot be collected onto another"
+                )
+            return image
+        dtype = jnp.result_type(image.data, 1.0)
+        collected = integrate_footprints(
+            image, footprint_overlap(image.grid, grid, dtype=dtype)
+        )
+        return replace(collected, footprint="box")
+
+    def charge_rate(self, image: Image) -> Image:
+        """Return the charge rate the pixels hold for a collected mean rate.
+
+        The identity for a detector with no flat and no inter-pixel coupling.
+        A detector with either applies them to the expected photocharge here,
+        so the mean it reports equals the mean of ``mean_and_variance`` without
+        dark current and clock-induced charge.
+
+        Args:
+            image: Collected integral image on the native pixel grid.
+
+        Returns:
+            Integral image of the charge rate on the same grid.
+        """
+        return image
+
+    def electrons_to_dn(self, electrons: ArrayLike) -> Array:
+        """Convert integrated electrons to data counts; the identity here.
+
+        Acts on integrated counts only. A rate converts through
+        ``ZeroPoint.to_data``, and a variance by the square of the conversion.
+
+        Args:
+            electrons: Integrated electrons.
+
+        Returns:
+            Counts in the detector's data unit.
+        """
+        return jnp.asarray(electrons)
+
+    def dn_to_electrons(self, counts: ArrayLike) -> Array:
+        """Convert integrated data counts to electrons; the identity here.
+
+        Args:
+            counts: Integrated counts in the detector's data unit.
+
+        Returns:
+            Integrated electrons.
+        """
+        return jnp.asarray(counts)
 
     def electrons(self, rates: Rates) -> Rates:
         """Integrate survival * QE * photon/s/nm into electron/s per field.

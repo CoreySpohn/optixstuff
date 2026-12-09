@@ -62,6 +62,7 @@ from optixstuff.grids import (
     PixelGrid,
     plane_power,
     plane_unit,
+    require_band_limit,
 )
 from optixstuff.information import AbstractInformation
 from optixstuff.instrument import Instrument, WarmEmission
@@ -263,6 +264,7 @@ __all__ = [  # noqa: RUF022
     "per_pixel_rate",
     "performance_curves",
     "quadrature_facts",
+    "require_band_limit",
     "require_selected",
     "require_tiling",
     "save_psflet_pack",

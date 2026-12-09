@@ -9,7 +9,7 @@ import functools
 import math
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import MISSING, dataclass, field, fields, replace
 from operator import index
 from typing import NamedTuple
 
@@ -379,6 +379,24 @@ class PixelGrid:
             self.orientation,
         )
 
+    def padded(self, margin: int) -> "PixelGrid":
+        """Return this grid with ``margin`` native pixels added on every side.
+
+        The pixel size, the unit, the frame and the physical position of every
+        existing pixel are unchanged. The host helper behind the contract that
+        a fine grid refines the target grid plus a margin.
+
+        Args:
+            margin: Nonnegative number of native pixels added on every side.
+
+        Returns:
+            The padded grid; this grid when ``margin`` is zero.
+
+        Raises:
+            ValueError: If ``margin`` is negative.
+        """
+        return self.refined(1, margin)
+
     def corners(self) -> np.ndarray:
         """Return the four outer (x, y) corners, starting at pixel (-0.5, -0.5).
 
@@ -642,7 +660,12 @@ class GridArray:
             The rebuilt container.
         """
         result = object.__new__(cls)
-        for attribute, value in zip(fields(cls), (arrays[0], *metadata), strict=True):
+        values = (arrays[0], *metadata)
+        # Fields added after a metadata tuple was written take their defaults.
+        defaults = tuple(attribute.default for attribute in fields(cls)[len(values) :])
+        if any(value is MISSING for value in defaults):
+            raise ValueError("metadata does not cover every field without a default")
+        for attribute, value in zip(fields(cls), (*values, *defaults), strict=True):
             object.__setattr__(result, attribute.name, value)
         return result
 
@@ -776,11 +799,24 @@ class Image(GridArray):
             denominator.
         reconstruction: Interpolation, ``"nearest"``, ``"linear"``, ``"cubic"``,
             ``"cubic_spline"`` or ``"band_limited"``.
+        footprint: ``"box"`` when the values are true cell integrals of a
+            continuous field, so the pixel box is already in them, else None.
+            A detector must not integrate such an image over its pixels again.
+            Only an integral measure can carry it.
+        cutoff_cycles_per_sample: Highest spatial frequency of a
+            ``"band_limited"`` image as ``(x, y)`` cycles per sample of its own
+            grid, set by the producer from the pupil extent, the shortest
+            wavelength and the grid basis; None when not declared. The tag
+            describes this grid and is dropped by every resampling.
     """
 
     measure: Measure
     quantity: str
     reconstruction: str = "linear"
+    footprint: str | None = field(default=None, kw_only=True)
+    cutoff_cycles_per_sample: tuple[float, float] | None = field(
+        default=None, kw_only=True
+    )
 
     def __post_init__(self):
         """Validate array geometry and the interpretation of image values."""
@@ -790,6 +826,21 @@ class Image(GridArray):
         if self.measure.kind == "density":
             self.grid.cell_area(self.measure.area)
         _validate_reconstruction(self.reconstruction)
+        if self.footprint not in (None, "box"):
+            raise ValueError("footprint must be None or 'box'")
+        if self.footprint == "box" and self.measure.kind != "integral":
+            raise ValueError("only an integral image can carry the box footprint")
+        if self.cutoff_cycles_per_sample is not None:
+            cutoff = tuple(float(value) for value in self.cutoff_cycles_per_sample)
+            if len(cutoff) != 2 or not all(
+                math.isfinite(value) and value > 0 for value in cutoff
+            ):
+                raise ValueError(
+                    "cutoff_cycles_per_sample must be a finite positive (x, y) pair"
+                )
+            if self.reconstruction != "band_limited":
+                raise ValueError("only a band_limited image has a cutoff")
+            object.__setattr__(self, "cutoff_cycles_per_sample", cutoff)
         if not isinstance(self.quantity, str) or not self.quantity.strip():
             raise ValueError("quantity must be a nonempty unit string")
         if re.search(r"/\s*sr\b|\bsr\s*(?:\^|\*\*)?\{?-1\b", self.quantity):
@@ -843,8 +894,48 @@ class Image(GridArray):
             measure,
             self.quantity,
             self.reconstruction,
+            self.footprint if measure.kind == "integral" else None,
+            self.cutoff_cycles_per_sample,
         )
         return Image.tree_unflatten(metadata, (data,))
+
+
+def require_band_limit(image: Image) -> tuple[float, float]:
+    """Return the declared cutoff of a band-limited image, strictly sub-Nyquist.
+
+    A Fourier operation on the samples is exact only when the field has no
+    energy at or above the Nyquist frequency of its grid. The producer of the
+    image declares that limit; an image without one is refused, so no builder
+    can be bypassed.
+
+    Args:
+        image: Image with ``reconstruction="band_limited"``.
+
+    Returns:
+        The ``(x, y)`` cutoff in cycles per sample.
+
+    Raises:
+        ValueError: If the reconstruction is not band-limited, no cutoff is
+            declared, or either cutoff is not strictly below 0.5.
+    """
+    if image.reconstruction != "band_limited":
+        raise ValueError(
+            "expected a band_limited image, got reconstruction "
+            f"{image.reconstruction!r}"
+        )
+    cutoff = image.cutoff_cycles_per_sample
+    if cutoff is None:
+        raise ValueError(
+            "a band_limited image must declare cutoff_cycles_per_sample "
+            "(set by the producer from the pupil extent, the shortest wavelength "
+            "and the grid basis)"
+        )
+    if not all(value < 0.5 for value in cutoff):
+        raise ValueError(
+            f"cutoff_cycles_per_sample {cutoff} must be strictly below 0.5: "
+            "the field is under-sampled on this grid"
+        )
+    return cutoff
 
 
 def _validate_reconstruction(reconstruction):
