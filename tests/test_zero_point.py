@@ -789,9 +789,13 @@ def test_reference_fraction_composes_and_differentiates(precision):
     value, slope = jax.value_and_grad(rate)(last)
     _assert_ulps(slope, -value / last, precision, n=16)
     _assert_ulps(jax.jit(rate)(last), value, precision, n=16)
-    for bad in (0.0, -0.1, 1.0 + 1e-6, [0.3, 0.4]):
+    for bad in (0.0, -0.1, 1.0 + 1e-5, [0.3, 0.4]):
         with pytest.raises(ValueError, match="reference_fraction"):
             record.with_reference_fraction(jnp.asarray(bad, precision))
+    # A sum of fractions can round above one by a few ulps; it is clipped to one.
+    eps = float(np.finfo(precision).eps)
+    rounded = record.with_reference_fraction(jnp.asarray(1.0 + 4 * eps, precision))
+    assert float(rounded.reference_fraction) == 1.0
 
 
 @vv.case("detector-readout", "code-verification")

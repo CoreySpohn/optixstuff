@@ -34,8 +34,12 @@ from optixstuff.detector import (
     GaussianDetector,
     IdealDetector,
     PoissonDetector,
+    align_band,
+    check_electrons,
     moment_rate,
+    offset_mean,
     per_pixel_rate,
+    require_concrete_offset,
 )
 from optixstuff.discrepancy import (
     AbstractBasis,
@@ -76,7 +80,11 @@ from optixstuff.linear_remainder import (
     tail_resolved,
 )
 from optixstuff.observation import Observation, stack_observations
-from optixstuff.observation_optics import AbstractObservationOptics
+from optixstuff.observation_optics import (
+    AbstractObservationOptics,
+    check_node_images,
+    check_observation_optics,
+)
 from optixstuff.observatory import (
     Observatory,
     SelectedInstrument,
@@ -146,7 +154,7 @@ from optixstuff.status import (
     status_names,
     status_ok,
 )
-from optixstuff.surface import AbstractSurface
+from optixstuff.surface import AbstractStampedOpdSurface, AbstractSurface, surface_stamp
 from optixstuff.zero_point import ReferenceAperture, ZeroPoint, check_zero_point
 
 # Keep the PSFlet origin constant next to the pack class.
@@ -169,6 +177,7 @@ __all__ = [  # noqa: RUF022
     "AbstractSceneCoronagraph",
     "AbstractSpeckleField",
     "AbstractInformation",
+    "AbstractStampedOpdSurface",
     "AbstractSurface",
     "AbstractTableCoronagraph",
     "AbstractUniformElement",
@@ -252,8 +261,12 @@ __all__ = [  # noqa: RUF022
     "__version__",
     "apply_status",
     "bracket_tail",
+    "align_band",
     "build_facts",
     "check_discrepancy",
+    "check_electrons",
+    "check_node_images",
+    "check_observation_optics",
     "check_epoch_records",
     "check_pupil_forms",
     "check_pupil_matches_frame",
@@ -267,10 +280,12 @@ __all__ = [  # noqa: RUF022
     "load_psflet_pack",
     "merge_status",
     "moment_rate",
+    "offset_mean",
     "per_pixel_rate",
     "performance_curves",
     "quadrature_facts",
     "require_band_limit",
+    "require_concrete_offset",
     "require_selected",
     "require_tiling",
     "save_psflet_pack",
@@ -278,6 +293,7 @@ __all__ = [  # noqa: RUF022
     "stack_exposure_data",
     "stack_observations",
     "status_names",
+    "surface_stamp",
     "status_ok",
     "tail_resolved",
 ]

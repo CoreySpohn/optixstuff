@@ -18,7 +18,7 @@ from orbix.observatory import AbstractObserver
 from optixstuff.coronagraph import AbstractCoronagraph
 from optixstuff.detector import (
     AbstractDetector,
-    _align_band,
+    align_band,
 )
 from optixstuff.discrepancy import FieldDiscrepancy, PixelDiscrepancy
 from optixstuff.disperser import AbstractDisperser
@@ -919,7 +919,7 @@ def _apply_pixel_response(
     names = rates.component_names()
     image_shape = (len(rates.bands), *shape)
     components = tuple(
-        jnp.broadcast_to(_align_band(getattr(rates, name), 3), image_shape)
+        jnp.broadcast_to(align_band(getattr(rates, name), 3), image_shape)
         for name in names
     )
     if kernel is not None:

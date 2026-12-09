@@ -19,7 +19,10 @@ class PixelResponse(eqx.Module):
     """Spatial response shared by all bands of a detector.
 
     Both parameters are fit leaves. A fit parameterizes a non-negative width
-    and a non-negative, unit-sum coupling kernel. Construction checks concrete
+    and a non-negative, unit-sum coupling kernel. This is the optixstuff
+    scalar-frame form (diffusion in pixels); the detector library that owns the
+    charge physics has its own, in micrometres, under another name, and the
+    field here is retired when its last consumer moves. Construction checks concrete
     values. A traced kernel is not checked for non-negativity or normalization.
     The absolute tolerance on its sum is twice the tap count times the machine
     epsilon of its dtype.

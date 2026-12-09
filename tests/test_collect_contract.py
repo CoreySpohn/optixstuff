@@ -173,6 +173,51 @@ def test_existing_detectors_keep_their_behaviour(detector):
         jnp.ones((2, 2)), grid, (), Measure.integral(), "electron/s", "nearest"
     )
     assert detector.charge_rate(image) is image
+    assert detector.margin_px() == 0
+    fine = Image(
+        jnp.arange(16.0).reshape(4, 4) + 1,
+        PixelGrid.regular((4, 4), 0.5, "arcsec"),
+        (),
+        Measure.integral(),
+        "electron/s",
+        "nearest",
+    )
+    native = detector.native_rate(fine, grid)
+    expected = detector.charge_rate(detector.collect(fine, grid))
+    np.testing.assert_array_equal(native.data, expected.data)
+    assert native.grid == grid
+    assert native.footprint == "box"
+    detector.check_zero_point(None)  # no gain or readout state to compare
     values = jnp.asarray([1.0, 391.0])
     np.testing.assert_array_equal(detector.electrons_to_dn(values), values)
     np.testing.assert_array_equal(detector.dn_to_electrons(values), values)
+
+
+@pytest.mark.parametrize(
+    "detector",
+    [
+        ox.IdealDetector(pixel_scale_arcsec=1.0, shape=(2, 3)),
+        ox.Detector(pixel_scale_arcsec=1.0, shape=(2, 3), read_noise_e_rms=2.0),
+        ox.GaussianDetector(pixel_scale_arcsec=1.0, shape=(2, 3), read_noise_e_rms=2.0),
+    ],
+    ids=["ideal", "analog", "gaussian"],
+)
+def test_charge_rate_is_the_mean_of_the_frame_law_without_dark_and_cic(detector):
+    """Fails if the charge rate and the frame-law mean differ for a detector.
+
+    With no dark current and no clock-induced charge the mean integrated electrons
+    are the charge rate times the frame time and count (``mean_and_variance``
+    states the same quantity), so the two public routes agree to the exact
+    algebra tolerance of 4 ulps. A detector that scales the rate in one and not
+    the other fails.
+    """
+    rate = jnp.asarray([[1.0, 2.0, 3.0], [4.0, 5.0, 6.5]])
+    grid = PixelGrid.regular((2, 3), 1.0, "arcsec")
+    image = Image(rate, grid, (), Measure.integral(), "electron/s", "nearest")
+    charge = detector.charge_rate(image).data
+    plan = ox.FramePlan(jnp.asarray(10.0), jnp.asarray(3.0))
+    rates = ox.Rates(("b",), "electron", planet=rate[None])
+    mean, _ = detector.mean_and_variance(rates, plan)
+    np.testing.assert_array_max_ulp(
+        np.asarray(mean[0]), np.asarray(charge * 30.0), maxulp=4
+    )

@@ -26,6 +26,9 @@ from optixstuff.grids import Image, Measure, plane_power, plane_unit
 from optixstuff.spectral import Band, Quadrature
 
 _JY_IN_MJY = 1.0 / mjy_per_sr_to_jy(1.0, 1.0)
+REFERENCE_FRACTION_ULPS = (
+    16  # tol: roundoff, a reference fraction summed over many nodes
+)
 
 
 class ReferenceAperture(eqx.Module):
@@ -369,7 +372,8 @@ class ZeroPoint(eqx.Module):
         Args:
             reference_fraction: Reference-spectrum-weighted fraction of the
                 reference photons that survive the optical path of the
-                configuration, a scalar in (0, 1].
+                configuration, a scalar in (0, 1]. A value above one by no more
+                than the rounding of a sum of fractions is clipped to one.
 
         Returns:
             Zero point with rescaled node gains whose ``reference_fraction``
@@ -390,7 +394,9 @@ class ZeroPoint(eqx.Module):
         fraction = jnp.asarray(
             as_float_leaf(reference_fraction), dtype=self.node_gain.dtype
         )
-        require_range("reference_fraction", fraction, 0.0, 1.0, open_low=True)
+        tol = REFERENCE_FRACTION_ULPS * float(np.finfo(fraction.dtype).eps)
+        require_range("reference_fraction", fraction, 0.0, 1.0 + tol, open_low=True)
+        fraction = jnp.minimum(fraction, 1.0)
         return replace(
             self,
             node_gain=self.node_gain * (self.reference_fraction / fraction),
