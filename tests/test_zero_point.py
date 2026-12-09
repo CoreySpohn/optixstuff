@@ -659,3 +659,136 @@ def test_jit_and_vmap_preserve_the_flux_contraction(precision):
     expected = np.stack([_pixel_rates(gain, image, vector, 1.7) for vector in batch])
     assert np.all(np.isfinite(actual))
     _assert_ulps(actual, expected, precision)
+
+
+def _gain_case(precision, *, photmjsr=4.0, gain=2.5, omega=2e-12):
+    """A chromatic record whose header gain is not one, and its host primitives."""
+    nodes = np.array([425.0, 510.0, 640.0, 775.0])
+    weights = np.array([2.0, 3.0, 5.0, 7.0])
+    response = np.array([0.3, 0.8, 0.45, 0.6])
+    nominal = np.array([0.35, 0.5, 0.6, 0.45])
+    record = ZeroPoint.build(
+        band=BAND,
+        aperture=_aperture("infinite"),
+        nodes_nm=jnp.asarray(nodes, precision),
+        weights_nm=jnp.asarray(weights, precision),
+        response=jnp.asarray(response, precision),
+        reference_node_fractions=jnp.asarray(nominal, precision),
+        pixel_solid_angle_sr=omega,
+        photmjsr=photmjsr,
+        gain=gain,
+    )
+    flat = jy_to_photons_per_nm_per_m2(1.0, nodes)
+    return record, {
+        "q": flat * response * weights,
+        "tau_w": response * weights,
+        "flat": flat,
+        "nominal": nominal,
+        "rate_per_jy": gain * 1e-6 / (photmjsr * omega),
+        "unit_gain_rate_per_jy": 1e-6 / (photmjsr * omega),
+    }
+
+
+# Live fractions of the reference after the optical path, as three states.
+_LIVE = {
+    "nominal": np.array([0.35, 0.5, 0.6, 0.45]),
+    "clipped": np.array([0.28, 0.41, 0.57, 0.3]),
+    "open": np.array([0.4, 0.62, 0.66, 0.5]),
+}
+
+
+@vv.case("detector-readout", "code-verification")
+@pytest.mark.parametrize("state", list(_LIVE))
+def test_reference_fraction_divides_the_live_throughput_out_once(state, precision):
+    """Fails if the throughput is divided out at the nominal state or not once.
+
+    The record is built with a header gain of 2.5, so the electron scale is
+    gain * 1e-6 / (PHOTMJSR * pixel area) and cannot cancel against the data
+    conversion. For live reference fractions r the host primitives give
+    ``G_k = rate_per_jy * tau_k w_k / (t_ref * sum_j q_j)`` with
+    ``t_ref = sum_k q_k r_k / sum_k q_k`` and q the flat-F_nu node rates. Two
+    checks follow. A flat 1 Jy source with the live fractions as its pixel
+    fractions returns exactly the Jy rate, and one on the data scale returns
+    1e-6 / pixel area. A coloured source in a pixel holding 0.3 of the live
+    fractions matches the host sum. Both use 16 ULP (basis: a four-term
+    contraction with a division). Three mutants must each miss the coloured
+    check by at least one percent: the nominal fraction not cancelled, the
+    fraction multiplied rather than divided, and the gain taken as one.
+
+    Args:
+        state: Name of the live fraction vector.
+        precision: Active floating-point dtype.
+    """
+    record, host = _gain_case(precision)
+    live = _LIVE[state]
+    t_ref = float(np.sum(host["q"] * live) / np.sum(host["q"]))
+    updated = record.with_reference_fraction(jnp.asarray(t_ref, precision))
+    gains = np.asarray(updated.node_gain, dtype=np.float64)
+
+    def rate(node_gain, source, fractions):
+        return np.sum(np.asarray(node_gain, dtype=np.float64) * source * fractions)
+
+    # A flat 1 Jy source through the live path returns the calibrated Jy rate.
+    flat_rate = rate(gains, host["flat"], live)
+    _assert_ulps(np.asarray(flat_rate, precision), host["rate_per_jy"], precision, n=16)
+    _assert_ulps(
+        updated.to_data(np.asarray(flat_rate, precision)), 1e-6 / 2e-12, precision, n=16
+    )
+    assert abs(flat_rate - host["unit_gain_rate_per_jy"]) > 0.5 * flat_rate
+    spectrum = np.array([0.5, 2.0, 1.0, 3.0])
+    source = host["flat"] * spectrum
+    fractions = 0.3 * live
+    expected = (
+        host["rate_per_jy"]
+        * np.sum(host["tau_w"] * source * fractions)
+        / (t_ref * np.sum(host["q"]))
+    )
+    _assert_ulps(
+        np.asarray(rate(gains, source, fractions), precision), expected, precision, n=16
+    )
+    nominal = float(record.reference_fraction)
+    mutants = {
+        "nominal not cancelled": np.asarray(record.node_gain) / t_ref,
+        "multiplied": np.asarray(record.node_gain) * nominal * t_ref,
+        "unit gain": gains / 2.5,
+    }
+    for name, mutant in mutants.items():
+        if name == "nominal not cancelled" and abs(nominal - t_ref) < 1e-12:
+            continue  # the mutant is the right answer when the state is nominal
+        missed = abs(rate(mutant, source, fractions) - expected) / expected
+        assert missed > 1e-2, name
+
+
+@vv.case("detector-readout", "code-verification")
+def test_reference_fraction_composes_and_differentiates(precision):
+    """Fails if the rescale depends on the history or is not differentiable.
+
+    Applying two live values in turn equals applying the last alone (16
+    ULP), the nominal value gives back the built gains (16 ULP), and the
+    derivative of the rate with respect to the traced value is minus the rate
+    over the value (a 2 ULP relative bound on the quotient, 16 ULP here).
+    Values outside (0, 1], non-scalars and 1.0000001 are refused.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    record, host = _gain_case(precision)
+    first, last = jnp.asarray(0.3, precision), jnp.asarray(0.45, precision)
+    chained = record.with_reference_fraction(first).with_reference_fraction(last)
+    direct = record.with_reference_fraction(last)
+    _assert_ulps(chained.node_gain, direct.node_gain, precision, n=16)
+    _assert_ulps(chained.reference_fraction, 0.45, precision, n=0)
+    back = record.with_reference_fraction(record.reference_fraction)
+    _assert_ulps(back.node_gain, record.node_gain, precision, n=16)
+    source = jnp.asarray(host["flat"] * [0.5, 2.0, 1.0, 3.0], precision)
+    fractions = jnp.asarray([0.1, 0.2, 0.3, 0.25], precision)
+
+    def rate(t):
+        return jnp.sum(record.with_reference_fraction(t).node_gain * source * fractions)
+
+    value, slope = jax.value_and_grad(rate)(last)
+    _assert_ulps(slope, -value / last, precision, n=16)
+    _assert_ulps(jax.jit(rate)(last), value, precision, n=16)
+    for bad in (0.0, -0.1, 1.0 + 1e-6, [0.3, 0.4]):
+        with pytest.raises(ValueError, match="reference_fraction"):
+            record.with_reference_fraction(jnp.asarray(bad, precision))
