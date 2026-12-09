@@ -121,8 +121,9 @@ def test_band_limit_refusals(cutoff, message):
 def test_tags_follow_the_values_and_die_on_resampling():
     """Fails if a tag is lost by a transform of the values or kept after resampling.
 
-    The cutoff describes the grid the samples live on, so every resampling
-    drops it; jit, tree maps and a measure change keep it.
+    The cutoff describes the grid the samples live on: jit, tree maps and a
+    measure change keep it, and a resampling that undersamples the band
+    drops it (the conversion is tested below).
     """
     image = _fine(jnp.float32, cutoff_cycles_per_sample=(0.25, 0.3))
     through = jax.jit(lambda im: jax.tree_util.tree_map(lambda x: 2 * x, im))(image)
@@ -132,6 +133,7 @@ def test_tags_follow_the_values_and_die_on_resampling():
         image, PixelGrid.regular((2, 3), 1.0, "arcsec"), reconstruction="linear"
     )
     assert shifted.cutoff_cycles_per_sample is None
+    assert shifted.reconstruction == "linear"
     # Metadata that omits a field is refused, not defaulted.
     old = (image.grid, image.leading_axes, image.measure, image.quantity, "nearest")
     with pytest.raises(ValueError):
@@ -216,3 +218,39 @@ def test_charge_rate_is_the_mean_of_the_frame_law_without_dark_and_cic(detector)
     np.testing.assert_array_max_ulp(
         np.asarray(mean[0]), np.asarray(charge * 30.0), maxulp=4
     )
+
+
+@pytest.mark.parametrize(
+    ("step", "expected"),
+    [
+        (1.0, (0.4, 0.48)),  # 2x coarsening, still below 0.5
+        (0.25, (0.1, 0.12)),  # 2x refinement halves the cutoff
+        (0.7, (0.28, 0.336)),  # non-integer ratio 1.4
+    ],
+)
+def test_resample_converts_the_band_limit_cutoff(step, expected):
+    """Fails if resampling copies the cutoff instead of converting it.
+
+    A field of f cycles per source sample has f * (target pitch / source pitch)
+    cycles per target sample (exact for a diagonal pixel map). Source pitch is
+    0.5 and the cutoff (0.2, 0.24). Basis: the conversion is closed form, so the
+    tolerance is float64 rounding of the pitch ratio.
+    """
+    image = _fine(jnp.float32, cutoff_cycles_per_sample=(0.2, 0.24))
+    out = resample(image, PixelGrid.regular((4, 6), step, "arcsec"))
+    assert out.reconstruction == "band_limited"
+    np.testing.assert_allclose(out.cutoff_cycles_per_sample, expected, rtol=1e-12)
+    # The native grid keeps its tag exactly (on_grid reads route here).
+    assert resample(image, image.grid).cutoff_cycles_per_sample == (0.2, 0.24)
+
+
+def test_undersampling_resample_drops_the_band_limit_tag():
+    """Fails if a resample onto a grid that cannot hold the band keeps the tag.
+
+    Cutoff (0.2, 0.24) at 3x coarsening is (0.6, 0.72) >= 0.5: aliased, so the
+    result is linear and untagged.
+    """
+    image = _fine(jnp.float32, cutoff_cycles_per_sample=(0.2, 0.24))
+    out = resample(image, PixelGrid.regular((2, 2), 1.5, "arcsec"))
+    assert out.reconstruction == "linear"
+    assert out.cutoff_cycles_per_sample is None

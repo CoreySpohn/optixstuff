@@ -802,7 +802,7 @@ class Image(GridArray):
             ``"band_limited"`` image as ``(x, y)`` cycles per sample of its own
             grid, set by the producer from the pupil extent, the shortest
             wavelength and the grid basis; None when not declared. The tag
-            describes this grid and is dropped by every resampling.
+            describes this grid; ``resample`` converts it to the new grid.
     """
 
     measure: Measure
@@ -1769,6 +1769,17 @@ def resample(
     absolute sum <= 1 (for a diagonal M, each absolute spacing ratio <= 1).
     Coarsening either axis fails this guarantee even if pixel area decreases.
 
+    A declared ``cutoff_cycles_per_sample`` is converted with the same map:
+    a field of frequency f_source cycles per source sample has
+    f_target = M.T f_source cycles per target sample, so the target cutoff on
+    axis j is the sum over i of ``abs(M[i, j]) * cutoff[i]`` (for a diagonal M,
+    the cutoff times the target-to-source sample pitch ratio; the absolute sum
+    bounds a rotation or shear). A tagged image stays band_limited with that
+    cutoff while it is below 0.5 on both axes, even when it coarsens; at or
+    above 0.5 the target undersamples the band and the result is linear and
+    untagged. A traced map cannot be converted on the host: the tag is dropped
+    and the source reconstruction kept, as for an untagged image.
+
     Args:
         image: Image to resample.
         target_grid: Grid of the result, in the same unit as ``image.grid``.
@@ -1802,22 +1813,28 @@ def _resample(image, target_grid, reconstruction, pad_factor, shift):
     mapping = _pixel_map(source_grid, target_grid)
     traced = holds_tracer(mapping)
     output_reconstruction = image.reconstruction
+    cutoff = None
     # A traced scale cannot pick the output reconstruction on the host; the
     # source reconstruction is kept.
-    if (
-        output_reconstruction == "band_limited"
-        and not traced
-        and np.any(np.sum(np.abs(mapping), axis=0) > 1 + 32 * np.finfo(float).eps)
-    ):
-        output_reconstruction = "linear"
+    if output_reconstruction == "band_limited" and not traced:
+        if image.cutoff_cycles_per_sample is None:
+            undersampled = np.any(
+                np.sum(np.abs(mapping), axis=0) > 1 + 32 * np.finfo(float).eps
+            )
+        else:
+            cutoff = np.abs(mapping).T @ np.asarray(image.cutoff_cycles_per_sample)
+            undersampled = np.any(cutoff >= 0.5)
+            cutoff = None if undersampled else tuple(float(c) for c in cutoff)
+        if undersampled:
+            output_reconstruction = "linear"
     metadata = (
         target_grid,
         image.leading_axes,
         image.measure,
         image.quantity,
         output_reconstruction,
-        None,  # footprint and cutoff describe the source grid
-        None,
+        None,  # the footprint describes the source grid
+        cutoff,
     )
     integral = image.measure.kind == "integral"
     area_ratio = target_grid.pixel_area / source_grid.pixel_area
