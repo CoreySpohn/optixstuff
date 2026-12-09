@@ -1,4 +1,4 @@
-"""Construction refusals of the epoch and state records (card K2)."""
+"""Construction refusals of the epoch and state records."""
 
 import equinox as eqx
 import ineedvalidation as vv
@@ -74,9 +74,9 @@ def _check(**overrides):
     ox.check_epoch_records(**args)
 
 
-def _free_baseline():
-    # Under jit the baseline surface is traced: a free leaf. The other records
-    # are built outside the trace and closed over.
+def _jit_baseline():
+    # Under jit the baseline surface is traced: a jit input, not necessarily a
+    # free parameter. The other records are built outside the trace.
     rest = {
         "instrument": _instrument(),
         "outline": _outline(),
@@ -121,11 +121,6 @@ REFUSALS = {
             )
         ),
         "wedge",
-    ),
-    "free-baseline-with-epochs": (
-        "_check_baseline_fixed",
-        _free_baseline,
-        "free leaves",
     ),
     "state-of-another-instrument": (
         "_check_states",
@@ -229,3 +224,15 @@ def test_state_and_epochs_are_pytrees_with_only_their_leaves(precision):
     leaves = jax.tree_util.tree_leaves(eqx.filter(state, eqx.is_array))
     assert sum(leaf.size for leaf in leaves) == 7  # six placement coordinates, offset
     assert jax.tree_util.tree_leaves(_epoch())[0].shape == (3,)
+
+
+@vv.case("epoch-state-records", "code-verification")
+def test_a_traced_baseline_is_a_jit_input_not_a_refusal():
+    """Fails if a traced baseline surface is refused beside epoch records.
+
+    Whether a leaf is free belongs to the fit, which knows its free paths; the
+    record check cannot tell a jit input from a free parameter, so the same
+    assembled model passes eagerly and with the baseline traced.
+    """
+    _check()
+    _jit_baseline()

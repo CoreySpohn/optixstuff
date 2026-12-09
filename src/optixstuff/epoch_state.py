@@ -13,7 +13,6 @@ picks them; ``check_epoch_records`` validates the assembled set.
 
 from __future__ import annotations
 
-import jax
 import numpy as np
 from equinox import Module, field
 from hwoutils.leaves import as_float_leaf, is_traced
@@ -142,16 +141,6 @@ def _check_no_element_offsets(instrument: Instrument, telescope: Telescope) -> N
         )
 
 
-def _check_baseline_fixed(telescope: Telescope, telescope_epochs) -> None:
-    if not telescope_epochs or telescope.surface is None:
-        return
-    if any(is_traced(x) for x in jax.tree_util.tree_leaves(telescope.surface)):
-        raise ValueError(
-            "Telescope.surface has free leaves while telescope epochs are "
-            "present; the baseline is fixed and the epoch records hold the residual"
-        )
-
-
 def _check_states(instrument: Instrument, outline: Outline, states) -> None:
     for state in states:
         if state.instrument != instrument.name:
@@ -207,9 +196,10 @@ def check_epoch_records(
 
     Raises:
         ValueError: On duplicate names within a record kind, an image offset on
-            any attenuating element, a free baseline surface beside epoch
-            records, a state or epoch of another instrument, a state made for
-            another outline or frame, or epochs that disagree on size.
+            any attenuating element, a state or epoch of another instrument, a
+            state made for another outline or frame, or epochs that disagree on
+            size. Whether a baseline leaf is free is the fit's to guard: a
+            traced leaf may be a jit input rather than a free parameter.
     """
     telescope_epochs = tuple(telescope_epochs)
     states = tuple(states)
@@ -218,6 +208,5 @@ def check_epoch_records(
     _check_unique(states, "instrument state")
     _check_unique(instrument_epochs, "instrument epoch")
     _check_no_element_offsets(instrument, telescope)
-    _check_baseline_fixed(telescope, telescope_epochs)
     _check_states(instrument, outline, states)
     _check_epochs(instrument, instrument_epochs)
