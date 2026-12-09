@@ -1,5 +1,6 @@
-"""Code verification of placement charts and outlines (acceptance test A7)."""
+"""Code verification of placement charts and outlines."""
 
+import equinox as eqx
 import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
@@ -7,7 +8,7 @@ import numpy as np
 import pytest
 from hwoutils.testing import ulps
 
-from optixstuff import Arc, FocalPlacement, Outline, Placement, Segment
+from optixstuff import Arc, FittedPlacement, FocalPlacement, Outline, Placement, Segment
 
 PIVOT = (1.5, -0.5)
 EXTENT = 8.0  # largest coordinate magnitude in the fixtures, in meters
@@ -130,12 +131,12 @@ def test_pivot_is_invariant_and_fixed(precision):
     )
     moved = placement.about((-2.0, 3.0))
     np.testing.assert_allclose(
-        moved.apply(points), placement.apply(points), atol=_tol(precision, 8), rtol=0
+        moved.apply(points), placement.apply(points), atol=_tol(precision, 4), rtol=0
     )
     np.testing.assert_allclose(
         placement.inverse(placement.apply(points)),
         points,
-        atol=_tol(precision, 16),
+        atol=_tol(precision, 4),
         rtol=0,
     )
 
@@ -170,6 +171,68 @@ def test_prior_scaled_increments_round_trip(precision):
     assert np.all(np.isfinite(np.asarray(grad)))
     with pytest.raises(ValueError, match="share type, pivot and frame"):
         placement.increments(nominal.about((0.0, 0.0)), scale)
+    with pytest.raises(ValueError, match="shape"):
+        nominal.displaced(1.0, scale)  # a scalar is not broadcast
+
+
+@vv.case("placement-chart", "code-verification")
+def test_fitted_coordinate_is_one_prior_scaled_leaf_of_qualified_names(precision):
+    """Fails if z is not nominal plus scale times z on the named coordinates only.
+
+    Two coordinates (clock and the second shear entry) are fitted with their
+    own scales; the other four stay at the nominal exactly. The placement
+    equals ``displaced`` with the increments on those two slots (exact: one
+    product and one sum on the same rounded values), ``z`` is the only leaf
+    and its gradient is the scale times the coordinate sensitivity (finite),
+    a coordinate the renderer has not qualified is refused, and so are
+    repeated or unknown names and a wrong-sized scale or ``z``. The mutant
+    that applies a scalar increment to all six coordinates moves the shift too.
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    nominal = _placement(precision)
+    qualified = ("clock", "shear_xy", "shift_x")
+    scale = np.array([0.02, 0.1])
+    fit = FittedPlacement.from_nominal(
+        nominal, ("clock", "shear_xy"), scale, qualified=qualified
+    )
+    assert [leaf.shape for leaf in jax.tree_util.tree_leaves(fit)] == [(2,)]
+    np.testing.assert_array_equal(fit.placement().vector(), nominal.vector())
+    z = jnp.asarray([1.5, -2.0], precision)
+    moved = FittedPlacement.from_nominal(
+        nominal, ("clock", "shear_xy"), scale, qualified=qualified, z=z
+    ).placement()
+    full = jnp.zeros(6, precision).at[jnp.asarray([2, 5])].set(z)
+    expected = nominal.displaced(full, np.array([1, 1, 0.02, 1, 1, 0.1]))
+    np.testing.assert_array_equal(moved.vector(), expected.vector())
+    np.testing.assert_array_equal(moved.shift_m, nominal.shift_m)
+    assert type(moved) is Placement and moved.frame == nominal.frame
+    grad = jax.jacfwd(
+        lambda v: eqx.tree_at(lambda f: f.z, fit, v).placement().vector()
+    )(z)
+    assert np.all(np.isfinite(np.asarray(grad)))
+    np.testing.assert_allclose(grad[2, 0], 0.02, rtol=0, atol=float(_tol(precision, 4)))
+    with pytest.raises(ValueError, match="not qualified"):
+        FittedPlacement.from_nominal(
+            nominal, ("log_magnification",), [0.1], qualified=qualified
+        )
+    with pytest.raises(ValueError, match="distinct names"):
+        FittedPlacement.from_nominal(
+            nominal, ("clock", "clock"), [0.1, 0.1], qualified=qualified
+        )
+    with pytest.raises(ValueError, match="distinct names"):
+        FittedPlacement.from_nominal(nominal, ("roll",), [0.1], qualified=("roll",))
+    with pytest.raises(ValueError, match="scale"):
+        FittedPlacement.from_nominal(
+            nominal, ("clock",), [0.1, 0.2], qualified=qualified
+        )
+    with pytest.raises(ValueError, match="scale"):
+        FittedPlacement.from_nominal(nominal, ("clock",), [-0.1], qualified=qualified)
+    with pytest.raises(ValueError, match="z must"):
+        FittedPlacement.from_nominal(
+            nominal, ("clock",), [0.1], qualified=qualified, z=jnp.zeros(3, precision)
+        )
 
 
 @vv.case("placement-chart", "code-verification")
@@ -249,7 +312,7 @@ def test_edge_offset_is_a_part_property_scaled_by_magnification(precision):
         (points,) = circle.boundary(placement, offset, 12)
         return jnp.hypot(points[:, 0], points[:, 1])
 
-    tol = float(ulps(8, jnp.asarray(2.2, precision)))
+    tol = float(ulps(4, jnp.asarray(2.2, precision)))
     np.testing.assert_allclose(radius(0.1), 2.2, atol=tol, rtol=0)
     assert abs(float(radius(0.1)[0]) - 2.1) > 1e3 * tol
     grad = jax.jacfwd(radius)(jnp.asarray(0.1, precision))

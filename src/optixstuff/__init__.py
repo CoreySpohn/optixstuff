@@ -72,6 +72,7 @@ from optixstuff.linear_remainder import (
     tail_resolved,
 )
 from optixstuff.observation import Observation, stack_observations
+from optixstuff.observation_optics import AbstractObservationOptics
 from optixstuff.observatory import (
     Observatory,
     SelectedInstrument,
@@ -93,6 +94,7 @@ from optixstuff.pixel_response import PixelResponse
 from optixstuff.placement import (
     AbstractPlacement,
     Arc,
+    FittedPlacement,
     FocalPlacement,
     Outline,
     Placement,
@@ -153,6 +155,7 @@ __all__ = [  # noqa: RUF022
     "AbstractDiscrepancy",
     "AbstractDisperser",
     "AbstractImagingCoronagraph",
+    "AbstractObservationOptics",
     "AbstractOpticalElement",
     "AbstractPlacement",
     "AbstractPupil",
@@ -178,6 +181,7 @@ __all__ = [  # noqa: RUF022
     "ExposureTime",
     "FieldDiscrepancy",
     "FocalResponse",
+    "FittedPlacement",
     "FocalPlacement",
     "FramePlan",
     "GaussianDetector",

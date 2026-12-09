@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import abc
 import math
+from collections.abc import Collection, Sequence
 from typing import ClassVar, NamedTuple
 
 import equinox as eqx
@@ -91,9 +92,12 @@ class AbstractPlacement(eqx.Module):
     def pivot(self) -> HostTable:
         """Static pivot, shape (2,), in the plane unit."""
 
+    @classmethod
     @abc.abstractmethod
-    def _replace(self, vector: Array, pivot: HostTable) -> AbstractPlacement:
-        """Same type from the 6-vector (shift, clock, log_mag, shear) and pivot."""
+    def _from_vector(
+        cls, vector: Array, pivot: HostTable, frame: str
+    ) -> AbstractPlacement:
+        """Build from the 6-vector (shift, clock, log_mag, shear), pivot and frame."""
 
     def __check_init__(self):
         """Check scalar and pair shapes."""
@@ -182,7 +186,7 @@ class AbstractPlacement(eqx.Module):
         new_values = jnp.asarray(new.values, dtype=self.shift.dtype)
         shift = self.apply(new_values) - new_values
         vector = self.vector().at[:2].set(shift)
-        return self._replace(vector, new)
+        return type(self)._from_vector(vector, new, self.frame)
 
     def increments(self, nominal: AbstractPlacement, scale: ArrayLike) -> Array:
         """Prior-scaled increments ``(theta - nominal) / scale``.
@@ -208,10 +212,14 @@ class AbstractPlacement(eqx.Module):
         Returns:
             Placement with coordinates ``nominal + scale * increments``.
         """
-        vector = self.vector() + _scale(scale, self.shift.dtype) * jnp.asarray(
-            increments
-        )
-        return self._replace(vector, self.pivot)
+        increments = jnp.asarray(increments)
+        if increments.shape != (6,):
+            raise ValueError(
+                f"increments must have shape (6,), got {increments.shape}; "
+                "a scalar is not broadcast into the six coordinates"
+            )
+        vector = self.vector() + _scale(scale, self.shift.dtype) * increments
+        return type(self)._from_vector(vector, self.pivot, self.frame)
 
     def _check_chart(self, other: AbstractPlacement) -> None:
         if (
@@ -222,12 +230,125 @@ class AbstractPlacement(eqx.Module):
             raise ValueError("placements must share type, pivot and frame")
 
 
+COORDINATES = (
+    "shift_x",
+    "shift_y",
+    "clock",
+    "log_magnification",
+    "shear_xx",
+    "shear_xy",
+)
+
+
 def _scale(scale: ArrayLike, dtype) -> Array:
     host = np.asarray(scale, dtype=np.float64)
     if host.shape != (6,):
         raise ValueError(f"scale must have shape (6,), got {host.shape}")
     require_range("scale", host, 0.0, open_low=True)
     return jnp.asarray(host, dtype=dtype)
+
+
+class FittedPlacement(eqx.Module):
+    """The fitted coordinate of a placement: prior-scaled increments ``z``.
+
+    The placement is ``nominal + scale * z`` on the coordinates named in
+    ``free`` and the nominal elsewhere. The nominal, the free names and the
+    scales are static host data from the prior, so ``z`` is the only leaf and
+    a fit sees one dimensionless coordinate of the declared length. A
+    coordinate may be named in ``free`` only if the caller lists it as
+    qualified, which a renderer does after it passes an off-nominal reference
+    test at that coordinate. Build one with ``FittedPlacement.from_nominal``.
+
+    Attributes:
+        z: Fitted increments, shape ``(len(free),)``, dimensionless.
+        kind: Placement class of the nominal.
+        nominal_vector: Nominal coordinates, shape (6,), in the order of
+            ``COORDINATES``.
+        pivot: Static pivot of the nominal, in the plane unit.
+        frame: Frame name of the nominal.
+        free: Names of the fitted coordinates, from ``COORDINATES``.
+        scale: Positive prior widths of the free coordinates, shape
+            ``(len(free),)``.
+    """
+
+    z: Array = eqx.field(converter=as_float_leaf)
+    kind: type = eqx.field(static=True)
+    nominal_vector: HostTable = eqx.field(static=True)
+    pivot: HostTable = eqx.field(static=True)
+    frame: str = eqx.field(static=True)
+    free: tuple[str, ...] = eqx.field(static=True)
+    scale: HostTable = eqx.field(static=True)
+
+    def __check_init__(self):
+        """Check the free names against the scales and increments."""
+        n = len(self.free)
+        if len(set(self.free)) != n or any(f not in COORDINATES for f in self.free):
+            raise ValueError(
+                f"free must be distinct names from {COORDINATES}, got {self.free}"
+            )
+        if self.nominal_vector.shape != (6,):
+            raise ValueError("nominal_vector must have shape (6,)")
+        if self.scale.shape != (n,):
+            raise ValueError(f"scale must have shape ({n},), got {self.scale.shape}")
+        require_range("scale", self.scale.values, 0.0, open_low=True)
+        if self.z.shape != (n,):
+            raise ValueError(f"z must have shape ({n},), got {self.z.shape}")
+
+    @classmethod
+    def from_nominal(
+        cls,
+        nominal: AbstractPlacement,
+        free: Sequence[str],
+        scale: ArrayLike,
+        *,
+        qualified: Collection[str],
+        z: ArrayLike | None = None,
+    ) -> FittedPlacement:
+        """Declare which coordinates of a concrete nominal placement are fitted.
+
+        Args:
+            nominal: Nominal placement with concrete values.
+            free: Names of the fitted coordinates, from ``COORDINATES``.
+            scale: Positive prior widths of the free coordinates, in the order
+                of ``free``.
+            qualified: Names of the coordinates the renderer has qualified.
+            z: Initial increments; zeros when None.
+
+        Returns:
+            The fitted placement.
+
+        Raises:
+            ValueError: If a free coordinate is not qualified, a name is
+                unknown or repeated, or ``scale`` or ``z`` has the wrong shape.
+        """
+        free = tuple(free)
+        unqualified = [f for f in free if f not in set(qualified)]
+        if unqualified:
+            raise ValueError(
+                f"coordinates {unqualified} are not qualified by the renderer; "
+                f"qualified: {sorted(qualified)}"
+            )
+        return cls(
+            z=jnp.zeros(len(free)) if z is None else z,
+            kind=type(nominal),
+            nominal_vector=HostTable(np.asarray(nominal.vector(), dtype=np.float64)),
+            pivot=nominal.pivot,
+            frame=nominal.frame,
+            free=free,
+            scale=HostTable(np.asarray(scale, dtype=np.float64)),
+        )
+
+    def placement(self) -> AbstractPlacement:
+        """The placement ``nominal + scale * z`` on the free coordinates.
+
+        Returns:
+            Placement of the nominal's type, pivot and frame.
+        """
+        nominal = jnp.asarray(self.nominal_vector.values, dtype=self.z.dtype)
+        index = [COORDINATES.index(f) for f in self.free]
+        step = jnp.asarray(self.scale.values, dtype=self.z.dtype) * self.z
+        vector = nominal.at[jnp.asarray(index, dtype=int)].add(step)
+        return self.kind._from_vector(vector, self.pivot, self.frame)
 
 
 class Placement(AbstractPlacement):
@@ -260,13 +381,14 @@ class Placement(AbstractPlacement):
         """Pivot in meters."""
         return self.pivot_m
 
-    def _replace(self, vector, pivot):
+    @classmethod
+    def _from_vector(cls, vector, pivot, frame):
         return Placement(
             shift_m=vector[:2],
             clock_rad=vector[2],
             log_magnification=vector[3],
             shear=vector[4:],
-            frame=self.frame,
+            frame=frame,
             pivot_m=pivot,
         )
 
@@ -301,13 +423,14 @@ class FocalPlacement(AbstractPlacement):
         """Pivot in mas."""
         return self.pivot_mas
 
-    def _replace(self, vector, pivot):
+    @classmethod
+    def _from_vector(cls, vector, pivot, frame):
         return FocalPlacement(
             shift_mas=vector[:2],
             clock_rad=vector[2],
             log_magnification=vector[3],
             shear=vector[4:],
-            frame=self.frame,
+            frame=frame,
             pivot_mas=pivot,
         )
 
