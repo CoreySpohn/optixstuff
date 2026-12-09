@@ -684,6 +684,58 @@ def test_missing_record_sets_no_linear_bound(linear_speckle):
     )
 
 
+@pytest.mark.parametrize("law", ["opd", "amplitude"])
+def test_wavelength_status_accepts_single_plane_domain(linear_speckle, law):
+    """Fails if a single-plane law rejects wavelengths inside its domain."""
+    response = replace(
+        linear_speckle.response,
+        wavelength_law=law,
+        remainder=replace(
+            _bounded_record(), wavelength_domain_nm=jnp.array([450.0, 550.0])
+        ),
+    )
+    out = ox.OUT_OF_LINEAR_RANGE
+    np.testing.assert_array_equal(
+        response.wavelength_status(jnp.array([449.0, 510.0, 551.0])), [out, 0, out]
+    )
+
+
+def test_wavelength_status_matches_rounded_nodes(precision):
+    """Fails if a nearby node or slice is rejected, or a distant one matches."""
+    with jax.enable_x64(False):
+        nodes = jnp.array([500.1, 600.1], dtype=jnp.float32)
+        response = make_linear_speckle().response
+        record = replace(_bounded_record(), wavelength_domain_nm=nodes)
+        table = replace(
+            response,
+            e_nom=jnp.stack([response.e_nom, response.e_nom]),
+            G=jnp.stack([response.G, response.G]),
+            wavelength_law=None,
+            remainder=record,
+            wavelength_nodes_nm=nodes,
+        )
+        sample = replace(
+            response,
+            wavelength_law="amplitude",
+            remainder=record,
+            wavelength_nodes_nm=nodes,
+            sampled_wavelength_nm=nodes[0],
+        )
+        interpolated = replace(sample, sampled_wavelength_nm=jnp.nan)
+
+    near = jnp.asarray(500.1, dtype=precision)
+    if precision == np.dtype(np.float32):
+        # One ULP below the endpoint exercises the slack with float32 alone.
+        near = jnp.nextafter(near, -jnp.inf)
+    # At 500 nm, 1e-3 nm is more than four float32 ULPs.
+    wavelengths = jnp.stack([near, near + 1e-3, nodes[1].astype(precision)])
+    status = eqx.filter_jit(ox.FocalResponse.wavelength_status)
+    out = ox.OUT_OF_LINEAR_RANGE
+    np.testing.assert_array_equal(status(table, wavelengths), [0, out, 0])
+    np.testing.assert_array_equal(status(sample, wavelengths), [0, out, out])
+    np.testing.assert_array_equal(status(interpolated, wavelengths), [out, out, out])
+
+
 def test_realization_carries_the_linear_range_word(linear_speckle):
     """Fails if a realization omits, inverts or misplaces its linear-range word.
 
