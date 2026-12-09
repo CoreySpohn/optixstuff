@@ -792,3 +792,50 @@ def test_reference_fraction_composes_and_differentiates(precision):
     for bad in (0.0, -0.1, 1.0 + 1e-6, [0.3, 0.4]):
         with pytest.raises(ValueError, match="reference_fraction"):
             record.with_reference_fraction(jnp.asarray(bad, precision))
+
+
+@vv.case("detector-readout", "code-verification")
+def test_stale_gain_is_refused_at_fixed_electron_yield(precision):
+    """Fails if a changed live gain or readout passes against the stamped one.
+
+    The electron yield per Jy is held fixed while the live gain doubles, so a
+    data image converted with the stamped header gain would put the electrons
+    off by the gain ratio: the check must raise rather than let that through.
+    A matching gain and readout pass, an equal gain at another readout is
+    refused, and so is a zero point that stamps no gain. A circular-aperture
+    calibration, whose encircled fraction of 0.8 would leave a live-throughput
+    prediction 20 percent low, is refused by ``with_reference_fraction``.
+    The gain comparison is exact to 64 machine epsilons (basis: a stored
+    host value against a host value).
+
+    Args:
+        precision: Active floating-point dtype.
+    """
+    record, _ = _gain_case(precision, gain=2.5)
+    assert record.readout == ""
+    stamped = replace(record, readout="CDS")
+    stamped.require_gain(2.5, "CDS")
+    stamped.require_gain(2.5)
+    with pytest.raises(StampMismatchError, match="gain"):
+        stamped.require_gain(5.0, "CDS")
+    with pytest.raises(StampMismatchError, match="readout"):
+        stamped.require_gain(2.5, "RAPID")
+    assert stamped.conversion_digest() != record.conversion_digest()
+    electron_rate = 1.0e5
+    stale = electron_rate / 5.0 * float(record.gain_e_per_dn)
+    assert abs(stale - electron_rate) > 0.4 * electron_rate  # the error caught
+    rate_only = ZeroPoint.build(
+        band=BAND,
+        aperture=_aperture("infinite"),
+        nodes_nm=jnp.asarray([500.0], precision),
+        weights_nm=jnp.asarray([1.0], precision),
+        response=jnp.asarray([1.0], precision),
+        reference_node_fractions=jnp.asarray([0.5], precision),
+        pixel_solid_angle_sr=1e-12,
+        electron_rate_per_jy_infinite=3.0,
+    )
+    with pytest.raises(ValueError, match="no gain"):
+        rate_only.require_gain(2.5)
+    circular = _header(precision, encircled=0.8)
+    with pytest.raises(ValueError, match="infinite-aperture"):
+        circular.with_reference_fraction(jnp.asarray(0.5, precision))

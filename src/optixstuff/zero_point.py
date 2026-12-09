@@ -104,6 +104,10 @@ class ZeroPoint(eqx.Module):
         provenance: Free-text calibration metadata as key-value pairs.
         built_at: Build stamps for the band, nodes and reference path.
         reference_spectrum: Spectral convention of the reference source.
+        gain_e_per_dn: Electrons per data count of the header calibration, or
+            None when the zero point was built from an electron rate alone.
+        readout: Readout configuration the gain was measured for, or ``""``
+            when it was not recorded.
     """
 
     band: Band = eqx.field(static=True)
@@ -121,6 +125,11 @@ class ZeroPoint(eqx.Module):
     provenance: tuple[tuple[str, str], ...] = eqx.field(static=True)
     built_at: Stamps = eqx.field(static=True)
     reference_spectrum: Literal["flat_fnu"] = eqx.field(static=True, default="flat_fnu")
+    gain_e_per_dn: Array | None = eqx.field(
+        converter=lambda value: None if value is None else as_float_leaf(value),
+        default=None,
+    )
+    readout: str = eqx.field(static=True, default="")
 
     def __check_init__(self):
         """Check calibration shapes and concrete values."""
@@ -196,6 +205,7 @@ class ZeroPoint(eqx.Module):
         data_unit: str = "MJy/sr",
         provenance: tuple[tuple[str, str], ...] = (),
         path: str | Digest = "",
+        readout: str = "",
     ) -> ZeroPoint:
         """Build a calibration on the host at the wavelength nodes' precision.
 
@@ -216,6 +226,8 @@ class ZeroPoint(eqx.Module):
             data_unit: Surface-brightness unit when header calibration is supplied.
             provenance: Free-text calibration metadata as key-value pairs.
             path: Reference optical path identifier or digest. Empty means unknown.
+            readout: Readout configuration the gain was measured for; stamped
+                with the gain value so a live gain can be checked against it.
 
         Returns:
             Zero point with the reference rates, gains and build stamps.
@@ -298,7 +310,49 @@ class ZeroPoint(eqx.Module):
             data_per_electron_rate=k,
             provenance=tuple(provenance),
             built_at=_zero_point_stamps(band, stamp_nodes, path),
+            gain_e_per_dn=None
+            if gain is None
+            else jnp.asarray(as_float_leaf(gain), dtype=dtype),
+            readout=readout,
         )
+
+    def require_gain(self, gain: ArrayLike, readout: str | None = None) -> None:
+        """Refuse a live gain or readout that differs from the stamped one.
+
+        The data conversion holds the header gain. Electrons per data count
+        that changed since the calibration would leave the electron yield of
+        a data image stale, so a caller that uses a live gain checks it here.
+
+        Args:
+            gain: Live electrons per data count, a concrete scalar.
+            readout: Live readout configuration; not compared when None.
+
+        Raises:
+            ValueError: If the zero point stamps no gain, or the gain is not a
+                concrete scalar.
+            StampMismatchError: If the gain or the readout differs.
+        """
+        if self.gain_e_per_dn is None:
+            raise ValueError("zero point stamps no gain: it has no header calibration")
+        _require_scalar("gain", gain)
+        if is_traced(gain) or is_traced(self.gain_e_per_dn):
+            raise ValueError("the gain check needs concrete values")
+        stamped = float(self.gain_e_per_dn)
+        if not np.isclose(
+            float(gain),
+            stamped,
+            rtol=64 * np.finfo(self.gain_e_per_dn.dtype).eps,
+            atol=0,
+        ):
+            raise StampMismatchError(
+                f"live gain {float(gain)} e/DN differs from the zero point's "
+                f"{stamped} e/DN"
+            )
+        if readout is not None and readout != self.readout:
+            raise StampMismatchError(
+                f"live readout {readout!r} differs from the zero point's "
+                f"{self.readout!r}"
+            )
 
     def with_reference_fraction(self, reference_fraction: ArrayLike) -> ZeroPoint:
         """Re-express the node gains for a live reference fraction.
@@ -322,8 +376,16 @@ class ZeroPoint(eqx.Module):
             is the supplied value. Every other field is unchanged.
 
         Raises:
-            ValueError: If the value is not a scalar in (0, 1].
+            ValueError: If the calibration aperture is not infinite, or the
+                value is not a scalar in (0, 1].
         """
+        if self.aperture.kind != "infinite":
+            raise ValueError(
+                "a live reference fraction replaces the throughput of the whole "
+                "pupil, so it needs an infinite-aperture calibration; a "
+                f"{self.aperture.kind} aperture of encircled fraction "
+                "would leave the prediction low by that fraction"
+            )
         _require_scalar("reference_fraction", reference_fraction)
         fraction = jnp.asarray(
             as_float_leaf(reference_fraction), dtype=self.node_gain.dtype
@@ -381,11 +443,17 @@ class ZeroPoint(eqx.Module):
         the same ``built_at``; this digest tells them apart.
 
         Returns:
-            A typed digest of ``data_unit`` and ``data_per_electron_rate``, or
-            ``UNKNOWN`` when the conversion is traced.
+            A typed digest of ``data_unit``, ``data_per_electron_rate`` and the
+            stamped gain and readout, or ``UNKNOWN`` when a value is traced.
         """
         return stamp_tree(
-            (self.data_unit, self.data_per_electron_rate), label="conversion"
+            (
+                self.data_unit,
+                self.data_per_electron_rate,
+                self.gain_e_per_dn,
+                self.readout,
+            ),
+            label="conversion",
         )
 
     def to_data(self, rate_e_per_s: ArrayLike) -> Array:
