@@ -300,6 +300,41 @@ class ZeroPoint(eqx.Module):
             built_at=_zero_point_stamps(band, stamp_nodes, path),
         )
 
+    def with_reference_fraction(self, reference_fraction: ArrayLike) -> ZeroPoint:
+        """Re-express the node gains for a live reference fraction.
+
+        The build divides the throughput of its own reference fractions out of
+        the gains. This divides that factor back out and the throughput of a
+        live configuration in instead:
+        ``G_k = node_gain_k * reference_fraction / t_ref``. The nominal
+        fraction cancels, so ``t_ref`` may be traced (for example a
+        differentiable stop placement) and the throughput is divided out
+        exactly once. Applying it twice is the same as applying the last
+        value alone.
+
+        Args:
+            reference_fraction: Reference-spectrum-weighted fraction of the
+                reference photons that survive the optical path of the
+                configuration, a scalar in (0, 1].
+
+        Returns:
+            Zero point with rescaled node gains whose ``reference_fraction``
+            is the supplied value. Every other field is unchanged.
+
+        Raises:
+            ValueError: If the value is not a scalar in (0, 1].
+        """
+        _require_scalar("reference_fraction", reference_fraction)
+        fraction = jnp.asarray(
+            as_float_leaf(reference_fraction), dtype=self.node_gain.dtype
+        )
+        require_range("reference_fraction", fraction, 0.0, 1.0, open_low=True)
+        return replace(
+            self,
+            node_gain=self.node_gain * (self.reference_fraction / fraction),
+            reference_fraction=fraction,
+        )
+
     def from_data(self, image: Image, plane: str = "image") -> Image:
         """Convert a surface-brightness image or its uncertainty to electron rates.
 
