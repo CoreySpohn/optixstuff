@@ -131,7 +131,7 @@ for ax, (title, roll) in zip(axes, panels):
         ax.annotate("N", (0.0, 0.14), ha="center", fontsize=8, color=neutral(0.8))
         ax.annotate("E", (-0.14, 0.0), va="center", fontsize=8, color=neutral(0.8))
     else:
-        x, y = (float(v) for v in Pointing(roll).detector_offsets_arcsec(east, north))
+        x, y = (float(v) for v in Pointing(roll).detector_offsets_arcsec(east, north, -1))
         print(f"roll {roll:.0f} deg: planet at x = {x:+.3f}, y = {y:+.3f} arcsec")
     ax.plot(0.0, 0.0, marker="*", color=styles["star leakage"]["color"], ms=9, linestyle="")
     ax.plot(x, y, "o", color=styles["planet"]["color"])
@@ -379,7 +379,7 @@ is undefined for this zero-width channel.
 
 ### Pointing and detector coordinates
 
-`Pointing.detector_offsets_arcsec(east_arcsec, north_arcsec, parity=-1)`
+`Pointing.detector_offsets_arcsec(east_arcsec, north_arcsec, parity)`
 rotates a target-relative sky position into detector coordinates, then adds
 the target's displacement from the optical axis. Roll is the position angle
 of detector +y, measured north through east. The displacement is a pair
@@ -463,7 +463,7 @@ files.require_aligned(events)
 selected = events.take(1)
 assert files.row(1)["file"] == "second.fits"
 assert not selected.valid[0, 0, 0]
-assert selected.sky_to_pixel(0.0, 0.125) == (1.0, 2.0)
+assert selected.sky_to_pixel(0.0, 0.125, -1) == (1.0, 2.0)
 ```
 
 ### Measures and conservative integration

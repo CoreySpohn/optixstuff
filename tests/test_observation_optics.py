@@ -32,11 +32,9 @@ class ToyOptics(ox.AbstractObservationOptics):
     parity: int = eqx.field(static=True, default=1)
     pupil_xy_m: jax.Array = eqx.field(default_factory=lambda: jnp.zeros((2, 3, 3)))
     path: str = ""
-    entrance_from_detector: tuple = eqx.field(
-        static=True, default=((1.0, 0.0), (0.0, -1.0))
-    )
     ote_weight_digest: str = "digest"
     n_si_coeffs: int = eqx.field(static=True, default=2)
+    placement_qualified: tuple = eqx.field(static=True, default=("shift_x", "shift_y"))
     wrong_margin: bool = eqx.field(static=True, default=False)
 
     def response_at(self, nodes_nm):
@@ -92,9 +90,8 @@ def _call(optics, margin=2, offsets=((0.1, -0.2), (0.3, 0.2))):
 
 
 def test_a_conforming_optics_passes_every_check():
-    """Fails if the shared check rejects an implementer of the contract."""
+    """Fails if the construction check rejects an implementer of the contract."""
     optics = ToyOptics()
-    ox.check_observation_optics(optics)
     images = _call(optics)
     ox.check_node_images(images, n_sources=2, n_nodes=3, grid=GRID, margin_px=2)
     assert images.grid == GRID.refined(FACTOR, 2)
@@ -103,7 +100,7 @@ def test_a_conforming_optics_passes_every_check():
 def test_the_contract_declares_the_members_the_forward_reads():
     """Fails if a member the keyed forward reads is dropped from the ABC."""
     abstract = {
-        "entrance_from_detector",
+        "placement_qualified",
         "ote_weight_digest",
         "n_si_coeffs",
         "name",
@@ -120,75 +117,19 @@ def test_the_contract_declares_the_members_the_forward_reads():
 @pytest.mark.parametrize(
     ("change", "error", "text"),
     [
-        (
-            {"entrance_from_detector": ((1.0, 0.0), (0.0, 2.0))},
-            ValueError,
-            "orthonormal",
-        ),
-        ({"entrance_from_detector": ((1.0, 0.0),)}, ValueError, "orthonormal"),
         ({"parity": 0}, ValueError, "parity"),
         ({"ote_weight_digest": ""}, ValueError, "ote_weight_digest"),
         ({"n_si_coeffs": -1}, ValueError, "n_si_coeffs"),
         ({"pupil_xy_m": jnp.zeros((3, 3, 3))}, ValueError, "pupil_xy_m"),
     ],
 )
-def test_the_runtime_check_refuses_a_nonconforming_optics(change, error, text):
+def test_construction_refuses_a_nonconforming_optics(change, error, text):
     """Fails if a declared member is accepted that the forward cannot use.
 
     Each case breaks one member of an otherwise conforming optics.
     """
     with pytest.raises(error, match=text):
-        ox.check_observation_optics(ToyOptics(**change))
-
-
-def test_a_traced_entrance_map_is_refused():
-    """Fails if the reflection can be traced, since it is host data."""
-
-    def run(matrix):
-        optics = ToyOptics()
-        object.__setattr__(optics, "entrance_from_detector", matrix)
-        ox.check_observation_optics(optics)
-
-    with pytest.raises(TypeError, match="traced"):
-        jax.jit(run)(jnp.eye(2))
-
-
-class _NoRegistration(ToyOptics):
-    def node_fractions(  # ty: ignore[invalid-method-override]
-        self, *, nodes_nm, offsets_arcsec, grid, margin_px, opd_nm, si_coeffs, state
-    ):
-        raise NotImplementedError
-
-
-class _NoMargin(ToyOptics):
-    def node_fractions(  # ty: ignore[invalid-method-override]
-        self,
-        *,
-        nodes_nm,
-        offsets_arcsec,
-        registration_arcsec,
-        grid,
-        opd_nm,
-        si_coeffs,
-        state,
-    ):
-        raise NotImplementedError
-
-
-@pytest.mark.parametrize(
-    ("optics", "missing"),
-    [(_NoRegistration, "registration_arcsec"), (_NoMargin, "margin_px")],
-)
-def test_a_node_fractions_without_the_new_inputs_is_refused(optics, missing):
-    """Fails if an optics that cannot receive the registration or the margin passes."""
-    with pytest.raises(ValueError, match=f"node_fractions takes no {missing}"):
-        ox.check_observation_optics(optics())
-
-
-def test_a_non_contract_object_is_refused():
-    """Fails if duck typing replaces the contract class."""
-    with pytest.raises(TypeError, match="AbstractObservationOptics"):
-        ox.check_observation_optics(object())  # ty: ignore[invalid-argument-type]
+        ToyOptics(**change)
 
 
 def test_node_images_must_sit_on_the_padded_refined_grid():
@@ -200,6 +141,21 @@ def test_node_images_must_sit_on_the_padded_refined_grid():
     other = PixelGrid.regular((4, 6), 0.4, "arcsec")
     with pytest.raises(ValueError, match="padded by margin_px"):
         ox.check_node_images(ok, n_sources=2, n_nodes=3, grid=other, margin_px=2)
+
+
+def test_the_margin_helper_is_the_contract_test():
+    """Fails if the shared helper accepts a wrong margin or a non-integer factor.
+
+    Truth: ``grid.refined(q, margin)`` is accepted for its own margin and
+    refused for another margin, another native grid, or a rescaled pitch.
+    """
+    fine = GRID.refined(FACTOR, 2)
+    assert ox.is_refined_with_margin(fine, GRID, 2)
+    assert not ox.is_refined_with_margin(fine, GRID, 1)
+    assert not ox.is_refined_with_margin(
+        fine, PixelGrid.regular((4, 6), 0.4, "arcsec"), 2
+    )
+    assert not ox.is_refined_with_margin(GRID.refined(FACTOR, 0), GRID, 2)
 
 
 def test_node_images_refuse_the_wrong_carrier_or_counts():

@@ -9,7 +9,7 @@ import functools
 import math
 import re
 from collections.abc import Sequence
-from dataclasses import MISSING, dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from operator import index
 from typing import NamedTuple
 
@@ -660,12 +660,7 @@ class GridArray:
             The rebuilt container.
         """
         result = object.__new__(cls)
-        values = (arrays[0], *metadata)
-        # Fields added after a metadata tuple was written take their defaults.
-        defaults = tuple(attribute.default for attribute in fields(cls)[len(values) :])
-        if any(value is MISSING for value in defaults):
-            raise ValueError("metadata does not cover every field without a default")
-        for attribute, value in zip(fields(cls), (*values, *defaults), strict=True):
+        for attribute, value in zip(fields(cls), (arrays[0], *metadata), strict=True):
             object.__setattr__(result, attribute.name, value)
         return result
 
@@ -1367,6 +1362,8 @@ def _footprint_integral(image, source_grid, target_grid, shift=None):
         Measure.integral(),
         image.quantity,
         image.reconstruction,
+        None,
+        None,
     )
     return Image.tree_unflatten(metadata, ((wy @ data @ wx.T) * area,))
 
@@ -1403,6 +1400,8 @@ def _overlap_integral(image, source_grid, target_grid, shift):
         Measure.integral(),
         image.quantity,
         "nearest",
+        None,
+        None,
     )
     return Image.tree_unflatten(metadata, (data,))
 
@@ -1817,6 +1816,8 @@ def _resample(image, target_grid, reconstruction, pad_factor, shift):
         image.measure,
         image.quantity,
         output_reconstruction,
+        None,  # footprint and cutoff describe the source grid
+        None,
     )
     integral = image.measure.kind == "integral"
     area_ratio = target_grid.pixel_area / source_grid.pixel_area
@@ -2290,6 +2291,8 @@ def integrate_footprints(image: Image, overlap: CellOverlap) -> Image | jax.Arra
         Measure.integral(),
         image.quantity,
         "nearest",
+        None,
+        None,
     )
     return Image.tree_unflatten(
         metadata, (data.reshape(*leading, *overlap.target.shape),)

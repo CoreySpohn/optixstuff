@@ -164,17 +164,17 @@ def test_absolute_sky_orientation_and_round_trip(measurement):
     """Pointing's parity -1 formula anchors signs. Inversion allows eight ULPs."""
     image, exposure = measurement.image, measurement.exposure
     cx, cy = image.grid.center_x, image.grid.center_y
-    assert measurement.sky_to_pixel(0.125, 0.0) == (cx - 1, cy)
-    assert measurement.sky_to_pixel(0.0, 0.125) == (cx, cy + 1)
+    assert measurement.sky_to_pixel(0.125, 0.0, -1) == (cx - 1, cy)
+    assert measurement.sky_to_pixel(0.0, 0.125, -1) == (cx, cy + 1)
     rotated = eqx.tree_at(
         lambda x: x.pointing, exposure, Pointing(90.0, [125.0, -125.0])
     )
     data = ExposureData(image, rotated)
     # x = -east*cos + north*sin; y = east*sin + north*cos.
-    x, _ = data.sky_to_pixel(0.0, 0.125)
+    x, _ = data.sky_to_pixel(0.0, 0.125, -1)
     assert x > cx + 1
     sky = jnp.asarray([0.125, -0.25], dtype=image.data.dtype)
-    recovered = jnp.stack(data.pixel_to_sky(*data.sky_to_pixel(*sky)))
+    recovered = jnp.stack(data.pixel_to_sky(*data.sky_to_pixel(*sky, -1), -1))
     assert jnp.all(jnp.abs(recovered - sky) <= ulps(8, sky))
 
 
@@ -187,7 +187,7 @@ def test_roll_is_traced_without_recompiling(measurement):
         exposure = eqx.tree_at(
             lambda x: x.pointing.roll_deg, measurement.exposure, roll
         )
-        return ExposureData(measurement.image, exposure).sky_to_pixel(0.125, -0.125)
+        return ExposureData(measurement.image, exposure).sky_to_pixel(0.125, -0.125, -1)
 
     locate_jit = jax.jit(locate)
     for roll in (0.0, 90.0):
@@ -211,6 +211,27 @@ def events(measurement):
     return measurement, second
 
 
+def test_crop_origin_is_static_validated_and_carried(events):
+    """Fails if the crop origin is lost by take or stack, or a bad one is accepted.
+
+    Truth: an exact tuple of two non-negative integers, carried unchanged by
+    ``take`` and ``stack_exposure_data``; stacking crops of different origins
+    is refused; a negative, fractional or short origin raises.
+    """
+    first = events[0]
+    assert first.origin_yx == (0, 0)
+    cropped = ExposureData(first.image, first.exposure, origin_yx=(3, 7))
+    assert cropped.origin_yx == (3, 7)
+    stacked = stack_exposure_data((cropped, cropped))
+    assert stacked.origin_yx == (3, 7)
+    assert stacked.take(1).origin_yx == (3, 7)
+    with pytest.raises(ValueError, match="origin_yx"):
+        stack_exposure_data((cropped, first))
+    for bad in ((-1, 0), (0.5, 1), (1,)):
+        with pytest.raises(ValueError, match="origin_yx"):
+            ExposureData(first.image, first.exposure, origin_yx=bad)
+
+
 def test_stack_events_and_take(events):
     """Each input array and exposure leaf is recovered exactly by taking its event."""
     stacked = stack_exposure_data(events)
@@ -224,9 +245,9 @@ def test_stack_events_and_take(events):
         stacked.target_px(), [data.target_px() for data in events]
     )
     with pytest.raises(ValueError, match="take"):
-        stacked.sky_to_pixel(0.0, 0.0)
+        stacked.sky_to_pixel(0.0, 0.0, -1)
     with pytest.raises(ValueError, match="take"):
-        stacked.pixel_to_sky(0.0, 0.0)
+        stacked.pixel_to_sky(0.0, 0.0, -1)
     for index, data in enumerate(events):
         assert eqx.tree_equal(stacked.take(index), data)
     draws = stack_exposure_data((stacked, stacked), axis="draw")
@@ -385,5 +406,6 @@ def test_host_records_are_aligned_and_separate(events):
         "flag_names",
         "invalid_flags",
         "built_at",
+        "origin_yx",
     }
     assert all(isinstance(leaf, jax.Array) for leaf in jax.tree.leaves(stacked))

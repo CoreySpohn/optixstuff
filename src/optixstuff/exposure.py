@@ -291,7 +291,7 @@ class Pointing(eqx.Module):
         if self.offset_mas is not None and self.offset_mas.shape != (2,):
             raise ValueError("offset_mas must have shape (2,)")
 
-    def detector_offsets_arcsec(self, east_arcsec, north_arcsec, parity=-1):
+    def detector_offsets_arcsec(self, east_arcsec, north_arcsec, parity):
         """Map target-relative sky coordinates to optical-axis-relative offsets.
 
         Args:

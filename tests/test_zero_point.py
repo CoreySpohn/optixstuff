@@ -11,10 +11,10 @@ import numpy as np
 import pytest
 from hwoutils.constants import arcsec2rad
 from hwoutils.conversions import jy_to_photons_per_nm_per_m2, mjy_per_sr_to_jy
-from hwoutils.provenance import StampMismatchError
+from hwoutils.provenance import StampMismatchError, check_stamps
 
 import optixstuff as ox
-from optixstuff import ReferenceAperture, ZeroPoint, check_zero_point
+from optixstuff import ReferenceAperture, ZeroPoint, check_zero_point, gain_stamps
 from optixstuff.spectral import Band, Quadrature, Transmission
 
 BAND = Band(400.0, 800.0)
@@ -661,7 +661,7 @@ def test_jit_and_vmap_preserve_the_flux_contraction(precision):
     _assert_ulps(actual, expected, precision)
 
 
-def _gain_case(precision, *, photmjsr=4.0, gain=2.5, omega=2e-12):
+def _gain_case(precision, *, photmjsr=4.0, gain=2.5, omega=2e-12, readout=""):
     """A chromatic record whose header gain is not one, and its host primitives."""
     nodes = np.array([425.0, 510.0, 640.0, 775.0])
     weights = np.array([2.0, 3.0, 5.0, 7.0])
@@ -677,6 +677,7 @@ def _gain_case(precision, *, photmjsr=4.0, gain=2.5, omega=2e-12):
         pixel_solid_angle_sr=omega,
         photmjsr=photmjsr,
         gain=gain,
+        readout=readout,
     )
     flat = jy_to_photons_per_nm_per_m2(1.0, nodes)
     return record, {
@@ -806,28 +807,33 @@ def test_stale_gain_is_refused_at_fixed_electron_yield(precision):
     data image converted with the stamped header gain would put the electrons
     off by the gain ratio: the check must raise rather than let that through.
     A matching gain and readout pass, an equal gain at another readout is
-    refused, and so is a zero point that stamps no gain. A circular-aperture
-    calibration, whose encircled fraction of 0.8 would leave a live-throughput
-    prediction 20 percent low, is refused by ``with_reference_fraction``.
-    The gain comparison is exact to 64 machine epsilons (basis: a stored
-    host value against a host value).
+    refused, and a zero point that stamps no gain leaves it unverified. A
+    circular-aperture calibration, whose encircled fraction of 0.8 would leave a
+    live-throughput prediction 20 percent low, is refused by
+    ``with_reference_fraction``.
+    The gain comparison is exact (basis: stamps encode the host float).
 
     Args:
         precision: Active floating-point dtype.
     """
-    record, _ = _gain_case(precision, gain=2.5)
-    assert record.readout == ""
-    stamped = replace(record, readout="CDS")
-    stamped.require_gain(2.5, "CDS")
-    stamped.require_gain(2.5)
+    record, _ = _gain_case(precision, gain=2.5, readout="CDS")
+
+    def compare(gain, readout):
+        return check_stamps(
+            record.built_at,
+            gain_stamps(gain, readout),
+            what="zero point",
+            labels=("gain", "readout"),
+        )
+
+    assert compare(2.5, "CDS") == ()
+    assert compare(2.5, "") == ("readout",)  # an unrecorded readout is unverified
     with pytest.raises(StampMismatchError, match="gain"):
-        stamped.require_gain(5.0, "CDS")
+        compare(5.0, "CDS")
     with pytest.raises(StampMismatchError, match="readout"):
-        stamped.require_gain(2.5, "RAPID")
-    assert stamped.conversion_digest() != record.conversion_digest()
-    electron_rate = 1.0e5
-    stale = electron_rate / 5.0 * float(record.gain_e_per_dn)
-    assert abs(stale - electron_rate) > 0.4 * electron_rate  # the error caught
+        compare(2.5, "RAPID")
+    other, _ = _gain_case(precision, gain=2.5)
+    assert other.built_at != record.built_at
     rate_only = ZeroPoint.build(
         band=BAND,
         aperture=_aperture("infinite"),
@@ -838,8 +844,8 @@ def test_stale_gain_is_refused_at_fixed_electron_yield(precision):
         pixel_solid_angle_sr=1e-12,
         electron_rate_per_jy_infinite=3.0,
     )
-    with pytest.raises(ValueError, match="no gain"):
-        rate_only.require_gain(2.5)
+    # A zero point built from an electron rate alone stamps no gain.
+    assert dict(rate_only.built_at)["gain"] == "unknown"
     circular = _header(precision, encircled=0.8)
     with pytest.raises(ValueError, match="infinite-aperture"):
         circular.with_reference_fraction(jnp.asarray(0.5, precision))

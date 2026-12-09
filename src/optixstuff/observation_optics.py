@@ -9,12 +9,11 @@ as an argument of the call and is never held here.
 from __future__ import annotations
 
 import abc
-import inspect
+from typing import Literal
 
 import equinox as eqx
 import jax
 import numpy as np
-from hwoutils.leaves import is_concrete
 
 from optixstuff.epoch_state import InstrumentState
 from optixstuff.grids import Image, Measure, PixelGrid, require_band_limit
@@ -23,10 +22,9 @@ from optixstuff.placement import Outline
 __all__ = [
     "AbstractObservationOptics",
     "check_node_images",
-    "check_observation_optics",
+    "is_refined_with_margin",
 ]
 
-ORTHOGONAL_ATOL = 1e-12  # tol: algorithm, host float64 test of a declared 2 by 2 map
 GRID_RTOL = 1e-9  # tol: algorithm, grids built from exact integer ratios
 
 
@@ -34,14 +32,11 @@ class AbstractObservationOptics(eqx.Module):
     """The builder protocol of one instrument's optics.
 
     The optics render unit-energy node images. Units and frames:
-    wavelengths are in nm; source offsets are in arcsec on the entrance frame,
-    the frame the optics' own transform pair starts from. They are already
-    converted from the detector frame by ``entrance_from_detector``, which the
-    caller applies exactly once; the optics apply no reflection of their own to
-    them (a relay that reflects does so through ``entrance_from_detector``, and
-    the relay's own sky parity is then the identity). If the optics' evaluator
-    works on a clocked frame (a fixed detector rotation), the optics rotate the
-    offsets and the registration into it themselves, so a caller never does.
+    wavelengths are in nm; source offsets (``offsets_arcsec``) are in arcsec on
+    the detector frame, as the exposure produces them with the instrument's
+    parity. The optics own every map from there to their evaluator's frame (a
+    relay reflection, a fixed detector rotation) and apply it once; a caller
+    never does.
     Pupil coordinates, the stop outline and the pupil grids of the wavefront
     surfaces are in meters; wavefronts are in nm of optical path. Pixel images
     are fractions of the entrance energy, so they carry no unit.
@@ -55,29 +50,55 @@ class AbstractObservationOptics(eqx.Module):
         name: Name of the :class:`optixstuff.Instrument` configuration it serves.
         outline: The stop outline that every :class:`optixstuff.InstrumentState`
             of this instrument was made for.
-        parity: Detector handedness, -1 or +1, applied to sky offsets.
+        parity: Detector handedness, -1 or +1, applied to sky offsets. Checked
+            at construction (invariant: a literal cannot be enforced by the type).
         pupil_xy_m: Pupil coordinates in meters, shape ``(2, ...)``, at which the
             telescope surfaces are evaluated.
         path: Reference optical path identifier of the zero point, or ``""``.
-        entrance_from_detector: Static host 2 by 2 orthonormal map from detector
-            offsets to entrance offsets (the relay reflection), as nested
-            tuples of floats. It is not the sky parity.
         ote_weight_digest: Digest of the nominal pupil weight the telescope
             surfaces are made on; the surfaces' ``weight_digest`` must equal it.
         n_si_coeffs: Number of coefficients of the instrument residual that
             ``si_coeffs`` carries.
+        placement_qualified: Names from ``optixstuff.placement.COORDINATES``,
+            plus ``"edge_offset"``, that the optics' stop renderer has passed
+            an off-nominal reference test for. A fit frees only these.
     """
 
     name: eqx.AbstractVar[str]
     outline: eqx.AbstractVar[Outline]
-    parity: eqx.AbstractVar[int]
+    parity: eqx.AbstractVar[Literal[-1, 1]]
     pupil_xy_m: eqx.AbstractVar[jax.Array]
     path: eqx.AbstractVar[str]
-    entrance_from_detector: eqx.AbstractVar[
-        tuple[tuple[float, float], tuple[float, float]]
-    ]
     ote_weight_digest: eqx.AbstractVar[str]
     n_si_coeffs: eqx.AbstractVar[int]
+    placement_qualified: eqx.AbstractVar[tuple[str, ...]]
+
+    def __check_init__(self):
+        """Require what the forward reads from the optics, once, at construction.
+
+        Raises:
+            ValueError: For a parity other than -1 or +1, pupil coordinates not
+                of shape ``(2, ...)``, a missing digest or a negative
+                coefficient count (all invariant: values the types cannot
+                bound).
+        """
+        label = f"optics {self.name!r}"
+        if self.parity not in (-1, 1):
+            raise ValueError(f"{label}: parity must be -1 or +1, got {self.parity!r}")
+        if self.pupil_xy_m.ndim < 2 or self.pupil_xy_m.shape[0] != 2:
+            raise ValueError(
+                f"{label}: pupil_xy_m must have shape (2, ...), got "
+                f"{self.pupil_xy_m.shape}"
+            )
+        if not isinstance(self.ote_weight_digest, str) or not self.ote_weight_digest:
+            raise ValueError(f"{label}: ote_weight_digest must be a non-empty string")
+        count = self.n_si_coeffs
+        if (
+            isinstance(count, bool)
+            or not isinstance(count, (int, np.integer))
+            or count < 0
+        ):
+            raise ValueError(f"{label}: n_si_coeffs must be a non-negative integer")
 
     @abc.abstractmethod
     def response_at(self, nodes_nm: jax.Array) -> jax.Array:
@@ -114,8 +135,8 @@ class AbstractObservationOptics(eqx.Module):
         Args:
             nodes_nm: Wavelength nodes in nm, shape ``(Q,)``.
             offsets_arcsec: Source offsets from the optical axis on the
-                entrance frame, in arcsec, shape ``(S, 2)``, already reflected
-                by ``entrance_from_detector``; the star is a source.
+                detector frame, in arcsec, shape ``(S, 2)``; the star is a
+                source.
             registration_arcsec: Detector displacement of the image, arcsec,
                 shape ``(2,)`` as ``(x, y)`` on the detector axes.
             grid: The measured native pixel grid, crop-local, with the header
@@ -153,59 +174,6 @@ class AbstractObservationOptics(eqx.Module):
         """
 
 
-def check_observation_optics(optics: AbstractObservationOptics) -> None:
-    """Require what the forward reads from an optics, once, at assembly.
-
-    Args:
-        optics: The optics to check.
-
-    Raises:
-        TypeError: If ``optics`` is not an :class:`AbstractObservationOptics`,
-            or its ``entrance_from_detector`` is traced.
-        ValueError: For a parity other than -1 or +1, pupil coordinates not of
-            shape ``(2, ...)``, a missing digest, a negative coefficient count,
-            a non-orthonormal ``entrance_from_detector``, or a ``node_fractions``
-            that takes no ``registration_arcsec`` or no ``margin_px``.
-    """
-    if not isinstance(optics, AbstractObservationOptics):
-        raise TypeError(f"{type(optics).__name__} is not an AbstractObservationOptics")
-    label = f"optics {optics.name!r}"
-    if optics.parity not in (-1, 1):
-        raise ValueError(f"{label}: parity must be -1 or +1, got {optics.parity!r}")
-    if optics.pupil_xy_m.ndim < 2 or optics.pupil_xy_m.shape[0] != 2:
-        raise ValueError(
-            f"{label}: pupil_xy_m must have shape (2, ...), got "
-            f"{optics.pupil_xy_m.shape}"
-        )
-    if not isinstance(optics.ote_weight_digest, str) or not optics.ote_weight_digest:
-        raise ValueError(f"{label}: ote_weight_digest must be a non-empty string")
-    count = optics.n_si_coeffs
-    if isinstance(count, bool) or not isinstance(count, (int, np.integer)) or count < 0:
-        raise ValueError(f"{label}: n_si_coeffs must be a non-negative integer")
-    if not is_concrete(optics.entrance_from_detector):
-        raise TypeError(
-            f"{label}: entrance_from_detector is traced; it is static host data"
-        )
-    matrix = np.asarray(optics.entrance_from_detector, dtype=np.float64)
-    if (
-        matrix.shape != (2, 2)
-        or not np.all(np.isfinite(matrix))
-        or not np.allclose(matrix @ matrix.T, np.eye(2), rtol=0, atol=ORTHOGONAL_ATOL)
-    ):
-        raise ValueError(
-            f"{label}: entrance_from_detector must be a 2 by 2 orthonormal map, "
-            f"got {matrix.tolist()}"
-        )
-    parameters = inspect.signature(optics.node_fractions).parameters
-    for name in ("registration_arcsec", "margin_px"):
-        if name not in parameters:
-            raise ValueError(
-                f"{label}: node_fractions takes no {name}, so the "
-                f"{'detector registration' if name[0] == 'r' else 'detector margin'} "
-                "could not reach it"
-            )
-
-
 def _same_grid(a: PixelGrid, b: PixelGrid) -> bool:
     """Whether two host grids agree to the grid-ratio tolerance."""
     return (
@@ -218,6 +186,27 @@ def _same_grid(a: PixelGrid, b: PixelGrid) -> bool:
             rtol=GRID_RTOL,
             atol=GRID_RTOL,
         )
+    )
+
+
+def is_refined_with_margin(fine: PixelGrid, grid: PixelGrid, margin_px: int) -> bool:
+    """Whether ``fine`` is ``grid.refined(q, margin_px)`` for an integer ``q >= 1``.
+
+    The one test of the margin and refinement contract of ``node_fractions``,
+    shared by ``check_node_images`` and the detectors that integrate the images.
+
+    Args:
+        fine: Grid of the fine image.
+        grid: Native target grid.
+        margin_px: Native pixels of real field beyond the crop on every side.
+
+    Returns:
+        True when ``fine`` is the native grid padded by ``margin_px`` and
+        refined by an integer.
+    """
+    factor, rest = divmod(fine.shape[0], grid.shape[0] + 2 * margin_px)
+    return (
+        rest == 0 and factor >= 1 and _same_grid(fine, grid.refined(factor, margin_px))
     )
 
 
@@ -258,12 +247,7 @@ def check_node_images(
             f"node_fractions returned {images.data.shape[:2]} source and node "
             f"images for {(n_sources, n_nodes)}"
         )
-    ny = grid.shape[0]
-    factor, rest = divmod(images.grid.shape[0], ny + 2 * margin_px)
-    ok = rest == 0 and factor >= 1
-    if ok:
-        ok = _same_grid(images.grid, grid.refined(factor, margin_px))
-    if not ok:
+    if not is_refined_with_margin(images.grid, grid, margin_px):
         raise ValueError(
             f"the node images are on a grid of shape {images.grid.shape} that is "
             f"not the native grid {grid.shape} padded by margin_px={margin_px} and "

@@ -36,6 +36,8 @@ from optixstuff.detector import (
     PoissonDetector,
     align_band,
     check_electrons,
+    coadded_draw,
+    coadded_moments,
     moment_rate,
     offset_mean,
     per_pixel_rate,
@@ -83,7 +85,7 @@ from optixstuff.observation import Observation, stack_observations
 from optixstuff.observation_optics import (
     AbstractObservationOptics,
     check_node_images,
-    check_observation_optics,
+    is_refined_with_margin,
 )
 from optixstuff.observatory import (
     Observatory,
@@ -102,12 +104,8 @@ from optixstuff.performance import (
     SampledProfile,
     performance_curves,
 )
-from optixstuff.pixel_response import PixelResponse
 from optixstuff.placement import (
-    AbstractPlacement,
     Arc,
-    FittedPlacement,
-    FocalPlacement,
     Outline,
     Placement,
     Segment,
@@ -155,7 +153,12 @@ from optixstuff.status import (
     status_ok,
 )
 from optixstuff.surface import AbstractStampedOpdSurface, AbstractSurface, surface_stamp
-from optixstuff.zero_point import ReferenceAperture, ZeroPoint, check_zero_point
+from optixstuff.zero_point import (
+    ReferenceAperture,
+    ZeroPoint,
+    check_zero_point,
+    gain_stamps,
+)
 
 # Keep the PSFlet origin constant next to the pack class.
 __all__ = [  # noqa: RUF022
@@ -172,7 +175,6 @@ __all__ = [  # noqa: RUF022
     "AbstractImagingCoronagraph",
     "AbstractObservationOptics",
     "AbstractOpticalElement",
-    "AbstractPlacement",
     "AbstractPupil",
     "AbstractSceneCoronagraph",
     "AbstractSpeckleField",
@@ -197,8 +199,6 @@ __all__ = [  # noqa: RUF022
     "ExposureTime",
     "FieldDiscrepancy",
     "FocalResponse",
-    "FittedPlacement",
-    "FocalPlacement",
     "FramePlan",
     "GaussianDetector",
     "HEAD_ACCURACY",
@@ -227,7 +227,6 @@ __all__ = [  # noqa: RUF022
     "PerformanceCurves",
     "PixelDiscrepancy",
     "PixelGrid",
-    "PixelResponse",
     "Placement",
     "plane_power",
     "plane_unit",
@@ -266,7 +265,8 @@ __all__ = [  # noqa: RUF022
     "check_discrepancy",
     "check_electrons",
     "check_node_images",
-    "check_observation_optics",
+    "coadded_draw",
+    "coadded_moments",
     "check_epoch_records",
     "check_pupil_forms",
     "check_pupil_matches_frame",
@@ -275,7 +275,9 @@ __all__ = [  # noqa: RUF022
     "eligible_holdouts",
     "exposure_time",
     "frames_for_time",
+    "gain_stamps",
     "hardware_facts",
+    "is_refined_with_margin",
     "l2_norm",
     "load_psflet_pack",
     "merge_status",

@@ -70,6 +70,8 @@ class ExposureData(eqx.Module):
         flag_names: Names of the flag bits in order from least significant.
         invalid_flags: Names of the bits that make a pixel unusable.
         built_at: Static build facts made with `hwoutils.provenance.build_stamps`.
+        origin_yx: Static ``(row, column)`` of the image's first pixel on the
+            detector's native pixel array; ``(0, 0)`` for a full frame.
     """
 
     image: Image
@@ -80,6 +82,7 @@ class ExposureData(eqx.Module):
     flag_names: tuple[str, ...] = eqx.field(static=True, default=())
     invalid_flags: tuple[str, ...] = eqx.field(static=True, default=())
     built_at: Stamps = eqx.field(static=True, default=())
+    origin_yx: tuple[int, int] = eqx.field(static=True, default=(0, 0))
 
     def __init__(
         self,
@@ -93,6 +96,7 @@ class ExposureData(eqx.Module):
         flag_names=(),
         invalid_flags=(),
         built_at=(),
+        origin_yx=(0, 0),
     ):
         """Store the image, the exposure and aligned quality arrays.
 
@@ -111,11 +115,24 @@ class ExposureData(eqx.Module):
             flag_names: Bit names in order from least significant.
             invalid_flags: Flag names that invalidate a pixel.
             built_at: Static build facts shared by all draws and events.
+            origin_yx: Detector ``(row, column)`` of the image's first pixel.
 
         Raises:
             ValueError: If uncertainty planes conflict or have the wrong quantity
-                or layout, or when flags or validity do not match the image.
+                or layout, when flags or validity do not match the image, or
+                when the origin is not two non-negative integers.
         """
+        origin = tuple(origin_yx)
+        if len(origin) != 2 or any(
+            isinstance(value, bool)
+            or not isinstance(value, (int, np.integer))
+            or value < 0
+            for value in origin
+        ):
+            raise ValueError(
+                f"origin_yx must be two non-negative integers, got {origin_yx!r}"
+            )
+        self.origin_yx = (int(origin[0]), int(origin[1]))
         pixels = image.data
         if not isinstance(pixels, jax.Array) or getattr(pixels, "weak_type", False):
             image = replace(image, data=as_bulk_leaf(pixels))
@@ -285,28 +302,32 @@ class ExposureData(eqx.Module):
         center = like((grid.center_x, grid.center_y), self.exposure.pointing.roll_deg)
         return jnp.broadcast_to(center, (*self.exposure.pointing.roll_deg.shape, 2))
 
-    def sky_to_pixel(self, east_arcsec, north_arcsec) -> tuple[jax.Array, jax.Array]:
+    def sky_to_pixel(
+        self, east_arcsec, north_arcsec, parity
+    ) -> tuple[jax.Array, jax.Array]:
         """Map target-relative sky coordinates to detector pixel centers.
 
         Args:
             east_arcsec: East of the target in arcseconds.
             north_arcsec: North of the target in arcseconds.
+            parity: Detector handedness, -1 or +1, that the instrument declares.
 
         Returns:
             Pixel column and row coordinates.
         """
         self._sky_grid()
         offsets = self.exposure.pointing.detector_offsets_arcsec(
-            east_arcsec, north_arcsec
+            east_arcsec, north_arcsec, parity
         )
         return self.image.grid.unit_to_pixel(*offsets)
 
-    def pixel_to_sky(self, x_px, y_px) -> tuple[jax.Array, jax.Array]:
+    def pixel_to_sky(self, x_px, y_px, parity) -> tuple[jax.Array, jax.Array]:
         """Map detector pixel centers to target-relative sky coordinates.
 
         Args:
             x_px: Pixel column coordinate.
             y_px: Pixel row coordinate.
+            parity: Detector handedness, -1 or +1, that the instrument declares.
 
         Returns:
             East and north of the target in arcseconds.
@@ -317,7 +338,7 @@ class ExposureData(eqx.Module):
         if pointing.offset_mas is not None:
             dx, dy = mas_to_arcsec(pointing.offset_mas)
             x, y = x - dx, y - dy
-        return SkyOrientation(pointing.roll_deg).detector_to_sky(x, y)
+        return SkyOrientation(pointing.roll_deg, parity).detector_to_sky(x, y)
 
     def take(self, index: int, *, axis: str = "event") -> "ExposureData":
         """Select an event or draw and remove that axis from the image.
@@ -356,6 +377,7 @@ class ExposureData(eqx.Module):
             flag_names=self.flag_names,
             invalid_flags=self.invalid_flags,
             built_at=self.built_at,
+            origin_yx=self.origin_yx,
         )
 
 
@@ -398,7 +420,7 @@ def _require_homogeneous(first: ExposureData, current: ExposureData, item: int) 
     for field in ("variance", "flags"):
         if (getattr(first, field) is None) != (getattr(current, field) is None):
             raise ValueError(f"item {item}: {field} presence differs")
-    for field in ("flag_names", "invalid_flags", "built_at"):
+    for field in ("flag_names", "invalid_flags", "built_at", "origin_yx"):
         if getattr(first, field) != getattr(current, field):
             raise ValueError(f"item {item}: {field} differs")
     if first.flags is not None and first.flags.dtype != current.flags.dtype:
@@ -462,6 +484,7 @@ def stack_exposure_data(
         flag_names=first.flag_names,
         invalid_flags=first.invalid_flags,
         built_at=first.built_at,
+        origin_yx=first.origin_yx,
     )
 
 

@@ -224,6 +224,18 @@ def make_instrument(coronagraph, **kwargs):
 
 
 @pytest.fixture
+def record_property(record_property):
+    """Record test properties as Python values, which xdist can serialize."""
+
+    def record(name, value):
+        if isinstance(value, (np.generic, np.ndarray)):
+            value = value.tolist()
+        record_property(name, value)
+
+    return record
+
+
+@pytest.fixture
 def simple_pupil():
     """A basic 6m pupil with 14% obscuration."""
     return ox.SimplePupil(

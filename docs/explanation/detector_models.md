@@ -276,24 +276,17 @@ linearly and zero outside its wavelength range. Both constructors are
 keyword-only. `quantum_efficiency(wavelength_nm)` returns an array with
 the same shape as the input, including for constant QE.
 
-All detector classes accept an optional `PixelResponse`. Its
-`subpixel_kernel(oversample)` supplies the diffusion weights for pixel integration.
-On the detector grid, `SelectedInstrument.detector_frame` applies per-pixel gain
-followed by inter-pixel coupling. Electronic offsets are read through `detector_offset`.
-The coupling is a zero-padded 3 by 3 correlation, so charge that couples across
-the frame edge is lost there. A supplied per-pixel variance passes through the
-squared taps, which is exact for each pixel's marginal variance when the input
-pixels are independent. The correlation that coupling creates between
-neighbouring pixels is not represented, and the heads score pixels as independent.
-Because both leaves of `PixelResponse` are fit leaves, a fit that frees one cannot
-use an expected-information stage.
+On the detector grid, `SelectedInstrument.detector_frame` applies the per-pixel
+gain of the installed response records. Electronic offsets are read through
+`detector_offset`. Charge diffusion and inter-pixel coupling belong to the
+integrating detector in chargedup, not to the optixstuff detectors.
 
 A `Rates` record carries a static `frame` tag: `"detector"` once `detector_frame`
-has applied the installed pixel records and response, `"raw"` for everything
-else, including the output of `electrons`. When a pixel record or a pixel response
-is installed, `snr`, `exposure_time` and the detector scores refuse raw electrons,
-which would otherwise skip them, and `detector_frame` refuses rates already in the
-detector frame. With nothing installed, raw electrons pass as before.
+has applied the installed pixel records, `"raw"` for everything else, including
+the output of `electrons`. When a pixel record is installed, `snr` and
+`exposure_time` refuse raw electrons, which would otherwise skip it, and
+`detector_frame` refuses rates already in the detector frame. With nothing
+installed, raw electrons pass as before.
 
 ### The yield call
 

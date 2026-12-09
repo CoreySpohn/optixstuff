@@ -229,7 +229,7 @@ from optixstuff import Pointing
 imager_view = observatory.select("imager")
 wavelengths = np.linspace(470.0, 630.0, 200)
 rolls = np.linspace(0.0, 360.0, 181)
-planet_xy = np.array([[float(v) for v in Pointing(r).detector_offsets_arcsec(0.10, 0.05)] for r in rolls])
+planet_xy = np.array([[float(v) for v in Pointing(r).detector_offsets_arcsec(0.10, 0.05, -1)] for r in rolls])
 read_detector = ox.Detector(pixel_scale_arcsec=0.01, shape=(8, 8), qe=0.9, read_time_s=20.0, overlaps_read=False)
 counts = np.arange(1, 7)
 plans = [ox.FramePlan(100.0, float(n)) for n in counts]

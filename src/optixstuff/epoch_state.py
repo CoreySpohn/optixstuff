@@ -45,9 +45,7 @@ class TelescopeEpoch(Module):
     name: str = field(static=True, kw_only=True)
 
     def __check_init__(self):
-        """Require a surface and a valid name."""
-        if not isinstance(self.surface, AbstractSurface):
-            raise TypeError("surface must be an AbstractSurface")
+        """Require a valid name."""
         check_name(self.name, "TelescopeEpoch")
 
 
@@ -74,8 +72,7 @@ class InstrumentState(Module):
     name: str = field(static=True, kw_only=True)
 
     def __check_init__(self):
-        """Require a pupil-plane placement, a scalar offset and valid names."""
-        _require_pupil_placement(self.placement)
+        """Require a scalar offset and valid names."""
         if self.edge_offset_m.ndim != 0:
             raise ValueError("edge_offset_m must be a scalar")
         check_name(self.instrument, "InstrumentState instrument")
@@ -108,37 +105,11 @@ class InstrumentEpoch(Module):
         check_name(self.name, "InstrumentEpoch")
 
 
-def _require_pupil_placement(placement) -> None:
-    # A focal placement is a second image-displacement owner, not a stop state.
-    if not isinstance(placement, Placement):
-        raise TypeError(
-            f"placement must be a pupil-plane Placement, got "
-            f"{type(placement).__name__}; the image registration lives on "
-            "the detector, not in a state"
-        )
-
-
 def _check_unique(records, what) -> None:
     names = [record.name for record in records]
     duplicated = sorted({n for n in names if names.count(n) > 1})
     if duplicated:
         raise ValueError(f"duplicate {what} names {duplicated}")
-
-
-def _check_no_element_offsets(instrument: Instrument, telescope: Telescope) -> None:
-    owners = [
-        element.name or type(element).__name__
-        for element in (
-            *telescope.attenuating_elements,
-            *instrument.attenuating_elements,
-        )
-        if element.image_offset_mas is not None
-    ]
-    if owners:
-        raise ValueError(
-            f"elements {owners} set image_offset_mas; a fitted model keeps one "
-            "displacement owner per instrument, the detector registration"
-        )
 
 
 def _check_states(instrument: Instrument, outline: Outline, states) -> None:
@@ -150,7 +121,7 @@ def _check_states(instrument: Instrument, outline: Outline, states) -> None:
             )
         if state.outline_digest != outline.digest:
             raise ValueError(f"state {state.name!r} was made for another outline")
-        if state.placement.frame != outline.frame or outline.unit != Placement.unit:
+        if state.placement.frame != outline.frame or outline.unit != "m":
             raise ValueError(
                 f"state {state.name!r} placement frame {state.placement.frame!r} "
                 f"does not match outline frame {outline.frame!r} in meters"
@@ -195,11 +166,11 @@ def check_epoch_records(
         instrument_epochs: ``InstrumentEpoch`` records.
 
     Raises:
-        ValueError: On duplicate names within a record kind, an image offset on
-            any attenuating element, a state or epoch of another instrument, a
-            state made for another outline or frame, or epochs that disagree on
-            size. Whether a baseline leaf is free is the fit's to guard: a
-            traced leaf may be a jit input rather than a free parameter.
+        ValueError: On duplicate names within a record kind, a state or epoch
+            of another instrument, a state made for another outline or frame,
+            or epochs that disagree on size. Whether a baseline leaf is free is
+            the fit's to guard: a traced leaf may be a jit input rather than a
+            free parameter.
     """
     telescope_epochs = tuple(telescope_epochs)
     states = tuple(states)
@@ -207,6 +178,5 @@ def check_epoch_records(
     _check_unique(telescope_epochs, "telescope epoch")
     _check_unique(states, "instrument state")
     _check_unique(instrument_epochs, "instrument epoch")
-    _check_no_element_offsets(instrument, telescope)
     _check_states(instrument, outline, states)
     _check_epochs(instrument, instrument_epochs)

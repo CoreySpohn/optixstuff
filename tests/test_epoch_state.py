@@ -109,19 +109,6 @@ REFUSALS = {
         lambda: _check(instrument_epochs=(_epoch("e0"), _epoch("e0"))),
         "duplicate instrument epoch",
     ),
-    "element-image-offset": (
-        "_check_no_element_offsets",
-        lambda: _check(
-            instrument=_instrument(
-                attenuating_elements=(
-                    ox.ConstantThroughput(
-                        throughput=1.0, name="wedge", image_offset_mas=(1.0, 0.0)
-                    ),
-                )
-            )
-        ),
-        "wedge",
-    ),
     "state-of-another-instrument": (
         "_check_states",
         lambda: _check(states=(_state(instrument="other"),)),
@@ -163,11 +150,6 @@ REFUSALS = {
         lambda: _check(instrument_epochs=(_epoch("e0", n=3), _epoch("e1", n=4))),
         "disagree",
     ),
-    "focal-placement-in-state": (
-        "_require_pupil_placement",
-        lambda: _state(placement=ox.FocalPlacement()),
-        "detector",
-    ),
 }
 
 
@@ -198,13 +180,11 @@ def test_valid_records_pass_and_single_fields_are_refused():
     """Fails if the accepted configuration is refused or a field rule is lost.
 
     The assembled model of two telescope epochs, one state and two instrument
-    epochs passes. Each field rule (surface type, scalar edge offset, name
+    epochs passes. Each field rule (scalar edge offset, name
     syntax, coefficient rank) refuses its own bad input.
     """
     _check()
     _check(telescope=_telescope(None), telescope_epochs=())
-    with pytest.raises(TypeError, match="AbstractSurface"):
-        ox.TelescopeEpoch(jnp.ones(2), name="t")
     with pytest.raises(ValueError, match="scalar"):
         _state(edge_offset_m=(0.1, 0.2))
     with pytest.raises(ValueError, match="name"):

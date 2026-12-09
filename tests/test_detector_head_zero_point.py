@@ -146,11 +146,16 @@ def test_h17_calibration_and_provenance():
 
 @FLOAT64
 def test_h28_gain_changes_the_stamps_and_the_check():
-    """Zero points that differ only in gain are told apart by the observation."""
+    """Zero points that differ only in gain are told apart by stamps and the digest."""
     detector = make_detector(ox.DeliveredVarianceDetector, (1, 2))
     data, plan = delivered(detector, [[[6.0, 8.0]]], [[[4.0, 4.0]]])
     first, second = zero_point(gain=2.0), zero_point(gain=4.0)
-    assert first.built_at == second.built_at
+    differing = {
+        label
+        for (label, a), (_, b) in zip(first.built_at, second.built_at, strict=True)
+        if a != b
+    }
+    assert differing == {"gain"}  # the detector owns the gain; the stamp records it
     one = detector.bind(data, plan, variance_source="delivered", zero_point=first)
     two = detector.bind(data, plan, variance_source="delivered", zero_point=second)
     facts = dict(one.built_at)

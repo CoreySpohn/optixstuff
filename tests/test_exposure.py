@@ -345,14 +345,14 @@ def test_pointing_offsets_are_structural_and_the_sign_anchor_holds():
     assert jax.tree.structure(bare) != jax.tree.structure(zero)
     east, north = jnp.array([0.1, -0.2]), jnp.array([0.3, 0.05])
     for a, b in zip(
-        bare.pointing.detector_offsets_arcsec(east, north),
-        zero.pointing.detector_offsets_arcsec(east, north),
+        bare.pointing.detector_offsets_arcsec(east, north, -1),
+        zero.pointing.detector_offsets_arcsec(east, north, -1),
         strict=True,
     ):
         np.testing.assert_array_equal(a, b)
     one_pixel_mas = 0.05 * 1000.0
     rolled = event(pointing=ox.Pointing(90.0, (one_pixel_mas, 0.0)))
-    x, y = jax.jit(lambda e: e.pointing.detector_offsets_arcsec(0.0, 0.0))(rolled)
+    x, y = jax.jit(lambda e: e.pointing.detector_offsets_arcsec(0.0, 0.0, -1))(rolled)
     np.testing.assert_allclose([x, y], [0.05, 0.0], rtol=float(ulps(4, 1.0)), atol=0)
 
 

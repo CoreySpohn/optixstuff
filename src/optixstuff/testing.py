@@ -20,7 +20,6 @@ from optixstuff.data import ExposureData
 from optixstuff.detector import AbstractDetector
 from optixstuff.information import AbstractInformation
 from optixstuff.observation import Observation, stack_observations
-from optixstuff.rates import _in_frame
 from optixstuff.status import INFEASIBLE_RATE
 
 __all__ = [
@@ -197,14 +196,10 @@ def check_detector_contract(
 ) -> None:
     """Exercise a bound exposure through the detector's declared capabilities.
 
-    A detector with a ``pixel_response`` must refuse raw electrons in every
-    score, naming ``detector_frame``; pass it rates in the detector frame.
-
     Args:
         detector: Detector instance from any package.
         observation: Valid bound exposure at an interior point of the law.
-        rates: Band-integrated electron rates for that exposure, in the detector
-            frame when a pixel response is installed.
+        rates: Band-integrated electron rates for that exposure.
         key: JAX random key for the draw.
         require_count_law_declaration: Require the detector or an intermediate
             base to declare count_law explicitly.
@@ -293,17 +288,6 @@ def check_detector_contract(
         if detector.has_factor:
             factored = information.factor_transpose(information.factor(tangent))
             _check_information_shape(factored, tangent, detector.count_law)
-    if detector.pixel_response is not None:
-        raw = _in_frame(rates, "raw")
-        scores = [detector.log_prob, detector.status]
-        if detector.pixels_independent:
-            scores.append(detector.pixel_log_prob)
-        if detector.has_information:
-            scores.append(detector.information)
-        for score in scores:
-            _check_refusal(
-                lambda score=score: score(observation, raw), "detector_frame"
-            )
 
 
 def _check_information_shape(product, tangent, count_law):
@@ -642,6 +626,7 @@ def check_standard_deviation_binding(
         flag_names=data.flag_names,
         invalid_flags=data.invalid_flags,
         built_at=data.built_at,
+        origin_yx=data.origin_yx,
     )
     _check_refusal(
         lambda: ExposureData(data.image, data.exposure, variance=deviation, **quality),

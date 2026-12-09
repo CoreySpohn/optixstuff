@@ -134,12 +134,10 @@ def _statistics(rates, hardware, frame_time_s, post_processing, conditions, unve
         electrons = detector.electrons(rates)
         if selected:
             electrons = hardware.detector_frame(electrons, conditions=conditions)
-    installed = detector.pixel_response is not None or (
-        selected and _pixel_records(hardware.instrument)
-    )
+    installed = selected and _pixel_records(hardware.instrument)
     if installed and electrons.frame != "detector":
         raise ValueError(
-            "raw electron rates skip the installed pixel records or pixel response: "
+            "raw electron rates skip the installed pixel records: "
             "give photon rates with a SelectedInstrument, or the electrons from "
             "SelectedInstrument.detector_frame"
         )

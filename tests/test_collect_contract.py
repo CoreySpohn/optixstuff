@@ -132,11 +132,10 @@ def test_tags_follow_the_values_and_die_on_resampling():
         image, PixelGrid.regular((2, 3), 1.0, "arcsec"), reconstruction="linear"
     )
     assert shifted.cutoff_cycles_per_sample is None
-    # Metadata written before the tags existed still rebuilds an image.
+    # Metadata that omits a field is refused, not defaulted.
     old = (image.grid, image.leading_axes, image.measure, image.quantity, "nearest")
-    rebuilt = Image.tree_unflatten(old, (image.data,))
-    assert rebuilt.footprint is None
-    assert rebuilt.cutoff_cycles_per_sample is None
+    with pytest.raises(ValueError):
+        Image.tree_unflatten(old, (image.data,))
 
 
 def test_padded_adds_native_margin_without_moving_pixels():
@@ -167,7 +166,6 @@ def test_padded_adds_native_margin_without_moving_pixels():
 )
 def test_existing_detectors_keep_their_behaviour(detector):
     """Fails if a contract default changes what an existing detector reports."""
-    assert detector.correlated is False
     grid = PixelGrid.regular((2, 2), 1.0, "arcsec")
     image = Image(
         jnp.ones((2, 2)), grid, (), Measure.integral(), "electron/s", "nearest"
@@ -188,9 +186,6 @@ def test_existing_detectors_keep_their_behaviour(detector):
     assert native.grid == grid
     assert native.footprint == "box"
     detector.check_zero_point(None)  # no gain or readout state to compare
-    values = jnp.asarray([1.0, 391.0])
-    np.testing.assert_array_equal(detector.electrons_to_dn(values), values)
-    np.testing.assert_array_equal(detector.dn_to_electrons(values), values)
 
 
 @pytest.mark.parametrize(

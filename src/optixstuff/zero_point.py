@@ -17,6 +17,7 @@ from hwoutils.provenance import (
     Stamps,
     build_stamps,
     check_stamps,
+    merge_stamps,
     stamp_tree,
 )
 from jax.typing import ArrayLike
@@ -71,9 +72,42 @@ class ReferenceAperture(eqx.Module):
             raise ValueError("aperture configuration must be nonempty")
 
 
-def _zero_point_stamps(band: Band, nodes_nm: Array, path: str | Digest) -> Stamps:
-    return build_stamps(
-        band_low=band.low_nm, band_high=band.high_nm, nodes=nodes_nm, path=path or None
+_REFERENCE_LABELS = ("band_low", "band_high", "nodes", "path")
+
+
+def gain_stamps(gain: ArrayLike | None, readout: str = "") -> Stamps:
+    """Build stamps of the detector facts a data conversion depends on.
+
+    The detector owns the gain and the readout; a zero point records them as
+    stamps, and a detector compares its own with ``check_stamps`` on these
+    labels.
+
+    Args:
+        gain: Electrons per data count, or None when unknown or traced.
+        readout: Readout configuration label, or ``""`` when not recorded.
+
+    Returns:
+        Sorted stamps for the ``gain`` and ``readout`` labels.
+    """
+    known = gain is not None and not is_traced(gain)
+    return build_stamps(gain=float(gain) if known else None, readout=readout or None)
+
+
+def _zero_point_stamps(
+    band: Band,
+    nodes_nm: Array,
+    path: str | Digest,
+    gain: ArrayLike | None = None,
+    readout: str = "",
+) -> Stamps:
+    return merge_stamps(
+        build_stamps(
+            band_low=band.low_nm,
+            band_high=band.high_nm,
+            nodes=nodes_nm,
+            path=path or None,
+        ),
+        gain_stamps(gain, readout),
     )
 
 
@@ -105,12 +139,10 @@ class ZeroPoint(eqx.Module):
         data_unit: Surface-brightness unit, such as "MJy/sr", if calibrated.
         data_per_electron_rate: Surface brightness per electron/s per pixel.
         provenance: Free-text calibration metadata as key-value pairs.
-        built_at: Build stamps for the band, nodes and reference path.
+        built_at: Build stamps for the band, nodes, reference path and the
+            detector's gain and readout label (the detector owns both; see
+            ``AbstractDetector.check_zero_point``).
         reference_spectrum: Spectral convention of the reference source.
-        gain_e_per_dn: Electrons per data count of the header calibration, or
-            None when the zero point was built from an electron rate alone.
-        readout: Readout configuration the gain was measured for, or ``""``
-            when it was not recorded.
     """
 
     band: Band = eqx.field(static=True)
@@ -128,11 +160,6 @@ class ZeroPoint(eqx.Module):
     provenance: tuple[tuple[str, str], ...] = eqx.field(static=True)
     built_at: Stamps = eqx.field(static=True)
     reference_spectrum: Literal["flat_fnu"] = eqx.field(static=True, default="flat_fnu")
-    gain_e_per_dn: Array | None = eqx.field(
-        converter=lambda value: None if value is None else as_float_leaf(value),
-        default=None,
-    )
-    readout: str = eqx.field(static=True, default="")
 
     def __check_init__(self):
         """Check calibration shapes and concrete values."""
@@ -229,8 +256,8 @@ class ZeroPoint(eqx.Module):
             data_unit: Surface-brightness unit when header calibration is supplied.
             provenance: Free-text calibration metadata as key-value pairs.
             path: Reference optical path identifier or digest. Empty means unknown.
-            readout: Readout configuration the gain was measured for; stamped
-                with the gain value so a live gain can be checked against it.
+            readout: Label of the readout configuration the gain was measured
+                for, stamped with the gain so the detector can check its own.
 
         Returns:
             Zero point with the reference rates, gains and build stamps.
@@ -312,50 +339,8 @@ class ZeroPoint(eqx.Module):
             data_unit=None if k is None else data_unit,
             data_per_electron_rate=k,
             provenance=tuple(provenance),
-            built_at=_zero_point_stamps(band, stamp_nodes, path),
-            gain_e_per_dn=None
-            if gain is None
-            else jnp.asarray(as_float_leaf(gain), dtype=dtype),
-            readout=readout,
+            built_at=_zero_point_stamps(band, stamp_nodes, path, gain, readout),
         )
-
-    def require_gain(self, gain: ArrayLike, readout: str | None = None) -> None:
-        """Refuse a live gain or readout that differs from the stamped one.
-
-        The data conversion holds the header gain. Electrons per data count
-        that changed since the calibration would leave the electron yield of
-        a data image stale, so a caller that uses a live gain checks it here.
-
-        Args:
-            gain: Live electrons per data count, a concrete scalar.
-            readout: Live readout configuration; not compared when None.
-
-        Raises:
-            ValueError: If the zero point stamps no gain, or the gain is not a
-                concrete scalar.
-            StampMismatchError: If the gain or the readout differs.
-        """
-        if self.gain_e_per_dn is None:
-            raise ValueError("zero point stamps no gain: it has no header calibration")
-        _require_scalar("gain", gain)
-        if is_traced(gain) or is_traced(self.gain_e_per_dn):
-            raise ValueError("the gain check needs concrete values")
-        stamped = float(self.gain_e_per_dn)
-        if not np.isclose(
-            float(gain),
-            stamped,
-            rtol=64 * np.finfo(self.gain_e_per_dn.dtype).eps,
-            atol=0,
-        ):
-            raise StampMismatchError(
-                f"live gain {float(gain)} e/DN differs from the zero point's "
-                f"{stamped} e/DN"
-            )
-        if readout is not None and readout != self.readout:
-            raise StampMismatchError(
-                f"live readout {readout!r} differs from the zero point's "
-                f"{self.readout!r}"
-            )
 
     def with_reference_fraction(self, reference_fraction: ArrayLike) -> ZeroPoint:
         """Re-express the node gains for a live reference fraction.
@@ -445,21 +430,16 @@ class ZeroPoint(eqx.Module):
     def conversion_digest(self) -> str:
         """Digest the value of the data conversion, which ``built_at`` omits.
 
-        Two zero points built from one reference with different gains carry
-        the same ``built_at``; this digest tells them apart.
+        Two zero points built from one reference with different header
+        conversions carry the same band, nodes and path stamps; this digest
+        tells them apart.
 
         Returns:
-            A typed digest of ``data_unit``, ``data_per_electron_rate`` and the
-            stamped gain and readout, or ``UNKNOWN`` when a value is traced.
+            A typed digest of ``data_unit`` and ``data_per_electron_rate``, or
+            ``UNKNOWN`` when a value is traced.
         """
         return stamp_tree(
-            (
-                self.data_unit,
-                self.data_per_electron_rate,
-                self.gain_e_per_dn,
-                self.readout,
-            ),
-            label="conversion",
+            (self.data_unit, self.data_per_electron_rate), label="conversion"
         )
 
     def to_data(self, rate_e_per_s: ArrayLike) -> Array:
@@ -510,7 +490,10 @@ def check_zero_point(
     nodes = quadrature.nodes_nm[row]
     weights = np.asarray(quadrature.weights_nm[row])
     unverified = check_stamps(
-        zero_point.built_at, _zero_point_stamps(band, nodes, path), what="zero point"
+        zero_point.built_at,
+        _zero_point_stamps(band, nodes, path),
+        what="zero point",
+        labels=_REFERENCE_LABELS,
     )
     rtol = 64 * np.finfo(zero_point.reference_node_rates.dtype).eps
     stored = np.asarray(zero_point.reference_node_rates, dtype=np.float64)

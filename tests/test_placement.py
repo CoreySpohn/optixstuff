@@ -1,6 +1,5 @@
 """Code verification of placement charts and outlines."""
 
-import equinox as eqx
 import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
@@ -8,7 +7,8 @@ import numpy as np
 import pytest
 from hwoutils.testing import ulps
 
-from optixstuff import Arc, FittedPlacement, FocalPlacement, Outline, Placement, Segment
+from optixstuff import Arc, Outline, Placement, Segment
+from optixstuff.placement import COORDINATE_LEAVES, COORDINATES
 
 PIVOT = (1.5, -0.5)
 EXTENT = 8.0  # largest coordinate magnitude in the fixtures, in meters
@@ -129,7 +129,15 @@ def test_pivot_is_invariant_and_fixed(precision):
         atol=_tol(precision, 2),
         rtol=0,
     )
-    moved = placement.about((-2.0, 3.0))
+    new_pivot = jnp.asarray((-2.0, 3.0), precision)
+    moved = Placement(
+        shift_m=placement.apply(new_pivot) - new_pivot,
+        clock_rad=placement.clock_rad,
+        log_magnification=placement.log_magnification,
+        shear=placement.shear,
+        pivot_m=(-2.0, 3.0),
+        frame=placement.frame,
+    )
     np.testing.assert_allclose(
         moved.apply(points), placement.apply(points), atol=_tol(precision, 4), rtol=0
     )
@@ -141,98 +149,16 @@ def test_pivot_is_invariant_and_fixed(precision):
     )
 
 
-@vv.case("placement-chart", "code-verification")
-def test_prior_scaled_increments_round_trip(precision):
-    """Fails if the scaling is not nominal plus scale times increment.
+def test_every_coordinate_names_a_placement_leaf():
+    """Fails if a coordinate name has no leaf to free, or a leaf no name.
 
-    Six increments of different sizes against six scales that span two
-    decades give back the same increments through ``increments``, to 4 ULP
-    of the coordinate over its scale (basis: one product, one sum, one
-    difference and one quotient; the difference cancels the nominal).
-    The map is differentiable at zero shear (no NaN from the shear norm).
-
-    Args:
-        precision: Active floating-point dtype.
+    Truth: the six names of ``COORDINATES`` map onto exactly the four array
+    leaves of ``Placement``, and the vector holds one entry per name.
     """
-    nominal = _placement(precision, shear=(0.0, 0.0))
-    scale = np.array([0.01, 0.02, 0.003, 0.05, 0.1, 0.2])
-    z = jnp.asarray([1.0, -2.0, 0.5, 3.0, -0.25, 0.75], precision)
-    placement = nominal.displaced(z, scale)
-    expected = nominal.vector() + jnp.asarray(scale, precision) * z
-    np.testing.assert_array_equal(placement.vector(), expected)
-    # Subtracting the nominal cancels, so the error is a few ULP of the
-    # coordinate divided by its scale.
-    tol = np.asarray(ulps(4, jnp.abs(nominal.vector()) + jnp.abs(expected))) / scale
-    err = np.abs(np.asarray(placement.increments(nominal, scale) - z, np.float64))
-    assert np.all(err <= tol)
-    grad = jax.jacfwd(
-        lambda v: nominal.displaced(v, scale).apply(jnp.ones(2, precision))
-    )(z)
-    assert np.all(np.isfinite(np.asarray(grad)))
-    with pytest.raises(ValueError, match="share type, pivot and frame"):
-        placement.increments(nominal.about((0.0, 0.0)), scale)
-    with pytest.raises(ValueError, match="shape"):
-        nominal.displaced(1.0, scale)  # a scalar is not broadcast
-
-
-@vv.case("placement-chart", "code-verification")
-def test_fitted_coordinate_is_one_prior_scaled_leaf_of_qualified_names(precision):
-    """Fails if z is not nominal plus scale times z on the named coordinates only.
-
-    Two coordinates (clock and the second shear entry) are fitted with their
-    own scales; the other four stay at the nominal exactly. The placement
-    equals ``displaced`` with the increments on those two slots (exact: one
-    product and one sum on the same rounded values), ``z`` is the only leaf
-    and its gradient is the scale times the coordinate sensitivity (finite),
-    a coordinate the renderer has not qualified is refused, and so are
-    repeated or unknown names and a wrong-sized scale or ``z``. The mutant
-    that applies a scalar increment to all six coordinates moves the shift too.
-
-    Args:
-        precision: Active floating-point dtype.
-    """
-    nominal = _placement(precision)
-    qualified = ("clock", "shear_xy", "shift_x")
-    scale = np.array([0.02, 0.1])
-    fit = FittedPlacement.from_nominal(
-        nominal, ("clock", "shear_xy"), scale, qualified=qualified
-    )
-    assert [leaf.shape for leaf in jax.tree_util.tree_leaves(fit)] == [(2,)]
-    np.testing.assert_array_equal(fit.placement().vector(), nominal.vector())
-    z = jnp.asarray([1.5, -2.0], precision)
-    moved = FittedPlacement.from_nominal(
-        nominal, ("clock", "shear_xy"), scale, qualified=qualified, z=z
-    ).placement()
-    full = jnp.zeros(6, precision).at[jnp.asarray([2, 5])].set(z)
-    expected = nominal.displaced(full, np.array([1, 1, 0.02, 1, 1, 0.1]))
-    np.testing.assert_array_equal(moved.vector(), expected.vector())
-    np.testing.assert_array_equal(moved.shift_m, nominal.shift_m)
-    assert type(moved) is Placement and moved.frame == nominal.frame
-    grad = jax.jacfwd(
-        lambda v: eqx.tree_at(lambda f: f.z, fit, v).placement().vector()
-    )(z)
-    assert np.all(np.isfinite(np.asarray(grad)))
-    np.testing.assert_allclose(grad[2, 0], 0.02, rtol=0, atol=float(_tol(precision, 4)))
-    with pytest.raises(ValueError, match="not qualified"):
-        FittedPlacement.from_nominal(
-            nominal, ("log_magnification",), [0.1], qualified=qualified
-        )
-    with pytest.raises(ValueError, match="distinct names"):
-        FittedPlacement.from_nominal(
-            nominal, ("clock", "clock"), [0.1, 0.1], qualified=qualified
-        )
-    with pytest.raises(ValueError, match="distinct names"):
-        FittedPlacement.from_nominal(nominal, ("roll",), [0.1], qualified=("roll",))
-    with pytest.raises(ValueError, match="scale"):
-        FittedPlacement.from_nominal(
-            nominal, ("clock",), [0.1, 0.2], qualified=qualified
-        )
-    with pytest.raises(ValueError, match="scale"):
-        FittedPlacement.from_nominal(nominal, ("clock",), [-0.1], qualified=qualified)
-    with pytest.raises(ValueError, match="z must"):
-        FittedPlacement.from_nominal(
-            nominal, ("clock",), [0.1], qualified=qualified, z=jnp.zeros(3, precision)
-        )
+    leaves = {"shift_m", "clock_rad", "log_magnification", "shear"}
+    assert set(COORDINATE_LEAVES) == set(COORDINATES)
+    assert set(COORDINATE_LEAVES.values()) == leaves
+    assert Placement().vector().shape == (len(COORDINATES),)
 
 
 @vv.case("placement-chart", "code-verification")
@@ -320,12 +246,12 @@ def test_edge_offset_is_a_part_property_scaled_by_magnification(precision):
 
 
 @vv.case("placement-chart", "code-verification")
-def test_focal_outline_in_mas_and_unit_mismatch(precision):
-    """Fails if a focal outline is not placed in its own unit or frame.
+def test_outline_placement_and_frame_mismatch(precision):
+    """Fails if an outline is placed in another unit or frame than its own.
 
-    A square in mas, placed by a focal placement with a quarter-turn clock
-    about the origin, lands on the rotated square to 4 ULP of its extent. A
-    meter placement, or a placement in another frame, is refused.
+    A square in meters, placed with a quarter-turn clock about the origin,
+    lands on the rotated square to 4 ULP of its extent. A placement in another
+    frame, or an outline in mas, is refused.
 
     Args:
         precision: Active floating-point dtype.
@@ -338,20 +264,23 @@ def test_focal_outline_in_mas_and_unit_mismatch(precision):
                 for a, b in zip(corners, corners[1:] + corners[:1], strict=True)
             ]
         ],
-        unit="mas",
+        unit="m",
         frame="mask",
     )
-    placement = FocalPlacement(
-        clock_rad=jnp.asarray(np.pi / 2, precision), frame="mask"
-    )
+    placement = Placement(clock_rad=jnp.asarray(np.pi / 2, precision), frame="mask")
     (points,) = square.boundary(placement)
     rotated = np.array([(10.0, -20.0), (10.0, 20.0), (-10.0, 20.0), (-10.0, -20.0)])
     tol = float(ulps(4, jnp.asarray(20.0, precision)))
     np.testing.assert_allclose(points, rotated, atol=tol, rtol=0)
     with pytest.raises(ValueError, match="does not match outline"):
-        square.boundary(Placement(frame="mask"))
+        square.boundary(Placement(frame="other"))
+    in_mas = Outline.from_loops(
+        [[Segment((0, 0), (1, 0)), Segment((1, 0), (0, 1)), Segment((0, 1), (0, 0))]],
+        unit="mas",
+        frame="mask",
+    )
     with pytest.raises(ValueError, match="does not match outline"):
-        square.boundary(FocalPlacement(frame="other"))
+        in_mas.boundary(Placement(frame="mask"))
 
 
 def test_outline_construction_refusals():
