@@ -206,6 +206,27 @@ def test_pixel_correction_and_shot_noise(precision, kind):
     )
 
 
+def test_detector_offset_scales_with_live_time(precision):
+    """Fails if detector offsets omit exposure scaling or mix band times.
+
+    Allow one ULP for scaling and two ULPs for scaling and adding to the mean.
+    """
+    selected = _selected(_record(precision, kind="offset"), head=ox.GaussianDetector)
+    rate = selected.detector_offset()
+    offset = selected.detector_offset(live_time_s=100.0)
+    _assert_ulps(offset, 100.0 * rate, precision, n=1)
+
+    band_offset = selected.detector_offset(live_time_s=_array([10.0, 100.0], precision))
+    _assert_ulps(band_offset, jnp.stack([10.0 * rate, 100.0 * rate]), precision, n=1)
+    assert _selected().detector_offset(live_time_s=100.0) is None
+
+    result = selected.detector_frame(_rates(precision))
+    plan = ox.FramePlan(10.0, 10)
+    mean, _ = selected.detector.mean_and_variance(result, plan)
+    offset_mean, _ = selected.detector.mean_and_variance(result, plan, offset=offset)
+    _assert_ulps(offset_mean, mean + 100.0 * rate, precision, n=2)
+
+
 @vv.case("detector-readout", "code-verification")
 def test_stacked_pixel_corrections(precision):
     """Fails for overwritten maps, ignored coefficients, or incorrect placement.

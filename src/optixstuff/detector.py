@@ -331,7 +331,10 @@ class AbstractDetector(eqx.Module):
         Args:
             rates: Band-integrated Rates in electron/s.
             plan: Integration plan for these moments.
-            offset: Electronic offset added to the mean in the observable unit.
+            offset: Electronic offset per pixel for the exposure, in electrons
+                (counted frames for a count law).
+                ``SelectedInstrument.detector_offset(live_time_s=...)`` returns
+                the offset in electrons.
             variance: Delivered variance when the law requires it.
             sum_bands: Whether to sum the independent band moments on axis zero.
 
@@ -350,7 +353,10 @@ class AbstractDetector(eqx.Module):
             key: JAX PRNG key.
             rates: Per-pixel Rates in electron/s.
             plan: Integration plan for the draw.
-            offset: Electronic term added to the draw.
+            offset: Electronic offset per pixel for the exposure, in electrons
+                (counted frames for a count law).
+                ``SelectedInstrument.detector_offset(live_time_s=...)`` returns
+                the offset in electrons.
             variance: Delivered variance when the law requires it.
 
         Returns:
@@ -450,9 +456,11 @@ class AbstractDetector(eqx.Module):
         Args:
             observation: Bound exposure.
             rates: Band-integrated Rates in electron/s per pixel.
-            offset: Electronic term in the observable unit (electrons or counted
-                frames). A count law accepts only a concrete value equal to the
-                pedestal given to ``bind``, or None.
+            offset: Electronic offset per pixel for the exposure, in electrons
+                (counted frames for a count law).
+                ``SelectedInstrument.detector_offset(live_time_s=...)`` returns
+                the offset in electrons. A count law accepts only the concrete
+                pedestal given to ``bind`` or None.
 
         Returns:
             Scalar joint score, or negative infinity at a trial wall.
@@ -1249,7 +1257,7 @@ class IdealDetector(_PoissonDetector):
     def draw(
         self, key: Array, rates: Rates, plan: FramePlan, *, offset=None, variance=None
     ) -> Array:
-        """Draw only Poisson source electrons of shape ``(W, *spatial)``.
+        """Draw Poisson source electrons and add the offset when given.
 
         The total rate is floored as in ``AbstractDetector.draw``, and a total
         below the floor raises.
@@ -1262,7 +1270,8 @@ class IdealDetector(_PoissonDetector):
             variance: Reserved for laws using delivered variance.
 
         Returns:
-            Poisson electron counts, shape ``(W, *spatial)``.
+            Poisson electron counts with any supplied offset added, shape
+            ``(W, *spatial)``.
         """
         _require_concrete_offset(self, offset)
         if variance is not None:

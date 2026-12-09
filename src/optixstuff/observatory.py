@@ -672,17 +672,26 @@ class SelectedInstrument(eqx.Module):
         return _in_frame(result, "detector")
 
     def detector_offset(
-        self, *, conditions: Mapping[str, ArrayLike] | None = None
+        self,
+        *,
+        conditions: Mapping[str, ArrayLike] | None = None,
+        live_time_s: ArrayLike | None = None,
     ) -> Array | None:
         """Sum the installed electronic offset maps on detector pixels.
+
+        Pass ``live_time_s`` for detector scores, which take offsets in electrons.
 
         Args:
             conditions: Exposure coordinates accepted by detector_frame, which
                 handles the domain status for the same trial.
+            live_time_s: Exposure live time in seconds (frame time times frame
+                count), scalar or shape (W,) with one value per band. None
+                returns the offset rate.
 
         Returns:
-            Offset in electron/s per pixel, or None when no offsets are installed.
-            Detector scoring accepts an offset in its observable unit.
+            Offset in electrons per pixel when live time is given, or electron/s
+            per pixel otherwise. Shape (W, ny, nx) for per-band times and
+            (ny, nx) otherwise. None when no offsets are installed.
 
         Raises:
             ValueError: If an offset record does not fit the detector or the
@@ -700,7 +709,9 @@ class SelectedInstrument(eqx.Module):
                     jnp.zeros(shape, dtype=local.dtype), local, record.origin_yx
                 )
                 offset = placed if offset is None else offset + placed
-        return offset
+        if offset is None or live_time_s is None:
+            return offset
+        return offset * jnp.asarray(live_time_s)[..., None, None]
 
     @property
     def pupil_match(self) -> str:

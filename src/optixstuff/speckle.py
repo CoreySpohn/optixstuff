@@ -17,19 +17,30 @@ import numpy as np
 from equinox import AbstractVar
 from hwoutils.epoch import Epoch, elapsed_seconds
 from hwoutils.leaves import as_complex_leaf, as_float_leaf, require_range
+from hwoutils.numerics import ulp
 from hwoutils.precision import like
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
 from optixstuff.grids import Image, Measure, PixelGrid
 from optixstuff.linear_remainder import LinearRemainder
-from optixstuff.spectral import Quadrature
+from optixstuff.spectral import MERGE_TOLERANCE_ULPS, Quadrature
 from optixstuff.status import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 
 
 def _optional_float_leaf(value):
     """Convert an optional physical quantity to a float leaf, keeping None."""
     return None if value is None else as_float_leaf(value)
+
+
+def _wavelengths_match(a, b):
+    """Compare wavelengths in their promoted precision with the merge tolerance."""
+    dtype = jnp.result_type(a, b)
+    a, b = jnp.asarray(a, dtype=dtype), jnp.asarray(b, dtype=dtype)
+    magnitude = jnp.maximum(jnp.abs(a), jnp.abs(b))
+    spacing = ulp(magnitude, dtype=jnp.float32).astype(dtype)
+    tolerance = jnp.maximum(MERGE_TOLERANCE_ULPS * spacing, 1e-9)
+    return (a == b) | (jnp.abs(a - b) < tolerance)
 
 
 def _dtype_probe(value):
@@ -196,11 +207,13 @@ class FocalResponse(eqx.Module):
     def wavelength_status(self, wavelength_nm: ArrayLike) -> Array:
         """Check the wavelengths of use against the range of the record.
 
-        A wavelength is in range when the record covers it: inside the
-        record's wavelength domain and on one of its nodes (the one
-        wavelength of a single-plane record), at the node a slice was taken
-        at, and, for an OPD law, with the reference wavelength inside the
-        domain.
+        A wavelength must lie inside the record's domain, match a node if
+        nodes are present, and match the sampled wavelength for a slice.
+        A NaN sampled wavelength matches nothing. Nodes, samples, and domain
+        endpoints match at separations below the spectral merge tolerance
+        (four float32 ULPs at the larger magnitude, floored at 1e-9 nm).
+        Comparisons use the promoted precision of the two operands. An OPD
+        law also requires its reference wavelength to lie inside the domain.
 
         Args:
             wavelength_nm: Requested wavelengths in nm, with any shape.
@@ -218,17 +231,20 @@ class FocalResponse(eqx.Module):
         ):
             return jnp.where(finite, jnp.int32(NO_LINEAR_BOUND), jnp.int32(NONFINITE))
         low, high = self.remainder.wavelength_domain_nm
-        if self.wavelength_nodes_nm is None:
-            inside = (low == high) & (wavelength == low)
-        else:
-            inside = jnp.any(wavelength[..., None] == self.wavelength_nodes_nm, axis=-1)
-            inside &= (low <= wavelength) & (wavelength <= high)
+        inside = ((low <= wavelength) | _wavelengths_match(wavelength, low)) & (
+            (wavelength <= high) | _wavelengths_match(wavelength, high)
+        )
+        if self.wavelength_nodes_nm is not None:
+            inside &= jnp.any(
+                _wavelengths_match(wavelength[..., None], self.wavelength_nodes_nm),
+                axis=-1,
+            )
         if self.wavelength_law == "opd":
             inside &= (low <= self.reference_wavelength_nm) & (
                 self.reference_wavelength_nm <= high
             )
         if self.sampled_wavelength_nm is not None:
-            inside &= wavelength == self.sampled_wavelength_nm
+            inside &= _wavelengths_match(wavelength, self.sampled_wavelength_nm)
         word = jnp.where(inside, jnp.int32(0), jnp.int32(OUT_OF_LINEAR_RANGE))
         return jnp.where(finite, word, jnp.int32(NONFINITE))
 
