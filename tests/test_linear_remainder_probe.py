@@ -81,6 +81,12 @@ def _measure_two_modes(exact, *, seed, n_probes, radii):
     )
 
 
+def test_probe_rejects_zero_radius():
+    """Fails if a zero radius reaches residual checks instead of radius validation."""
+    with pytest.raises(ValueError, match="radii"):
+        _measure_two_modes(lambda eps: eps**2, seed=0, n_probes=2, radii=[0.0, 1.0])
+
+
 def _directions(seed, n_probes):
     normal = jax.random.normal(jax.random.key(seed), (n_probes, 2))
     return normal / jnp.linalg.norm(normal, axis=-1, keepdims=True)

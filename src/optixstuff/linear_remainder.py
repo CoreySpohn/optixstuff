@@ -330,13 +330,15 @@ class LinearRemainder(eqx.Module):
 
         Probe directions are drawn in scaled command coordinates and converted
         to physical coefficients with this record's ``scale``.
+        An exactly affine law has zero residual at every radius and therefore
+        raises at the precision floor.
 
         Args:
             exact: Map from physical coefficients of shape (m,) to the exact field.
             linear: Map from physical coefficients of shape (m,) to the linear field.
             field_norm: Fixed positive reference norm of the input field.
             tolerance: Allowed relative field error for choosing the suggested radius.
-            radii: One-dimensional array of radii in scaled command coordinates.
+            radii: Positive radii in scaled command coordinates, as a 1D array.
             n_probes: Number of directions in each of the selection and holdout sets.
             seed: JAX seed for selection. The holdout uses seed + 1.
             weight: Optional field-grid weights in [0, 1]. Defaults to unit weights.
@@ -351,13 +353,13 @@ class LinearRemainder(eqx.Module):
 
         Raises:
             ValueError: If the reference norm or probe count is nonpositive, the
-                tolerance is negative or not finite, a radius or weight is
-                invalid, weights are all zero, or a residual at a measured radius
-                is below the precision floor.
+                tolerance is negative or not finite, radii are not positive and
+                finite, a weight is invalid, weights are all zero, or a residual
+                at a measured radius is below the precision floor.
         """
         require_range("field_norm", field_norm, 0, open_low=True)
         require_range("tolerance", tolerance, 0)
-        require_range("radii", radii, 0)
+        require_range("radii", radii, 0, open_low=True)
         if n_probes <= 0:
             raise ValueError("n_probes must be positive")
         sqrt_weight = 1.0
