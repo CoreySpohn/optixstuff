@@ -48,6 +48,12 @@ from optixstuff.discrepancy import (
     eligible_holdouts,
 )
 from optixstuff.disperser import AbstractDisperser, LensletDisperser
+from optixstuff.epoch_state import (
+    InstrumentEpoch,
+    InstrumentState,
+    TelescopeEpoch,
+    check_epoch_records,
+)
 from optixstuff.exposure import Exposure, FramePlan, Pointing, RampPlan, frames_for_time
 from optixstuff.grids import (
     PLANE_QUANTITIES,
@@ -183,6 +189,8 @@ __all__ = [  # noqa: RUF022
     "Image",
     "IndexBasis",
     "Instrument",
+    "InstrumentEpoch",
+    "InstrumentState",
     "LensletDisperser",
     "LINEAR_BITS",
     "LinearRemainder",
@@ -225,6 +233,7 @@ __all__ = [  # noqa: RUF022
     "SpeckleRealization",
     "SpectralSampling",
     "Telescope",
+    "TelescopeEpoch",
     "TransmissiveElement",
     "UNVERIFIED_BITS",
     "WarmEmission",
@@ -234,6 +243,7 @@ __all__ = [  # noqa: RUF022
     "bracket_tail",
     "build_facts",
     "check_discrepancy",
+    "check_epoch_records",
     "check_pupil_forms",
     "check_pupil_matches_frame",
     "check_zero_point",
