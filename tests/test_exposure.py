@@ -44,21 +44,31 @@ def event(time_d=5.0 + K, *, epoch=EPOCH, plan=None, bands=BANDS, **kwargs):
         epoch=epoch,
         instrument=kwargs.pop("instrument", "eac1"),
         bands=bands,
+        **kwargs,
     )
 
 
 def test_event_fields_are_a_leaf_and_static_metadata(precision):
-    """Fails if the event holds a build product, or a static field becomes a leaf.
+    """Fails if the pedestal is missing, misaligned, or has the wrong dtype.
 
-    Exact. ``time_d`` is a strong leaf of the active dtype; the epoch, the
-    configuration name and the bands are static, absent from the leaves, and the
-    event builds with no scene and no observatory. A bad name, an empty band
-    tuple and a non-epoch are refused.
+    Exact. ``time_d`` and the pedestal are strong leaves of the active dtype.
+    The epoch, configuration name and bands are static, and the event builds
+    with no scene or observatory. A bad name, an empty band tuple and a
+    non-epoch are refused.
     """
     e = event()
     assert e.time_d.dtype == precision and not e.time_d.weak_type
+    pedestal = e.pedestal_e_per_s
+    assert pedestal.dtype == precision and not pedestal.weak_type
+    assert pedestal.shape == ()
     leaves = jax.tree.leaves(e)
-    assert len(leaves) == 2 and e.time_d in leaves and e.pointing.roll_deg in leaves
+    assert len(leaves) == 3
+    for leaf in (e.time_d, e.pointing.roll_deg, pedestal):
+        assert any(candidate is leaf for candidate in leaves)
+    batched = event([1.0, 2.0], pointing=ox.Pointing([0.0, 30.0]))
+    assert jnp.array_equal(batched.pedestal_e_per_s, jnp.zeros(2, dtype=precision))
+    with pytest.raises(ValueError, match=r"pedestal_e_per_s.*shape"):
+        event(pedestal_e_per_s=[-2.0, 3.0])
     assert check_tree(e) == ()
     for static in (e.epoch, e.instrument, e.bands):
         assert not any(leaf is static for leaf in leaves)
@@ -89,14 +99,14 @@ def _on_shifted(time_d, source=EPOCH, target=SHIFTED):
 
 @pytest.mark.float64_only(reason="adds the shift in binary64 on a float64 leaf")
 def test_on_epoch_adds_the_shift_exactly_and_round_trips():
-    """Fails if the shift is subtracted, rounded, or the instant moves.
+    """Fails if the shift is subtracted, rounded, or the pedestal changes.
 
     Closed form on exactly representable days: ``5 + 3 * 2**-20`` plus the
     1000 d between the epochs is exact in binary64, so the comparison is
     exact, the way back restores the leaf, and two events for one instant on
     shifted epochs give one Julian date. Equal epochs return the event itself.
     """
-    e = event()
+    e = event(pedestal_e_per_s=-2.5)
     assert e.on_epoch(e.epoch) is e
     moved = e.on_epoch(SHIFTED)
     assert moved.epoch is SHIFTED
@@ -105,12 +115,14 @@ def test_on_epoch_adds_the_shift_exactly_and_round_trips():
     assert moved.epoch.jd(moved.time_d) == e.epoch.jd(e.time_d)
     assert moved.bands == e.bands and moved.instrument == e.instrument
     assert moved.time_d.dtype == jnp.float64
+    assert moved.pedestal_e_per_s == -2.5
+    assert moved.on_epoch(EPOCH).pedestal_e_per_s == -2.5
     host = e.on_epoch(SHIFTED)
     np.testing.assert_array_equal(host.time_d, jnp.float64(5.0 + K + 1000.0))
-    batched = event(jnp.array([1.0, 2.0 + K]))
-    np.testing.assert_array_equal(
-        batched.on_epoch(SHIFTED).time_d, np.array([1001.0, 1002.0 + K])
-    )
+    batched = event(jnp.array([1.0, 2.0 + K]), pedestal_e_per_s=[-2.5, 0.75])
+    moved_batch = batched.on_epoch(SHIFTED)
+    np.testing.assert_array_equal(moved_batch.time_d, np.array([1001.0, 1002.0 + K]))
+    assert jnp.array_equal(moved_batch.pedestal_e_per_s, batched.pedestal_e_per_s)
 
 
 def test_on_epoch_for_one_instant_on_a_different_split_returns_the_event(precision):
@@ -162,12 +174,15 @@ def test_on_epoch_refuses_a_narrow_leaf_in_every_context():
 
 @pytest.mark.float64_only(reason="a float64 tracer is the only traced shift allowed")
 def test_on_epoch_adds_on_the_device_for_a_float64_tracer():
-    """Fails if a float64 tracer is refused, or its time gradient is not one.
+    """Fails if a float64 shift drops a traced pedestal or has the wrong time slope.
 
     Closed form: the shifted time is ``t + 1000``, with derivative one. Exact.
     """
-    out = jax.jit(lambda t: event(t).on_epoch(SHIFTED).time_d)(jnp.float64(5.0))
-    assert out == 1005.0 and out.dtype == jnp.float64
+    shifted = eqx.filter_jit(lambda e: e.on_epoch(SHIFTED))(
+        event(5.0, pedestal_e_per_s=0.75)
+    )
+    assert shifted.time_d == 1005.0 and shifted.time_d.dtype == jnp.float64
+    assert shifted.pedestal_e_per_s == 0.75
     assert (
         jax.grad(lambda t: event(t).on_epoch(SHIFTED).time_d)(jnp.float64(5.0)) == 1.0
     )
@@ -236,6 +251,39 @@ def test_no_collection_has_no_midpoint(precision):
         )
     instant = event().collection_midpoint_s(read_time_s=4.0, overlaps_read=False)
     assert instant == 0.0 and instant.dtype == precision and instant.shape == ()
+
+
+@pytest.mark.parametrize("mode", ["instant", "frame", "ramp"])
+def test_zero_pedestal_preserves_midpoint_bits(mode, precision):
+    """Fails if zero is not the default or collection timing depends on the pedestal."""
+    # Two 10 s frames with one 4 s gap give 12 s. Three ramp groups spaced
+    # by 4 s give 4 s to the midpoint of one integration. All are exact.
+    plan, expected_s = {
+        "instant": (None, 0.0),
+        "frame": (PLAN, 12.0),
+        "ramp": (ox.RampPlan(4.0, 3, 1), 4.0),
+    }[mode]
+    default = event(1.0, plan=plan)
+    zero = event(1.0, plan=plan, pedestal_e_per_s=0.0)
+    negative = event(2.0, plan=plan, pedestal_e_per_s=-2.5)
+    bit_dtype = jnp.uint32 if precision == np.float32 else jnp.uint64
+    zero_bits = jnp.asarray(0.0, dtype=precision).view(bit_dtype)
+    assert jnp.array_equal(default.pedestal_e_per_s.view(bit_dtype), zero_bits)
+
+    def midpoint(e):
+        return e.collection_midpoint_s(read_time_s=4.0, overlaps_read=False)
+
+    expected_bits = jnp.asarray(expected_s, dtype=precision).view(bit_dtype)
+    for measure in (midpoint, eqx.filter_jit(midpoint)):
+        baseline_bits = measure(default).view(bit_dtype)
+        assert jnp.array_equal(baseline_bits, expected_bits)
+        assert jnp.array_equal(measure(zero).view(bit_dtype), baseline_bits)
+
+    stacked = jax.tree.map(lambda *leaves: jnp.stack(leaves), default, zero, negative)
+    mapped = eqx.filter_jit(jax.vmap(midpoint))(stacked)
+    assert jnp.array_equal(
+        mapped.view(bit_dtype), jnp.broadcast_to(expected_bits, (3,))
+    )
 
 
 def test_per_band_plans_give_one_midpoint_per_band():
@@ -307,19 +355,29 @@ def test_midpoint_under_transforms_when_the_read_overlaps():
     assert jax.grad(mid, argnums=1)(10.0, 4.0) == 0.0
 
 
-def test_events_stack_only_with_equal_static_fields():
-    """Fails if a static field is a leaf or events of another layout share a structure.
+def test_events_stack_only_with_equal_static_fields(precision):
+    """Fails if stacking loses a signed pedestal or the static layout is ignored.
 
     Pytree structure, exact. Two events with equal static fields stack with
-    ``jax.tree.map(jnp.stack)`` and map under vmap; a different band tuple,
-    configuration name or epoch is another tree structure.
+    ``jax.tree.map(jnp.stack)`` and map under vmap. Each signed pedestal retains
+    its dtype and has an independent derivative in a linear consumer. A
+    different band tuple, configuration name or epoch is another tree structure.
     """
-    first, second = event(1.0), event(2.0, pointing=ox.Pointing(30.0))
+    first = event(1.0, pedestal_e_per_s=-2.5)
+    second = event(2.0, pointing=ox.Pointing(30.0), pedestal_e_per_s=0.75)
     stacked = jax.tree.map(lambda *x: jnp.stack(x), first, second)
     assert stacked.time_d.shape == (2,) and stacked.pointing.roll_deg.shape == (2,)
     np.testing.assert_array_equal(
         jax.vmap(lambda e: e.time_d + e.pointing.roll_deg)(stacked), [1.0, 32.0]
     )
+    read = eqx.filter_jit(jax.vmap(lambda e: e.pedestal_e_per_s))
+    values = read(stacked)
+    assert values.dtype == precision
+    assert jnp.array_equal(values, jnp.asarray([-2.5, 0.75], dtype=precision))
+    # The derivative of 3 * sum(p) is exactly 3 for each exposure in both dtypes.
+    gradient = eqx.filter_grad(lambda e: 3 * jnp.sum(read(e)))(stacked)
+    assert gradient.pedestal_e_per_s.dtype == precision
+    assert jnp.array_equal(gradient.pedestal_e_per_s, jnp.full_like(values, 3))
     structure = jax.tree.structure(first)
     assert structure == jax.tree.structure(second)
     for other in (
