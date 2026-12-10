@@ -1775,8 +1775,11 @@ def resample(
     axis j is the sum over i of ``abs(M[i, j]) * cutoff[i]`` (for a diagonal M,
     the cutoff times the target-to-source sample pitch ratio; the absolute sum
     bounds a rotation or shear). A tagged image stays band_limited with that
-    cutoff while it is below 0.5 on both axes, even when it coarsens; at or
-    above 0.5 the target undersamples the band and the result is linear and
+    cutoff while it is at most 0.5 on both axes, even when it coarsens: a
+    diffraction-limited spectrum vanishes at its cutoff, so a band that just
+    fills the Nyquist range (an identity resample of a critically sampled
+    image, for one) is still reconstructed exactly. Above 0.5 (beyond float
+    rounding) the target undersamples the band and the result is linear and
     untagged. A traced map cannot be converted on the host: the tag is dropped
     and the source reconstruction kept, as for an untagged image.
 
@@ -1823,7 +1826,7 @@ def _resample(image, target_grid, reconstruction, pad_factor, shift):
             )
         else:
             cutoff = np.abs(mapping).T @ np.asarray(image.cutoff_cycles_per_sample)
-            undersampled = np.any(cutoff >= 0.5)
+            undersampled = np.any(cutoff > 0.5 * (1 + 32 * np.finfo(float).eps))
             cutoff = None if undersampled else tuple(float(c) for c in cutoff)
         if undersampled:
             output_reconstruction = "linear"
