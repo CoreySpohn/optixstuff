@@ -2268,8 +2268,11 @@ def _performance_curves(
         rule = replace(rule, radius_lod=rule.radius_lod / scale)
 
     def tabulate(images, stellars, locations):
-        tau, area = [], []
+        # Device scalars are gathered and moved to the host in one transfer at the
+        # end of the loop, not one blocking float() per entry.
+        tau, area_sum, factors = [], [], []
         leakage = np.empty((len(stellars), len(separations)))
+        leak_at, leak_values = [], []
         circular_ring = (
             leakage_rule == RING_RULE
             and isinstance(rule, Circular)
@@ -2288,15 +2291,16 @@ def _performance_curves(
             fine, weights, sy, sx, factor = _rule_samples(
                 rule, psf, position, oversample
             )
-            tau.append(float(jnp.sum(fine * weights) / factor**2))
-            area.append(float(jnp.sum(weights)) * grid.pixel_area / factor**2)
+            tau.append(jnp.sum(fine * weights) / factor**2)
+            area_sum.append(jnp.sum(weights))
+            factors.append(factor)
             if circular_ring and separations[column] > 0:
                 ring_columns.append(column)
                 ring_weights.append(
                     _circular_ring_weights(grid, separations[column], rule, factor)
                 )
             elif symmetric is None:
-                for row, image in zip(leakage, stellars, strict=True):
+                for k, image in enumerate(stellars):
                     star = _stellar_samples(
                         like(image.data, fine),
                         image.grid,
@@ -2306,14 +2310,28 @@ def _performance_curves(
                         weights.shape,
                         factor,
                     )
-                    row[column] = float(jnp.sum(star * weights) / factor**2)
+                    leak_at.append((k, column))
+                    leak_values.append(jnp.sum(star * weights) / factor**2)
             else:
                 # Native exact-coverage weights on the symmetrized map; the
                 # band-limited samples ripple on its ring edges.
                 native = _rule_weights(rule, psf, position, oversample)
-                for row, ring in zip(leakage, symmetric, strict=True):
-                    row[column] = float(jnp.sum(native * ring))
-        tau, area = np.asarray(tau), np.asarray(area)
+                for k, ring in enumerate(symmetric):
+                    leak_at.append((k, column))
+                    leak_values.append(jnp.sum(native * ring))
+        tau, area_sum, leak_values = jax.device_get(
+            (jnp.stack(tau), jnp.stack(area_sum), jnp.stack(leak_values))
+            if leak_values
+            else (jnp.stack(tau), jnp.stack(area_sum), None)
+        )
+        tau = np.asarray(tau, dtype=float)
+        area = (
+            np.asarray(area_sum, dtype=float)
+            * grid.pixel_area
+            / np.asarray(factors, dtype=float) ** 2
+        )
+        if leak_at:
+            leakage[tuple(np.asarray(leak_at).T)] = np.asarray(leak_values)
         if ring_weights:
             # Sample each original stellar plane once for all angular sums.
             coverage = vstack(ring_weights, format="csr")
