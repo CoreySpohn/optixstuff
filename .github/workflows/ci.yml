@@ -117,6 +117,7 @@ jobs:
             --budget-baseline "tests/testbudget-baseline-$LANE.json" $BASELINE_WRITE \
             --durations=15 --durations-min=1.0 \
             --junitxml=junit-quick.xml
+
       - name: Job summary
         if: always()
         env:
