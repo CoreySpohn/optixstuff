@@ -57,8 +57,10 @@ class AbstractObservationOptics(eqx.Module):
         path: Reference optical path identifier of the zero point, or ``""``.
         ote_weight_digest: Digest of the nominal pupil weight the telescope
             surfaces are made on; the surfaces' ``weight_digest`` must equal it.
-        n_si_coeffs: Number of coefficients of the instrument residual that
-            ``si_coeffs`` carries.
+        n_si_coeffs: Number of low-order coefficients of the instrument residual
+            that ``si_coeffs`` carries.
+        n_si_drift_coeffs: Number of retained white coordinates of the instrument's
+            coloured drift map that ``si_drift_coeffs`` carries (zero for none).
         placement_qualified: Names from ``optixstuff.placement.COORDINATES``,
             plus ``"edge_offset"``, that the optics' stop renderer has passed
             an off-nominal reference test for. A fit frees only these.
@@ -71,6 +73,7 @@ class AbstractObservationOptics(eqx.Module):
     path: eqx.AbstractVar[str]
     ote_weight_digest: eqx.AbstractVar[str]
     n_si_coeffs: eqx.AbstractVar[int]
+    n_si_drift_coeffs: eqx.AbstractVar[int]
     placement_qualified: eqx.AbstractVar[tuple[str, ...]]
 
     def __check_init__(self):
@@ -92,13 +95,14 @@ class AbstractObservationOptics(eqx.Module):
             )
         if not isinstance(self.ote_weight_digest, str) or not self.ote_weight_digest:
             raise ValueError(f"{label}: ote_weight_digest must be a non-empty string")
-        count = self.n_si_coeffs
-        if (
-            isinstance(count, bool)
-            or not isinstance(count, (int, np.integer))
-            or count < 0
-        ):
-            raise ValueError(f"{label}: n_si_coeffs must be a non-negative integer")
+        for member in ("n_si_coeffs", "n_si_drift_coeffs"):
+            count = getattr(self, member)
+            if (
+                isinstance(count, bool)
+                or not isinstance(count, (int, np.integer))
+                or count < 0
+            ):
+                raise ValueError(f"{label}: {member} must be a non-negative integer")
 
     @abc.abstractmethod
     def response_at(self, nodes_nm: jax.Array) -> jax.Array:
@@ -122,6 +126,7 @@ class AbstractObservationOptics(eqx.Module):
         margin_px: int,
         opd_nm: jax.Array,
         si_coeffs: jax.Array,
+        si_drift_coeffs: jax.Array,
         state: InstrumentState,
     ) -> Image:
         """Unweighted fractions of entrance energy per cell at each node.
@@ -145,8 +150,10 @@ class AbstractObservationOptics(eqx.Module):
                 every side; the detector's ``margin_px()``.
             opd_nm: Total telescope wavefront in nm on ``pupil_xy_m``: the fixed
                 baseline plus the keyed epoch residual.
-            si_coeffs: Coefficients of the keyed instrument residual, shape
-                ``(n_si_coeffs,)``.
+            si_coeffs: Low-order coefficients of the keyed instrument residual,
+                shape ``(n_si_coeffs,)``.
+            si_drift_coeffs: Retained white coordinates of the keyed instrument
+                drift map, shape ``(n_si_drift_coeffs,)``.
             state: The keyed stop state.
 
         Returns:
