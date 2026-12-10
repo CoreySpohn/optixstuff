@@ -233,7 +233,12 @@ def test_crop_origin_is_static_validated_and_carried(events):
 
 
 def test_stack_events_and_take(events):
-    """Each input array and exposure leaf is recovered exactly by taking its event."""
+    """Fails if taking an event loses its arrays, including the signed pedestal."""
+    pedestals = jnp.asarray([-2.5, 0.75], dtype=events[0].exposure.time_d.dtype)
+    events = tuple(
+        replace(data, exposure=replace(data.exposure, pedestal_e_per_s=pedestal))
+        for data, pedestal in zip(events, pedestals, strict=True)
+    )
     stacked = stack_exposure_data(events)
     assert stacked.image.leading_axes == ("event", "band")
     assert stacked.image.data.shape == (2, 2, 4, 4)
@@ -241,6 +246,7 @@ def test_stack_events_and_take(events):
     times = jnp.stack([data.exposure.time_d for data in events])
     np.testing.assert_array_equal(stacked.exposure.pointing.roll_deg, rolls)
     np.testing.assert_array_equal(stacked.exposure.time_d, times)
+    assert jnp.array_equal(stacked.exposure.pedestal_e_per_s, pedestals)
     np.testing.assert_array_equal(
         stacked.target_px(), [data.target_px() for data in events]
     )
@@ -368,9 +374,15 @@ def test_draw_stack_refuses_different_event_images(events, field):
 
 
 def test_stack_refuses_wrong_axis_and_unequal_draw_exposures(events):
-    """The fixed axis order and draw exposure equality are structural rules."""
+    """Fails if invalid axes or draws with unequal exposures are stacked."""
     with pytest.raises(ValueError, match=r"item 1.*exposure"):
         stack_exposure_data(events, axis="draw")
+    first = events[0]
+    different_pedestal = replace(
+        first, exposure=replace(first.exposure, pedestal_e_per_s=-2.5)
+    )
+    with pytest.raises(ValueError, match=r"item 1.*draw exposure"):
+        stack_exposure_data((first, different_pedestal), axis="draw")
     draw = stack_exposure_data((events[0],), axis="draw")
     with pytest.raises(ValueError, match=r"item 0.*leading_axes"):
         stack_exposure_data((draw,), axis="event")

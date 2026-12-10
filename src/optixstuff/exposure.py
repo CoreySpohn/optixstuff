@@ -318,8 +318,8 @@ class Exposure(eqx.Module):
     """The commanded observation event: when, where and with which configuration.
 
     The event holds no scene, no observatory and no build product, so a
-    scheduler can build it alone. The pointing values and the start time are
-    array leaves, so an event can be an argument of JIT, vmap and grad. The
+    scheduler can build it alone. The pointing values, start time and pedestal
+    are array leaves, so an event can be an argument of JIT, vmap and grad. The
     epoch, configuration name and commanded bands are static: events stack
     only when all three are equal. The wavelength rule and the operators that
     serve it live in ``SpectralSampling``, passed beside the event.
@@ -339,17 +339,49 @@ class Exposure(eqx.Module):
         instrument: Name of the instrument configuration; static.
         bands: Ordered commanded science bands; static and the only band axis
             of an image.
+        pedestal_e_per_s: Signed additive level carried by the exposure product,
+            uniform over the crop in electrons per second per pixel. It is
+            added to the native charge rate in e/s per pixel before the zero
+            point converts to the data unit. This float leaf defaults to zero
+            and has the shape of ``time_d``, with one value per exposure. A
+            scalar input is broadcast when constructing an event batch.
     """
 
-    time_d: jnp.ndarray | float = eqx.field(converter=as_float_leaf)
+    time_d: jax.Array
     pointing: Pointing
     plan: FramePlan | RampPlan | None = None
     epoch: Epoch = eqx.field(static=True, kw_only=True)
     instrument: str = eqx.field(static=True, kw_only=True)
-    bands: tuple[Band, ...] = eqx.field(static=True, converter=tuple, kw_only=True)
+    bands: tuple[Band, ...] = eqx.field(static=True, kw_only=True)
+    pedestal_e_per_s: jax.Array = eqx.field(kw_only=True)
+
+    def __init__(
+        self,
+        time_d,
+        pointing: Pointing,
+        plan: FramePlan | RampPlan | None = None,
+        *,
+        epoch: Epoch,
+        instrument: str,
+        bands,
+        pedestal_e_per_s=0.0,
+    ):
+        """Store the event with one pedestal value per start time."""
+        self.time_d = as_float_leaf(time_d)
+        self.pointing = pointing
+        self.plan = plan
+        self.epoch = epoch
+        self.instrument = instrument
+        self.bands = tuple(bands)
+        pedestal = as_float_leaf(pedestal_e_per_s)
+        if self.time_d.ndim and pedestal.ndim == 0:
+            pedestal = jnp.broadcast_to(pedestal, self.time_d.shape)
+        self.pedestal_e_per_s = pedestal
 
     def __check_init__(self):
-        """Require typed static fields and a plan that fits the bands."""
+        """Check the event layout and require a plan that fits the bands."""
+        if self.pedestal_e_per_s.shape != self.time_d.shape:
+            raise ValueError("pedestal_e_per_s must have the same shape as time_d")
         if not isinstance(self.epoch, Epoch):
             raise TypeError(f"epoch must be an Epoch, got {type(self.epoch).__name__}")
         check_name(self.instrument, "instrument")
@@ -413,6 +445,7 @@ class Exposure(eqx.Module):
             epoch=epoch,
             instrument=self.instrument,
             bands=self.bands,
+            pedestal_e_per_s=self.pedestal_e_per_s,
         )
 
     def collection_midpoint_s(self, *, read_time_s, overlaps_read: bool) -> jnp.ndarray:
