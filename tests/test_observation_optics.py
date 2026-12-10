@@ -34,6 +34,7 @@ class ToyOptics(ox.AbstractObservationOptics):
     path: str = ""
     ote_weight_digest: str = "digest"
     n_si_coeffs: int = eqx.field(static=True, default=2)
+    n_si_drift_coeffs: int = eqx.field(static=True, default=0)
     placement_qualified: tuple = eqx.field(static=True, default=("shift_x", "shift_y"))
     wrong_margin: bool = eqx.field(static=True, default=False)
 
@@ -53,6 +54,7 @@ class ToyOptics(ox.AbstractObservationOptics):
         margin_px,
         opd_nm,
         si_coeffs,
+        si_drift_coeffs,
         state,
     ):
         fine = grid.refined(FACTOR, 0 if self.wrong_margin else margin_px)
@@ -85,6 +87,7 @@ def _call(optics, margin=2, offsets=((0.1, -0.2), (0.3, 0.2))):
         margin_px=margin,
         opd_nm=jnp.zeros((3, 3)),
         si_coeffs=jnp.zeros(2),
+        si_drift_coeffs=jnp.zeros(0),
         state=None,
     )
 
@@ -103,6 +106,7 @@ def test_the_contract_declares_the_members_the_forward_reads():
         "placement_qualified",
         "ote_weight_digest",
         "n_si_coeffs",
+        "n_si_drift_coeffs",
         "name",
         "outline",
         "parity",
@@ -120,6 +124,7 @@ def test_the_contract_declares_the_members_the_forward_reads():
         ({"parity": 0}, ValueError, "parity"),
         ({"ote_weight_digest": ""}, ValueError, "ote_weight_digest"),
         ({"n_si_coeffs": -1}, ValueError, "n_si_coeffs"),
+        ({"n_si_drift_coeffs": -1}, ValueError, "n_si_drift_coeffs"),
         ({"pupil_xy_m": jnp.zeros((3, 3, 3))}, ValueError, "pupil_xy_m"),
     ],
 )
