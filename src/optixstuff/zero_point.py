@@ -17,6 +17,7 @@ from hwoutils.provenance import (
     Stamps,
     build_stamps,
     check_stamps,
+    merge_stamps,
     stamp_tree,
 )
 from jax.typing import ArrayLike
@@ -26,6 +27,9 @@ from optixstuff.grids import Image, Measure, plane_power, plane_unit
 from optixstuff.spectral import Band, Quadrature
 
 _JY_IN_MJY = 1.0 / mjy_per_sr_to_jy(1.0, 1.0)
+REFERENCE_FRACTION_ULPS = (
+    16  # tol: roundoff, a reference fraction summed over many nodes
+)
 
 
 class ReferenceAperture(eqx.Module):
@@ -68,9 +72,42 @@ class ReferenceAperture(eqx.Module):
             raise ValueError("aperture configuration must be nonempty")
 
 
-def _zero_point_stamps(band: Band, nodes_nm: Array, path: str | Digest) -> Stamps:
-    return build_stamps(
-        band_low=band.low_nm, band_high=band.high_nm, nodes=nodes_nm, path=path or None
+_REFERENCE_LABELS = ("band_low", "band_high", "nodes", "path")
+
+
+def gain_stamps(gain: ArrayLike | None, readout: str = "") -> Stamps:
+    """Build stamps of the detector facts a data conversion depends on.
+
+    The detector owns the gain and the readout; a zero point records them as
+    stamps, and a detector compares its own with ``check_stamps`` on these
+    labels.
+
+    Args:
+        gain: Electrons per data count, or None when unknown or traced.
+        readout: Readout configuration label, or ``""`` when not recorded.
+
+    Returns:
+        Sorted stamps for the ``gain`` and ``readout`` labels.
+    """
+    known = gain is not None and not is_traced(gain)
+    return build_stamps(gain=float(gain) if known else None, readout=readout or None)
+
+
+def _zero_point_stamps(
+    band: Band,
+    nodes_nm: Array,
+    path: str | Digest,
+    gain: ArrayLike | None = None,
+    readout: str = "",
+) -> Stamps:
+    return merge_stamps(
+        build_stamps(
+            band_low=band.low_nm,
+            band_high=band.high_nm,
+            nodes=nodes_nm,
+            path=path or None,
+        ),
+        gain_stamps(gain, readout),
     )
 
 
@@ -102,7 +139,9 @@ class ZeroPoint(eqx.Module):
         data_unit: Surface-brightness unit, such as "MJy/sr", if calibrated.
         data_per_electron_rate: Surface brightness per electron/s per pixel.
         provenance: Free-text calibration metadata as key-value pairs.
-        built_at: Build stamps for the band, nodes and reference path.
+        built_at: Build stamps for the band, nodes, reference path and the
+            detector's gain and readout label (the detector owns both; see
+            ``AbstractDetector.check_zero_point``).
         reference_spectrum: Spectral convention of the reference source.
     """
 
@@ -196,6 +235,7 @@ class ZeroPoint(eqx.Module):
         data_unit: str = "MJy/sr",
         provenance: tuple[tuple[str, str], ...] = (),
         path: str | Digest = "",
+        readout: str = "",
     ) -> ZeroPoint:
         """Build a calibration on the host at the wavelength nodes' precision.
 
@@ -216,6 +256,8 @@ class ZeroPoint(eqx.Module):
             data_unit: Surface-brightness unit when header calibration is supplied.
             provenance: Free-text calibration metadata as key-value pairs.
             path: Reference optical path identifier or digest. Empty means unknown.
+            readout: Label of the readout configuration the gain was measured
+                for, stamped with the gain so the detector can check its own.
 
         Returns:
             Zero point with the reference rates, gains and build stamps.
@@ -297,7 +339,53 @@ class ZeroPoint(eqx.Module):
             data_unit=None if k is None else data_unit,
             data_per_electron_rate=k,
             provenance=tuple(provenance),
-            built_at=_zero_point_stamps(band, stamp_nodes, path),
+            built_at=_zero_point_stamps(band, stamp_nodes, path, gain, readout),
+        )
+
+    def with_reference_fraction(self, reference_fraction: ArrayLike) -> ZeroPoint:
+        """Re-express the node gains for a live reference fraction.
+
+        The build divides the throughput of its own reference fractions out of
+        the gains. This divides that factor back out and the throughput of a
+        live configuration in instead:
+        ``G_k = node_gain_k * reference_fraction / t_ref``. The nominal
+        fraction cancels, so ``t_ref`` may be traced (for example a
+        differentiable stop placement) and the throughput is divided out
+        exactly once. Applying it twice is the same as applying the last
+        value alone.
+
+        Args:
+            reference_fraction: Reference-spectrum-weighted fraction of the
+                reference photons that survive the optical path of the
+                configuration, a scalar in (0, 1]. A value above one by no more
+                than the rounding of a sum of fractions is clipped to one.
+
+        Returns:
+            Zero point with rescaled node gains whose ``reference_fraction``
+            is the supplied value. Every other field is unchanged.
+
+        Raises:
+            ValueError: If the calibration aperture is not infinite, or the
+                value is not a scalar in (0, 1].
+        """
+        if self.aperture.kind != "infinite":
+            raise ValueError(
+                "a live reference fraction replaces the throughput of the whole "
+                "pupil, so it needs an infinite-aperture calibration; a "
+                f"{self.aperture.kind} aperture of encircled fraction "
+                "would leave the prediction low by that fraction"
+            )
+        _require_scalar("reference_fraction", reference_fraction)
+        fraction = jnp.asarray(
+            as_float_leaf(reference_fraction), dtype=self.node_gain.dtype
+        )
+        tol = REFERENCE_FRACTION_ULPS * float(np.finfo(fraction.dtype).eps)
+        require_range("reference_fraction", fraction, 0.0, 1.0 + tol, open_low=True)
+        fraction = jnp.minimum(fraction, 1.0)
+        return replace(
+            self,
+            node_gain=self.node_gain * (self.reference_fraction / fraction),
+            reference_fraction=fraction,
         )
 
     def from_data(self, image: Image, plane: str = "image") -> Image:
@@ -342,12 +430,13 @@ class ZeroPoint(eqx.Module):
     def conversion_digest(self) -> str:
         """Digest the value of the data conversion, which ``built_at`` omits.
 
-        Two zero points built from one reference with different gains carry
-        the same ``built_at``; this digest tells them apart.
+        Two zero points built from one reference with different header
+        conversions carry the same band, nodes and path stamps; this digest
+        tells them apart.
 
         Returns:
             A typed digest of ``data_unit`` and ``data_per_electron_rate``, or
-            ``UNKNOWN`` when the conversion is traced.
+            ``UNKNOWN`` when a value is traced.
         """
         return stamp_tree(
             (self.data_unit, self.data_per_electron_rate), label="conversion"
@@ -401,7 +490,10 @@ def check_zero_point(
     nodes = quadrature.nodes_nm[row]
     weights = np.asarray(quadrature.weights_nm[row])
     unverified = check_stamps(
-        zero_point.built_at, _zero_point_stamps(band, nodes, path), what="zero point"
+        zero_point.built_at,
+        _zero_point_stamps(band, nodes, path),
+        what="zero point",
+        labels=_REFERENCE_LABELS,
     )
     rtol = 64 * np.finfo(zero_point.reference_node_rates.dtype).eps
     stored = np.asarray(zero_point.reference_node_rates, dtype=np.float64)

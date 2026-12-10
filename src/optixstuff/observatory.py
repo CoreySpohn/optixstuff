@@ -18,7 +18,7 @@ from orbix.observatory import AbstractObserver
 from optixstuff.coronagraph import AbstractCoronagraph
 from optixstuff.detector import (
     AbstractDetector,
-    _align_band,
+    align_band,
 )
 from optixstuff.discrepancy import FieldDiscrepancy, PixelDiscrepancy
 from optixstuff.disperser import AbstractDisperser
@@ -65,22 +65,6 @@ def require_selected(selected) -> None:
         )
 
 
-def _refuse_telescope_offsets(elements):
-    """Refuse an image offset on a telescope-train element, naming it."""
-    offset_owners = [
-        element.name or type(element).__name__
-        for element in elements
-        if element.image_offset_mas is not None
-    ]
-    if offset_owners:
-        raise ValueError(
-            f"telescope elements {offset_owners} set image_offset_mas; an offset "
-            "upstream of the coronagraph is a pointing error on the mask, not an "
-            "image offset, so only configuration elements and the detector may "
-            "declare one"
-        )
-
-
 class Telescope(eqx.Module):
     """The collecting geometry and the throughput every configuration shares.
 
@@ -111,13 +95,12 @@ class Telescope(eqx.Module):
     surface: AbstractSurface | None = eqx.field(default=None, kw_only=True)
 
     def __check_init__(self):
-        """Require a pupil, unique valid element names and no image offset."""
+        """Require a pupil, unique valid element names."""
         if not isinstance(self.pupil, AbstractPupil):
             raise TypeError("pupil must be an AbstractPupil")
         check_element_names(self.attenuating_elements)
         if self.surface is not None and not isinstance(self.surface, AbstractSurface):
             raise TypeError("surface must be an AbstractSurface or None")
-        _refuse_telescope_offsets(self.attenuating_elements)
 
     def throughput(self, wavelength_nm):
         """Product of the shared elements' throughputs.
@@ -349,8 +332,6 @@ class SelectedInstrument(eqx.Module):
             raise TypeError("telescope must be a Telescope")
         if not isinstance(self.instrument, Instrument):
             raise TypeError("instrument must be an Instrument")
-        # Also checked here: eqx.tree_at can set an offset without __check_init__.
-        _refuse_telescope_offsets(self.telescope.attenuating_elements)
 
     @property
     def name(self) -> str:
@@ -390,23 +371,18 @@ class SelectedInstrument(eqx.Module):
     def image_offset_arcsec(self):
         """Displacement of the image on the detector from the hardware, in arcsec.
 
-        The sum of the ``image_offset_mas`` of the configuration's train of
-        attenuating elements and the ``registration_mas`` of its detector. The
-        offset is in the detector frame: it does not turn with the roll. Convert
-        it once with ``grid.shift_to_pixels`` for the ``shift_pix`` reads.
+        The ``registration_mas`` of the detector, the one owner of the offset.
+        The offset is in the detector frame: it does not turn with the roll.
+        Convert it once with ``grid.shift_to_pixels`` for the ``shift_pix``
+        reads.
 
         Returns:
-            An (x, y) array in arcsec, or None when no part declares an offset
-            (so a render without any offset is the render without the argument).
+            An (x, y) array in arcsec, or None when the detector declares no
+            offset (so a render without any offset is the render without the
+            argument).
         """
-        owners = (
-            *(element.image_offset_mas for element in self.attenuating_elements),
-            self.detector.registration_mas,
-        )
-        declared = [offset for offset in owners if offset is not None]
-        if not declared:
-            return None
-        return sum(declared[1:], declared[0]) / arcsec2mas
+        registration = self.detector.registration_mas
+        return None if registration is None else registration / arcsec2mas
 
     @property
     def passbands(self) -> tuple[Band, ...]:
@@ -597,15 +573,13 @@ class SelectedInstrument(eqx.Module):
             )
         records = _pixel_records(self.instrument)
         detector = self.detector
-        response = detector.pixel_response
-        kernel = None if response is None else response.ipc_kernel
         variance = electron_rates.variance
         if not records:
             if conditions is not None:
                 raise NotImplementedError(
                     "no detector response records are installed yet"
                 )
-            if variance is None and kernel is None:
+            if variance is None:
                 return _in_frame(electron_rates, "detector")
         elif conditions is not None and not isinstance(conditions, Mapping):
             raise ValueError("conditions must be a coordinate mapping")
@@ -652,22 +626,17 @@ class SelectedInstrument(eqx.Module):
                 )
                 gain = placed if gain is None else gain * placed
 
-        if gain is None and kernel is None:
+        if gain is None:
             result = eqx.tree_at(lambda rates: rates.status, electron_rates, status)
             return _in_frame(result, "detector")
-        if gain is not None:
-            usable = jnp.all(jnp.isfinite(gain) & (gain > 0))
-            status = merge_status(status, jnp.where(usable, 0, INFEASIBLE_RATE))
-        result, word = _apply_pixel_response(electron_rates, shape, gain, kernel)
+        usable = jnp.all(jnp.isfinite(gain) & (gain > 0))
+        status = merge_status(status, jnp.where(usable, 0, INFEASIBLE_RATE))
+        result, word = _apply_gain(electron_rates, shape, gain)
         status = merge_status(status, word)
         if variance is not None:
-            propagated, word = _apply_pixel_response(
-                variance, shape, gain, kernel, variance=True
-            )
+            propagated, word = _apply_gain(variance, shape, gain, variance=True)
             result = eqx.tree_at(lambda rates: rates.variance, result, propagated)
             status = merge_status(status, word)
-        if kernel is not None:
-            result = _couple_support(result, shape, kernel)
         result = eqx.tree_at(lambda rates: rates.status, result, status)
         return _in_frame(result, "detector")
 
@@ -881,27 +850,23 @@ def _check_offset_law(detector: AbstractDetector) -> None:
         raise ValueError(f"pixel offset is unsupported for {type(detector).__name__}")
 
 
-def _apply_pixel_response(
+def _apply_gain(
     rates: Rates,
     shape: tuple[int, int],
-    gain: Array | None,
-    kernel: Array | None,
+    gain: Array,
     *,
     variance: bool = False,
 ) -> tuple[Rates, Array]:
-    """Transform each component on the detector grid and flag invalid output.
+    """Multiply each component by the response map and flag invalid output.
 
     Args:
         rates: Per-pixel source components.
         shape: Detector dimensions (ny, nx).
-        gain: Combined response map, or None for unit gain.
-        kernel: Correlation taps, or None for independent pixels.
-        variance: Apply squared gains and taps for independent input variances.
+        gain: Combined response map.
+        variance: Apply the squared gain for independent input variances.
 
     Returns:
-        Transformed rates and a trial word flagging a nonfinite output, or a
-        nonfinite coupled value, or a coupling kernel with a negative, nonfinite
-        or non-unit-sum tap.
+        Transformed rates and a trial word flagging a nonfinite variance.
 
     Raises:
         ValueError: If rates describe an aperture or incompatible spatial axes.
@@ -919,93 +884,23 @@ def _apply_pixel_response(
     names = rates.component_names()
     image_shape = (len(rates.bands), *shape)
     components = tuple(
-        jnp.broadcast_to(_align_band(getattr(rates, name), 3), image_shape)
+        jnp.broadcast_to(align_band(getattr(rates, name), 3), image_shape)
         for name in names
     )
-    if kernel is not None:
-        # One working dtype before any product, so gain and squared taps keep
-        # the precision of the widest operand.
-        dtype = jnp.result_type(*components, kernel, *(() if gain is None else (gain,)))
-        components = tuple(image.astype(dtype) for image in components)
-        if gain is not None:
-            gain = gain.astype(dtype)
-        kernel = kernel.astype(dtype)
-    if gain is not None:
-        gain = jnp.broadcast_to(gain, image_shape)
+    gain = jnp.broadcast_to(gain, image_shape)
+    components = tuple(image * gain for image in components)
+    if variance:
+        # Two products keep small variances finite when gain squared overflows.
         components = tuple(image * gain for image in components)
-        if variance:
-            # Two products keep small variances finite when gain squared overflows.
-            components = tuple(image * gain for image in components)
-    if kernel is not None:
-        # Batch all sources and bands as independent, single-channel images.
-        images = jnp.stack(components)
-        taps = kernel**2 if variance else kernel
-        coupled = lax.conv_general_dilated(
-            images.reshape(len(names) * len(rates.bands), 1, *shape),
-            taps[None, None, :, :],
-            window_strides=(1, 1),
-            padding="SAME",
-            precision=lax.Precision.HIGHEST,
-        )
-        components = tuple(coupled.reshape(images.shape))
-    if kernel is not None or variance:
         usable = jnp.all(jnp.stack([jnp.all(jnp.isfinite(c)) for c in components]))
     else:
         usable = jnp.asarray(True)
-    if kernel is not None:
-        # A traced kernel is unchecked at construction, so its taps are judged
-        # here, independent of the image: signed sources stay valid.
-        tol = 2 * kernel.size * jnp.finfo(kernel.dtype).eps
-        taps_ok = jnp.all(jnp.isfinite(kernel) & (kernel >= 0))
-        taps_ok = taps_ok & (jnp.abs(jnp.sum(kernel) - 1) <= tol)
-        usable = usable & taps_ok
     result = eqx.tree_at(
         lambda item: tuple(getattr(item, name) for name in names),
         rates,
         components,
     )
     return result, jnp.where(usable, 0, INFEASIBLE_RATE)
-
-
-def _couple_support(rates: Rates, shape: tuple[int, int], kernel: Array) -> Rates:
-    """Mark every output that reads an unsupported neighbour as unsupported.
-
-    An unsupported read holds a placeholder zero, so a coupled output with a
-    nonzero tap onto it is incomplete. Reads beyond the frame are not flagged.
-
-    Args:
-        rates: Coupled rates carrying optional support flags.
-        shape: Detector dimensions (ny, nx).
-        kernel: Correlation taps of the coupling.
-
-    Returns:
-        The rates with the support flags widened by the taps.
-    """
-    flags = {
-        name: getattr(rates, name)
-        for name in ("supported", "static_supported")
-        if getattr(rates, name) is not None
-    }
-    if not flags:
-        return rates
-    reads = (kernel != 0).astype(jnp.float32)[None, None, :, :]
-
-    def dilate(flag: Array) -> Array:
-        bad = ~jnp.broadcast_to(flag, (len(rates.bands), *shape))
-        count = lax.conv_general_dilated(
-            bad.astype(jnp.float32)[:, None],
-            reads,
-            window_strides=(1, 1),
-            padding="SAME",
-            precision=lax.Precision.HIGHEST,
-        )[:, 0]
-        return count == 0
-
-    return eqx.tree_at(
-        lambda item: tuple(getattr(item, name) for name in flags),
-        rates,
-        tuple(dilate(flag) for flag in flags.values()),
-    )
 
 
 def _check_pixel_placement(record: PixelDiscrepancy, shape: tuple[int, int]) -> None:

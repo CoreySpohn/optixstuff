@@ -345,6 +345,58 @@ class PixelGrid:
         rows, columns = jnp.indices(self.shape, dtype=dtype)
         return self.pixel_to_unit(columns, rows)
 
+    def refined(self, factor: int, margin: int = 0) -> "PixelGrid":
+        """Return this grid padded by a native margin and refined by an integer.
+
+        Each native pixel becomes ``factor`` by ``factor`` sub-pixels. The
+        basis is divided by ``factor``. The native pixel centre ``c`` sits at
+        ``c + margin`` once ``margin`` native pixels are added on every side,
+        and at ``factor * (c + margin + 0.5) - 0.5`` in sub-pixel coordinates,
+        so every native pixel keeps its footprint and the optical axis keeps
+        its physical position.
+
+        Args:
+            factor: Positive integer refinement per axis.
+            margin: Nonnegative number of native pixels added on every side.
+
+        Returns:
+            The padded, refined grid in the same unit, frame and orientation.
+
+        Raises:
+            ValueError: If ``factor`` is not positive or ``margin`` is negative.
+        """
+        factor, margin = index(factor), index(margin)
+        if factor < 1 or margin < 0:
+            raise ValueError("factor must be positive and margin nonnegative")
+        ny, nx = self.shape
+        return PixelGrid(
+            (factor * (ny + 2 * margin), factor * (nx + 2 * margin)),
+            factor * (self.center_x + margin + 0.5) - 0.5,
+            factor * (self.center_y + margin + 0.5) - 0.5,
+            tuple(tuple(value / factor for value in row) for row in self.basis),
+            self.unit,
+            self.frame,
+            self.orientation,
+        )
+
+    def padded(self, margin: int) -> "PixelGrid":
+        """Return this grid with ``margin`` native pixels added on every side.
+
+        The pixel size, the unit, the frame and the physical position of every
+        existing pixel are unchanged. The host helper behind the contract that
+        a fine grid refines the target grid plus a margin.
+
+        Args:
+            margin: Nonnegative number of native pixels added on every side.
+
+        Returns:
+            The padded grid; this grid when ``margin`` is zero.
+
+        Raises:
+            ValueError: If ``margin`` is negative.
+        """
+        return self.refined(1, margin)
+
     def corners(self) -> np.ndarray:
         """Return the four outer (x, y) corners, starting at pixel (-0.5, -0.5).
 
@@ -742,11 +794,24 @@ class Image(GridArray):
             denominator.
         reconstruction: Interpolation, ``"nearest"``, ``"linear"``, ``"cubic"``,
             ``"cubic_spline"`` or ``"band_limited"``.
+        footprint: ``"box"`` when the values are true cell integrals of a
+            continuous field, so the pixel box is already in them, else None.
+            A detector must not integrate such an image over its pixels again.
+            Only an integral measure can carry it.
+        cutoff_cycles_per_sample: Highest spatial frequency of a
+            ``"band_limited"`` image as ``(x, y)`` cycles per sample of its own
+            grid, set by the producer from the pupil extent, the shortest
+            wavelength and the grid basis; None when not declared. The tag
+            describes this grid; ``resample`` converts it to the new grid.
     """
 
     measure: Measure
     quantity: str
     reconstruction: str = "linear"
+    footprint: str | None = field(default=None, kw_only=True)
+    cutoff_cycles_per_sample: tuple[float, float] | None = field(
+        default=None, kw_only=True
+    )
 
     def __post_init__(self):
         """Validate array geometry and the interpretation of image values."""
@@ -756,6 +821,21 @@ class Image(GridArray):
         if self.measure.kind == "density":
             self.grid.cell_area(self.measure.area)
         _validate_reconstruction(self.reconstruction)
+        if self.footprint not in (None, "box"):
+            raise ValueError("footprint must be None or 'box'")
+        if self.footprint == "box" and self.measure.kind != "integral":
+            raise ValueError("only an integral image can carry the box footprint")
+        if self.cutoff_cycles_per_sample is not None:
+            cutoff = tuple(float(value) for value in self.cutoff_cycles_per_sample)
+            if len(cutoff) != 2 or not all(
+                math.isfinite(value) and value > 0 for value in cutoff
+            ):
+                raise ValueError(
+                    "cutoff_cycles_per_sample must be a finite positive (x, y) pair"
+                )
+            if self.reconstruction != "band_limited":
+                raise ValueError("only a band_limited image has a cutoff")
+            object.__setattr__(self, "cutoff_cycles_per_sample", cutoff)
         if not isinstance(self.quantity, str) or not self.quantity.strip():
             raise ValueError("quantity must be a nonempty unit string")
         if re.search(r"/\s*sr\b|\bsr\s*(?:\^|\*\*)?\{?-1\b", self.quantity):
@@ -809,8 +889,48 @@ class Image(GridArray):
             measure,
             self.quantity,
             self.reconstruction,
+            self.footprint if measure.kind == "integral" else None,
+            self.cutoff_cycles_per_sample,
         )
         return Image.tree_unflatten(metadata, (data,))
+
+
+def require_band_limit(image: Image) -> tuple[float, float]:
+    """Return the declared cutoff of a band-limited image, strictly sub-Nyquist.
+
+    A Fourier operation on the samples is exact only when the field has no
+    energy at or above the Nyquist frequency of its grid. The producer of the
+    image declares that limit; an image without one is refused, so no builder
+    can be bypassed.
+
+    Args:
+        image: Image with ``reconstruction="band_limited"``.
+
+    Returns:
+        The ``(x, y)`` cutoff in cycles per sample.
+
+    Raises:
+        ValueError: If the reconstruction is not band-limited, no cutoff is
+            declared, or either cutoff is not strictly below 0.5.
+    """
+    if image.reconstruction != "band_limited":
+        raise ValueError(
+            "expected a band_limited image, got reconstruction "
+            f"{image.reconstruction!r}"
+        )
+    cutoff = image.cutoff_cycles_per_sample
+    if cutoff is None:
+        raise ValueError(
+            "a band_limited image must declare cutoff_cycles_per_sample "
+            "(set by the producer from the pupil extent, the shortest wavelength "
+            "and the grid basis)"
+        )
+    if not all(value < 0.5 for value in cutoff):
+        raise ValueError(
+            f"cutoff_cycles_per_sample {cutoff} must be strictly below 0.5: "
+            "the field is under-sampled on this grid"
+        )
+    return cutoff
 
 
 def _validate_reconstruction(reconstruction):
@@ -1242,6 +1362,8 @@ def _footprint_integral(image, source_grid, target_grid, shift=None):
         Measure.integral(),
         image.quantity,
         image.reconstruction,
+        None,
+        None,
     )
     return Image.tree_unflatten(metadata, ((wy @ data @ wx.T) * area,))
 
@@ -1278,6 +1400,8 @@ def _overlap_integral(image, source_grid, target_grid, shift):
         Measure.integral(),
         image.quantity,
         "nearest",
+        None,
+        None,
     )
     return Image.tree_unflatten(metadata, (data,))
 
@@ -1645,6 +1769,20 @@ def resample(
     absolute sum <= 1 (for a diagonal M, each absolute spacing ratio <= 1).
     Coarsening either axis fails this guarantee even if pixel area decreases.
 
+    A declared ``cutoff_cycles_per_sample`` is converted with the same map:
+    a field of frequency f_source cycles per source sample has
+    f_target = M.T f_source cycles per target sample, so the target cutoff on
+    axis j is the sum over i of ``abs(M[i, j]) * cutoff[i]`` (for a diagonal M,
+    the cutoff times the target-to-source sample pitch ratio; the absolute sum
+    bounds a rotation or shear). A tagged image stays band_limited with that
+    cutoff while it is at most 0.5 on both axes, even when it coarsens: a
+    diffraction-limited spectrum vanishes at its cutoff, so a band that just
+    fills the Nyquist range (an identity resample of a critically sampled
+    image, for one) is still reconstructed exactly. Above 0.5 (beyond float
+    rounding) the target undersamples the band and the result is linear and
+    untagged. A traced map cannot be converted on the host: the tag is dropped
+    and the source reconstruction kept, as for an untagged image.
+
     Args:
         image: Image to resample.
         target_grid: Grid of the result, in the same unit as ``image.grid``.
@@ -1678,20 +1816,28 @@ def _resample(image, target_grid, reconstruction, pad_factor, shift):
     mapping = _pixel_map(source_grid, target_grid)
     traced = holds_tracer(mapping)
     output_reconstruction = image.reconstruction
+    cutoff = None
     # A traced scale cannot pick the output reconstruction on the host; the
     # source reconstruction is kept.
-    if (
-        output_reconstruction == "band_limited"
-        and not traced
-        and np.any(np.sum(np.abs(mapping), axis=0) > 1 + 32 * np.finfo(float).eps)
-    ):
-        output_reconstruction = "linear"
+    if output_reconstruction == "band_limited" and not traced:
+        if image.cutoff_cycles_per_sample is None:
+            undersampled = np.any(
+                np.sum(np.abs(mapping), axis=0) > 1 + 32 * np.finfo(float).eps
+            )
+        else:
+            cutoff = np.abs(mapping).T @ np.asarray(image.cutoff_cycles_per_sample)
+            undersampled = np.any(cutoff > 0.5 * (1 + 32 * np.finfo(float).eps))
+            cutoff = None if undersampled else tuple(float(c) for c in cutoff)
+        if undersampled:
+            output_reconstruction = "linear"
     metadata = (
         target_grid,
         image.leading_axes,
         image.measure,
         image.quantity,
         output_reconstruction,
+        None,  # the footprint describes the source grid
+        cutoff,
     )
     integral = image.measure.kind == "integral"
     area_ratio = target_grid.pixel_area / source_grid.pixel_area
@@ -2165,6 +2311,8 @@ def integrate_footprints(image: Image, overlap: CellOverlap) -> Image | jax.Arra
         Measure.integral(),
         image.quantity,
         "nearest",
+        None,
+        None,
     )
     return Image.tree_unflatten(
         metadata, (data.reshape(*leading, *overlap.target.shape),)

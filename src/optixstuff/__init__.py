@@ -25,14 +25,23 @@ from optixstuff.data import (
 )
 from optixstuff.detector import (
     AbstractDetector,
+    AbstractFrameDetector,
+    AbstractGaussianDetector,
+    AbstractPoissonDetector,
     DeliveredVarianceDetector,
     Detector,
     EMCCDDetector,
     GaussianDetector,
     IdealDetector,
     PoissonDetector,
+    align_band,
+    check_electrons,
+    coadded_draw,
+    coadded_moments,
     moment_rate,
+    offset_mean,
     per_pixel_rate,
+    require_concrete_offset,
 )
 from optixstuff.discrepancy import (
     AbstractBasis,
@@ -48,6 +57,12 @@ from optixstuff.discrepancy import (
     eligible_holdouts,
 )
 from optixstuff.disperser import AbstractDisperser, LensletDisperser
+from optixstuff.epoch_state import (
+    InstrumentEpoch,
+    InstrumentState,
+    TelescopeEpoch,
+    check_epoch_records,
+)
 from optixstuff.exposure import Exposure, FramePlan, Pointing, RampPlan, frames_for_time
 from optixstuff.grids import (
     PLANE_QUANTITIES,
@@ -56,6 +71,7 @@ from optixstuff.grids import (
     PixelGrid,
     plane_power,
     plane_unit,
+    require_band_limit,
 )
 from optixstuff.information import AbstractInformation
 from optixstuff.instrument import Instrument, WarmEmission
@@ -66,6 +82,11 @@ from optixstuff.linear_remainder import (
     tail_resolved,
 )
 from optixstuff.observation import Observation, stack_observations
+from optixstuff.observation_optics import (
+    AbstractObservationOptics,
+    check_node_images,
+    is_refined_with_margin,
+)
 from optixstuff.observatory import (
     Observatory,
     SelectedInstrument,
@@ -83,7 +104,12 @@ from optixstuff.performance import (
     SampledProfile,
     performance_curves,
 )
-from optixstuff.pixel_response import PixelResponse
+from optixstuff.placement import (
+    Arc,
+    Outline,
+    Placement,
+    Segment,
+)
 from optixstuff.psflet_pack import (
     TEMPLATE_ORIGIN,
     PsfletPack,
@@ -126,8 +152,13 @@ from optixstuff.status import (
     status_names,
     status_ok,
 )
-from optixstuff.surface import AbstractSurface
-from optixstuff.zero_point import ReferenceAperture, ZeroPoint, check_zero_point
+from optixstuff.surface import AbstractStampedOpdSurface, AbstractSurface, surface_stamp
+from optixstuff.zero_point import (
+    ReferenceAperture,
+    ZeroPoint,
+    check_zero_point,
+    gain_stamps,
+)
 
 # Keep the PSFlet origin constant next to the pack class.
 __all__ = [  # noqa: RUF022
@@ -135,15 +166,20 @@ __all__ = [  # noqa: RUF022
     "PLANE_QUANTITIES",
     "AbstractCoronagraph",
     "AbstractDetector",
+    "AbstractFrameDetector",
+    "AbstractGaussianDetector",
+    "AbstractPoissonDetector",
     "AbstractBasis",
     "AbstractDiscrepancy",
     "AbstractDisperser",
     "AbstractImagingCoronagraph",
+    "AbstractObservationOptics",
     "AbstractOpticalElement",
     "AbstractPupil",
     "AbstractSceneCoronagraph",
     "AbstractSpeckleField",
     "AbstractInformation",
+    "AbstractStampedOpdSurface",
     "AbstractSurface",
     "AbstractTableCoronagraph",
     "AbstractUniformElement",
@@ -157,6 +193,7 @@ __all__ = [  # noqa: RUF022
     "Detector",
     "EMCCDDetector",
     "EstimandResult",
+    "Arc",
     "Exposure",
     "ExposureData",
     "ExposureTime",
@@ -172,6 +209,8 @@ __all__ = [  # noqa: RUF022
     "Image",
     "IndexBasis",
     "Instrument",
+    "InstrumentEpoch",
+    "InstrumentState",
     "LensletDisperser",
     "LINEAR_BITS",
     "LinearRemainder",
@@ -184,10 +223,11 @@ __all__ = [  # noqa: RUF022
     "OUT_OF_LINEAR_RANGE",
     "Observation",
     "Observatory",
+    "Outline",
     "PerformanceCurves",
     "PixelDiscrepancy",
     "PixelGrid",
-    "PixelResponse",
+    "Placement",
     "plane_power",
     "plane_unit",
     "Pointing",
@@ -204,6 +244,7 @@ __all__ = [  # noqa: RUF022
     "Resolution",
     "SampledProfile",
     "SceneRender",
+    "Segment",
     "SegmentedPupil",
     "SelectedInstrument",
     "SimplePupil",
@@ -211,6 +252,7 @@ __all__ = [  # noqa: RUF022
     "SpeckleRealization",
     "SpectralSampling",
     "Telescope",
+    "TelescopeEpoch",
     "TransmissiveElement",
     "UNVERIFIED_BITS",
     "WarmEmission",
@@ -218,8 +260,14 @@ __all__ = [  # noqa: RUF022
     "__version__",
     "apply_status",
     "bracket_tail",
+    "align_band",
     "build_facts",
     "check_discrepancy",
+    "check_electrons",
+    "check_node_images",
+    "coadded_draw",
+    "coadded_moments",
+    "check_epoch_records",
     "check_pupil_forms",
     "check_pupil_matches_frame",
     "check_zero_point",
@@ -227,14 +275,19 @@ __all__ = [  # noqa: RUF022
     "eligible_holdouts",
     "exposure_time",
     "frames_for_time",
+    "gain_stamps",
     "hardware_facts",
+    "is_refined_with_margin",
     "l2_norm",
     "load_psflet_pack",
     "merge_status",
     "moment_rate",
+    "offset_mean",
     "per_pixel_rate",
     "performance_curves",
     "quadrature_facts",
+    "require_band_limit",
+    "require_concrete_offset",
     "require_selected",
     "require_tiling",
     "save_psflet_pack",
@@ -242,6 +295,7 @@ __all__ = [  # noqa: RUF022
     "stack_exposure_data",
     "stack_observations",
     "status_names",
+    "surface_stamp",
     "status_ok",
     "tail_resolved",
 ]

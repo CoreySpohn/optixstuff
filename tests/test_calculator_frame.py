@@ -187,55 +187,6 @@ def test_variance_status_reaches_electron_snr(precision):
     assert not ox.exposure_time(flagged, selected, 1.0, **kwargs).valid.any()
 
 
-@vv.case("detector-readout", "code-verification")
-def test_calculator_carries_pixel_response_coupling(precision):
-    """Inter-pixel coupling spreads the planet rate before the S/N is formed.
-
-    A planet-only photon image on a Poisson-limited head gives S/N equal to the
-    square root of the coupled rate times the live time, per detector pixel.
-    Fails if electrons that skipped the coupling reach the S/N.
-
-    Args:
-        precision: Active floating-point dtype.
-    """
-    shape = (3, 4)
-    taps = np.array([[0, 1, 2], [3, 18, 1], [4, 2, 1]]) / 32
-    response = ox.PixelResponse(ipc_kernel=np.asarray(taps, dtype=precision))
-    detector = ox.GaussianDetector(
-        pixel_scale_arcsec=0.1, shape=shape, pixel_response=response
-    )
-    selected = ox.Observatory(
-        make_telescope(), (ox.Instrument("imager", detector=detector),)
-    ).select("imager")
-    quadrature = ox.Quadrature.build((ox.Band(500, 501),), order=1)
-    planet = np.arange(1, 1 + np.prod(shape), dtype=precision).reshape(shape)
-    photons = ox.Rates(quadrature, "photon", planet=jnp.asarray(planet)[None, None])
-    kwargs = dict(
-        frame_time_s=1.0,
-        post_processing=ox.PostProcessing(background_variance_factor=1.0),
-    )
-    coupled = np.zeros(shape, dtype=precision)
-    for i in range(3):
-        for j in range(3):
-            window = np.zeros(shape, dtype=precision)
-            dy, dx = i - 1, j - 1
-            window[
-                max(0, -dy) : shape[0] - max(0, dy), max(0, -dx) : shape[1] - max(0, dx)
-            ] = planet[
-                max(0, dy) : shape[0] - max(0, -dy), max(0, dx) : shape[1] - max(0, -dx)
-            ]
-            coupled += taps[i, j] * window
-    snr = ox.snr(photons, selected, 1.0, **kwargs)
-    np.testing.assert_allclose(snr, np.sqrt(coupled)[None], rtol=ulps(8, 1.0), atol=0)
-    # A bare detector cannot couple its pixels, and raw electrons skipped it.
-    raw = detector.electrons(photons)
-    for rates, hardware in ((photons, detector), (raw, detector), (raw, selected)):
-        with pytest.raises(ValueError, match="detector_frame"):
-            ox.snr(rates, hardware, 1.0, **kwargs)
-    electrons = selected.detector_frame(raw)
-    assert ox.snr(electrons, selected, 1.0, **kwargs).tobytes() == snr.tobytes()
-
-
 UNVERIFIED_WORDS = (
     ox.NO_LINEAR_BOUND,
     ox.OUT_OF_LINEAR_RANGE | ox.OUT_OF_CALIBRATION_DOMAIN,

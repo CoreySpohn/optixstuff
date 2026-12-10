@@ -1393,3 +1393,58 @@ def test_coverage_data_mask_contract():
             return SpeckleRealization(image, 0)
 
     assert Bare().data_mask() is None
+
+
+def test_padded_refinement_keeps_every_native_footprint_on_a_sheared_crop():
+    """Fails if refinement or padding moves the axis, the footprints or the basis.
+
+    An off-centre, sheared, reflected crop is padded by two native pixels and
+    refined by three. Each sub-pixel centre must sit at the basis applied to
+    its fractional native position, the mean of the sub-pixel coordinates of
+    a native pixel must equal that pixel's coordinate on the padded native
+    grid, and points at the outer edges of the crop must land in the native
+    parent pixel plus the margin. The coordinates are exact rationals at these
+    binary-friendly values, so the comparisons allow the float64 sum of three
+    terms (4 ULP). The mutant that centres the refined grid at
+    ``factor * (center + margin) - 0.5`` shifts every position by half a native
+    pixel.
+    """
+    q, m = 3, 2
+    basis = ((0.5, 0.25), (-0.125, -0.5))
+    native = PixelGrid((3, 4), 0.25, 1.5, basis, "arcsec")
+    padded = PixelGrid((3 + 2 * m, 4 + 2 * m), 0.25 + m, 1.5 + m, basis, "arcsec")
+    fine = native.refined(q, m)
+    assert fine.shape == (q * 7, q * 8)
+    np.testing.assert_allclose(fine.pixel_area, native.pixel_area / q**2, rtol=1e-15)
+    tol = float(ulps(4, 8.0))
+
+    rows, cols = np.indices(fine.shape)
+    fx, fy = (cols + 0.5) / q - 0.5 - m, (rows + 0.5) / q - 0.5 - m
+    expected = padded.pixel_to_unit(fx + m, fy + m)
+    got = fine.coordinates()
+    for a, b in zip(got, (expected.x, expected.y), strict=True):
+        np.testing.assert_allclose(a, b, atol=tol, rtol=0)
+
+    pad_x, pad_y = (np.asarray(c) for c in padded.coordinates())
+    for name, mean, target in (
+        ("x", np.asarray(got.x), pad_x),
+        ("y", np.asarray(got.y), pad_y),
+    ):
+        blocks = mean.reshape(7, q, 8, q).mean(axis=(1, 3))
+        np.testing.assert_allclose(blocks, target, atol=tol, rtol=0, err_msg=name)
+
+    edges = np.array([(-0.49, -0.49), (3.49, 2.49), (-0.49, 2.49), (3.49, -0.49)])
+    x, y = native.pixel_to_unit(edges[:, 0], edges[:, 1])
+    fx_pix, fy_pix = fine.unit_to_pixel(x, y)
+    np.testing.assert_array_equal(
+        np.floor(np.asarray(fx_pix) + 0.5) // q, np.floor(edges[:, 0] + 0.5) + m
+    )
+    np.testing.assert_array_equal(
+        np.floor(np.asarray(fy_pix) + 0.5) // q, np.floor(edges[:, 1] + 0.5) + m
+    )
+
+    wrong = replace(fine, center_x=q * (native.center_x + m) - 0.5)
+    assert np.max(np.abs(np.asarray(wrong.coordinates().x - got.x))) > 1e3 * tol
+    for bad in ((0, 0), (1, -1), (1.5, 0)):
+        with pytest.raises((ValueError, TypeError)):
+            native.refined(*bad)
