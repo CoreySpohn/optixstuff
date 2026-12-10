@@ -145,7 +145,7 @@ def test_h13_reference_integral(threshold, noise, record_property):
     refinement = np.max(np.abs((coarse - fine) / fine))
     assert refinement < detector.accuracy / 10
     errors = np.max(np.abs((observed - fine) / fine), axis=-1)
-    record_property("reference_refinement", refinement)
+    record_property("reference_refinement", float(refinement))
     record_property("relative_errors", np.asarray(errors).tolist())
     np.testing.assert_array_less(errors, np.nextafter(detector.accuracy, np.inf))
 
