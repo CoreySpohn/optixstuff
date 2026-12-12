@@ -19,6 +19,7 @@ FLOAT64 = pytest.mark.float64_only(
     reason="observation binding and likelihood use float64"
 )
 OMEGA_SR = (0.01 * arcsec2rad) ** 2
+CALIBRATION_BAND = Band(400.0, 800.0)
 
 
 def zero_point(*, photmjsr=4.0, gain=2.0):
@@ -27,7 +28,7 @@ def zero_point(*, photmjsr=4.0, gain=2.0):
         kind="infinite", radius_arcsec=None, annulus_arcsec=None, configuration="cfg"
     )
     return ox.ZeroPoint.build(
-        band=Band(400.0, 800.0),
+        band=CALIBRATION_BAND,
         aperture=aperture,
         nodes_nm=jnp.array([400.0, 500.0, 800.0]),
         weights_nm=jnp.array([2.0, 2.0, 2.0]),
@@ -39,7 +40,16 @@ def zero_point(*, photmjsr=4.0, gain=2.0):
     )
 
 
-def delivered(detector, values, variance, *, kind="variance", unit="MJy", **kwargs):
+def delivered(
+    detector,
+    values,
+    variance,
+    *,
+    kind="variance",
+    unit="MJy",
+    bands=(CALIBRATION_BAND,),
+    **kwargs,
+):
     """Bind a surface-brightness exposure with a delivered uncertainty plane."""
     plan = ox.FramePlan(1.0, 2)
     image = ox.Image(
@@ -50,7 +60,7 @@ def delivered(detector, values, variance, *, kind="variance", unit="MJy", **kwar
         unit,
     )
     exposure = ox.Exposure(
-        0.0, ox.Pointing(0.0), plan, epoch=Epoch(), instrument="d", bands=BANDS
+        0.0, ox.Pointing(0.0), plan, epoch=Epoch(), instrument="d", bands=bands
     )
     return ox.ExposureData(
         image, exposure, **{kind: jnp.asarray(variance)}, **kwargs
@@ -218,23 +228,15 @@ def test_h30_one_quantity_vocabulary():
 
 
 @FLOAT64
-def test_one_zero_point_calibrates_one_band():
-    """A scalar conversion refuses an exposure with several bands."""
-    detector = make_detector(ox.DeliveredVarianceDetector, (1, 2))
-    plan = ox.FramePlan(1.0, 2)
-    bands = (ox.Band(450, 500), ox.Band(600, 700))
-    image = ox.Image(
-        jnp.full((2, 1, 2), 6.0),
-        detector.grid,
-        ("band",),
-        ox.Measure.density("sr"),
-        "MJy",
+@pytest.mark.parametrize("bands", [BANDS, (ox.Band(450, 500), ox.Band(600, 700))])
+def test_one_zero_point_calibrates_one_band(bands):
+    """Fails if a scalar conversion accepts multiple bands or a different band."""
+    detector = make_detector(ox.DeliveredVarianceDetector)
+    shape = (len(bands), 1, 1)
+    data, plan = delivered(
+        detector, jnp.full(shape, 6.0), jnp.full(shape, 4.0), bands=bands
     )
-    exposure = ox.Exposure(
-        0.0, ox.Pointing(0.0), plan, epoch=Epoch(), instrument="d", bands=bands
-    )
-    data = ox.ExposureData(image, exposure, variance=jnp.full((2, 1, 2), 4.0))
-    with pytest.raises(ValueError, match="one band"):
+    with pytest.raises(ValueError, match="one band" if len(bands) > 1 else "band"):
         detector.bind(data, plan, variance_source="delivered", zero_point=zero_point())
 
 

@@ -10,7 +10,7 @@ import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field, fields, replace
-from operator import index
+from operator import index, mul, truediv
 from typing import NamedTuple
 
 import jax
@@ -173,11 +173,11 @@ class PixelGrid:
     basis is a nonsingular 2 by 2 tuple. frame is mandatory for unit='lod'.
     orientation, when present, relates the unit plane to the east/north sky.
 
-    Inside a JAX transformation to_lod and to_arcsec accept a traced
-    wavelength, and the returned grid then carries traced basis entries
-    (shape, centers, unit and frame stay host values). Such a grid is for use
-    within that transformation: resample builds its operators from the traced
-    scale; do not return it or compare it with another grid.
+    Inside a JAX transformation, regular accepts a traced pitch and to_lod
+    and to_arcsec accept a traced wavelength. The grid then carries traced
+    basis entries (shape, centers, unit and frame stay host values). Use it
+    within that transformation for resampling or footprint integration.
+    Do not return it or compare it with another grid.
 
     Attributes:
         shape: Array shape (ny, nx).
@@ -240,7 +240,8 @@ class PixelGrid:
 
         Args:
             shape: Array shape (ny, nx).
-            step: Pixel spacing in ``unit``, positive and finite.
+            step: Pixel spacing in ``unit``, positive and finite. A traced step
+                is assumed valid and gives a grid local to the transformation.
             unit: Grid unit, as for the ``unit`` attribute.
             center: Optical axis (x, y) in pixels; the geometric center when None.
             frame: Frame defining lambda/D; required for ``"lod"``.
@@ -252,9 +253,10 @@ class PixelGrid:
         if center is None:
             cy, cx = get_center(shape)
             center = (cx, cy)
-        step = float(step)
-        if not math.isfinite(step) or step <= 0:
-            raise ValueError("step must be positive and finite")
+        if not is_traced(step):
+            step = float(step)
+            if not math.isfinite(step) or step <= 0:
+                raise ValueError("step must be positive and finite")
         return cls(
             shape,
             center[0],
@@ -536,6 +538,16 @@ class PixelGrid:
             raise ValueError("steradian cell area requires an arcsec grid")
         return self.pixel_area * arcsec2rad**2
 
+    def _scaled_basis(self, scale, operation):
+        """Keep known zeros concrete under a traced wavelength conversion."""
+
+        def convert(value):
+            if is_traced(scale) and not is_traced(value) and value == 0:
+                return value
+            return operation(value, scale)
+
+        return tuple(tuple(convert(value) for value in row) for row in self.basis)
+
     def to_arcsec(self, wavelength_nm) -> "PixelGrid":
         """Convert a lod grid at a wavelength to arcsec geometry.
 
@@ -554,12 +566,11 @@ class PixelGrid:
             raise ValueError("to_arcsec requires a lod grid")
         wavelength_nm = _checked_wavelength(wavelength_nm)
         scale = self.frame.lod_to_arcsec(wavelength_nm)
-        basis = tuple(tuple(value * scale for value in row) for row in self.basis)
         return PixelGrid(
             self.shape,
             self.center_x,
             self.center_y,
-            basis,
+            self._scaled_basis(scale, mul),
             "arcsec",
             self.frame,
             self.orientation,
@@ -582,12 +593,11 @@ class PixelGrid:
             raise ValueError("to_lod requires an arcsec grid")
         wavelength_nm = _checked_wavelength(wavelength_nm)
         scale = frame.lod_to_arcsec(wavelength_nm)
-        basis = tuple(tuple(value / scale for value in row) for row in self.basis)
         return PixelGrid(
             self.shape,
             self.center_x,
             self.center_y,
-            basis,
+            self._scaled_basis(scale, truediv),
             "lod",
             frame,
             self.orientation,
@@ -949,36 +959,23 @@ def _same_orientation(first, second):
     )
 
 
-def _pixel_map(source, target):
-    """Compose the target-to-source linear map through the sky plane.
-
-    The map is a NumPy array for host grids and a JAX array when a basis or an
-    orientation angle is traced.
-    """
+def _map_angles(source, target):
+    """Check the common frame and return the orientation angles, if any."""
     if source.unit != target.unit:
         raise ValueError("mapping requires matching grid units")
     if source.unit == "lod" and source.frame != target.frame:
         raise ValueError("lod mapping requires equal frames")
     if (source.orientation is None) != (target.orientation is None):
         raise ValueError("mapping requires both orientations or neither")
-    angles = (
+    return (
         ()
         if source.orientation is None
         else (source.orientation.pa_y_deg, target.orientation.pa_y_deg)
     )
-    traced = holds_tracer((source.basis, target.basis, angles))
-    xp = jnp if traced else np
-    dtype = (
-        jnp.result_type(
-            *source.basis[0],
-            *source.basis[1],
-            *target.basis[0],
-            *target.basis[1],
-            *angles,
-        )
-        if traced
-        else None
-    )
+
+
+def _orientation_transform(source, target, xp, dtype):
+    """Map the target unit plane to the source unit plane through the sky."""
 
     def orientation_matrix(orientation):
         c, s = _cos_sin(orientation.pa_y_deg)
@@ -994,6 +991,30 @@ def _pixel_map(source, target):
             orientation_matrix(source.orientation)
             @ orientation_matrix(target.orientation).T
         )
+    return transform
+
+
+def _pixel_map(source, target):
+    """Compose the target-to-source linear map through the sky plane.
+
+    The map is a NumPy array for host grids and a JAX array when a basis or an
+    orientation angle is traced.
+    """
+    angles = _map_angles(source, target)
+    traced = holds_tracer((source.basis, target.basis, angles))
+    xp = jnp if traced else np
+    dtype = (
+        jnp.result_type(
+            *source.basis[0],
+            *source.basis[1],
+            *target.basis[0],
+            *target.basis[1],
+            *angles,
+        )
+        if traced
+        else None
+    )
+    transform = _orientation_transform(source, target, xp, dtype)
     return xp.linalg.solve(
         xp.asarray(source.basis, dtype=dtype),
         transform @ xp.asarray(target.basis, dtype=dtype),
@@ -1215,27 +1236,43 @@ def _footprint_matrix(n_source, positions, width, reconstruction, dtype):
     return matrix.astype(dtype)
 
 
-def _require_axis_aligned(name, source_grid, target_grid, mapping):
-    """Raise for a rotated or sheared basis or map.
+def _traced_geometry(*grids):
+    """Whether comparing grid geometry would inspect a traced value."""
+    return any(
+        holds_tracer(grid.basis)
+        or (grid.orientation is not None and is_traced(grid.orientation.pa_y_deg))
+        for grid in grids
+    )
 
-    A traced basis keeps the diagonal form it was built with, so a map traced
-    only through the bases is accepted. Two different orientations with a
-    traced angle may hold any rotation, which cannot be checked on the host,
-    so they raise.
-    """
-    source, target = source_grid.orientation, target_grid.orientation
-    if (
-        source is not None
-        and not _same_orientation(source, target)
-        and holds_tracer((source.pa_y_deg, target.pa_y_deg))
+
+def _unscaled_transform(source, target):
+    """Return the relative orientation for known diagonal bases, else None."""
+    angles = _map_angles(source, target)
+    if holds_tracer(angles) and not _same_orientation(
+        source.orientation, target.orientation
     ):
-        raise NotImplementedError(
-            f"{name} reconstruction does not support a traced orientation angle "
-            "that differs between the grids; give both grids one orientation"
-        )
-    for matrix in (source_grid.basis, target_grid.basis, mapping):
-        if holds_tracer(matrix):
-            continue  # a traced basis keeps the diagonal form it was built with
+        return None
+    # Wavelength conversion preserves concrete zeros in both bases.
+    for grid in (source, target):
+        for entry in (grid.basis[0][1], grid.basis[1][0]):
+            if is_traced(entry) or entry != 0:
+                return None
+    return _orientation_transform(source, target, np, None)
+
+
+def _require_axis_aligned(name, source_grid, target_grid, mapping):
+    """Require diagonal bases and a diagonal map independently of traced pitch."""
+    if holds_tracer(mapping):
+        transform = _unscaled_transform(source_grid, target_grid)
+        if transform is None:
+            raise NotImplementedError(
+                f"{name} reconstruction needs axis-aligned bases and a known "
+                "relative orientation"
+            )
+        matrices = (transform,)
+    else:
+        matrices = (source_grid.basis, target_grid.basis, mapping)
+    for matrix in matrices:
         matrix = np.asarray(matrix)
         tolerance = 32 * np.finfo(float).eps * np.max(np.abs(matrix))
         if np.any(np.abs(matrix[[0, 1], [1, 0]]) > tolerance):
@@ -2036,28 +2073,55 @@ def _axis_overlaps(n_source, n_target, source_center, target_center, step):
     )
 
 
+def _traced_footprint_steps(source, target, traced_geometry, dtype):
+    """Return signed (x, y) pitches only for a statically diagonal map."""
+    error = (
+        "traced footprints require an axis-aligned map; rotated or sheared "
+        "grids need concrete geometry"
+    )
+    if traced_geometry:
+        mapping = _unscaled_transform(source, target)
+        if mapping is None:
+            raise ValueError(error)
+    else:
+        # A shift alone can also move between equally rotated or sheared bases.
+        mapping = _pixel_map(source, target)
+    diagonal = np.diag(mapping)
+    tolerance = 64 * np.finfo(np.float64).eps * np.abs(diagonal).max()
+    if abs(mapping[0, 1]) > tolerance or abs(mapping[1, 0]) > tolerance:
+        raise ValueError(error)
+    if not traced_geometry:
+        return diagonal
+
+    def pitches(grid):
+        return jnp.asarray((grid.basis[0][0], grid.basis[1][1]), dtype=dtype)
+
+    return jnp.asarray(diagonal, dtype=dtype) * pitches(target) / pitches(source)
+
+
 def _axis_overlaps_traced(
     n_source, n_target, source_center, target_center, step, shift, dtype
 ):
-    """Traced twin of ``_axis_overlaps`` for a target center moved by ``shift``.
+    """Traced twin of ``_axis_overlaps`` for a moving center or pitch.
 
-    The distance from every target edge to every source pixel center is formed in
-    binary64 on the host, so only that distance and the traced shift term are
-    rounded to the working dtype. Source pixels more than one pixel from an edge
-    are clipped to zero weight, so the rounding stays at the scale of the
-    weights however large the grid is. A distance within binary64 roundoff of a
-    source pixel edge is an alignment the plate scales missed by rounding, and
-    snaps onto it, so a zero shift sits exactly on the kink.
+    For concrete pitches, form distances in binary64 and snap roundoff-sized
+    misalignments so a zero shift sits exactly on the kink. For traced pitches,
+    subtract the grid centers before scaling to limit cancellation.
     """
-    work = dtype
-    edges = (np.arange(n_target + 1) - 0.5 - target_center) * step + source_center
-    distance = edges[:, None] - np.arange(n_source)
-    aligned = np.round(distance - 0.5) + 0.5
-    # Edge positions carry binary64 roundoff proportional to their magnitude.
-    roundoff = 64 * np.finfo(np.float64).eps * max(1, n_source, n_target * abs(step))
-    distance = np.where(np.abs(distance - aligned) < roundoff, aligned, distance)
-    relative = jnp.asarray(distance, dtype=work)
-    relative = relative - jnp.asarray(shift, dtype=work) * jnp.asarray(step, work)
+    offsets = np.arange(n_target + 1) - 0.5 - target_center
+    if is_traced(step):
+        edges = jnp.asarray(offsets, dtype=dtype) * step
+        centers = jnp.asarray(np.arange(n_source) - source_center, dtype=dtype)
+        relative = edges[:, None] - centers
+    else:
+        edges = offsets * step + source_center
+        distance = edges[:, None] - np.arange(n_source)
+        aligned = np.round(distance - 0.5) + 0.5
+        scale = max(1, n_source, n_target * abs(step))
+        roundoff = 64 * np.finfo(np.float64).eps * scale
+        distance = np.where(np.abs(distance - aligned) < roundoff, aligned, distance)
+        relative = jnp.asarray(distance, dtype=dtype)
+    relative = relative - jnp.asarray(shift, dtype=dtype) * jnp.asarray(step, dtype)
     left = jnp.minimum(relative[1:], relative[:-1])
     right = jnp.maximum(relative[1:], relative[:-1])
     return jnp.maximum(0, jnp.minimum(right, 0.5) - jnp.maximum(left, -0.5))
@@ -2101,28 +2165,28 @@ def footprint_overlap(
     dtype=None,
     center_shift=None,
 ) -> CellOverlap:
-    """Compute exact overlaps on the host for static grids in a common frame.
+    """Compute pixel overlaps for grids in a common frame.
 
     A single grid produces a gridded result. A sequence concatenates the cells
     of its grids in row-major order. Overlapping cells collect independently.
+    A diagonal map to a single grid stores two per-axis weight matrices or,
+    for exactly aligned tiles, just the block factors.
 
-    The overlap weights are computed in binary64 on the host and stored as
-    JAX arrays of the requested working dtype. An overlap built in float32
-    keeps its float32 weight accuracy when used with a float64 image.
+    Concrete geometry uses binary64 host arithmetic. Weights are stored as
+    JAX arrays of the requested dtype. An overlap built in float32 keeps its
+    float32 weight accuracy when used with a float64 image.
 
-    ``center_shift`` moves the target grid's center by ``(dy, dx)`` target
-    pixels. A concrete shift is applied to the host grid before any geometry
-    is built, so its weights are the ones a shifted grid would give. A traced
-    shift (a ``jit`` or ``grad`` input) builds the overlap with jnp for one
-    target grid whose map to the source is diagonal (axis-aligned, same
-    orientation): the result carries traced ``axes`` weights that are
-    piecewise linear in the shift, and is for use inside that transformation.
-    A traced shift is not checked for finiteness. The weights take the
-    requested ``dtype`` and the overlap keeps the nominal target grid under
-    either kind of shift. Where a target edge meets a source pixel edge the
-    weight has a kink; autodiff takes the midpoint subgradient there, so a fit
-    should not sit exactly on one. A rotated or sheared map, or a sequence of
-    grids, needs host geometry and raises ``ValueError`` for a traced shift.
+    ``center_shift`` moves the target center by ``(dy, dx)`` target pixels and
+    keeps the nominal grid on the result. A concrete shift moves the center
+    before building the weights.
+
+    Under ``jit`` or ``grad``, a traced pitch on either grid or a traced shift
+    builds separable ``axes`` weights in the requested dtype. Use the overlap
+    inside that transformation. Traced bases require a single target grid,
+    concrete zero off-diagonal entries and no relative rotation. A traced
+    shift alone also accepts a one-grid sequence and any concrete diagonal map.
+    Traced values are assumed finite and bases nonsingular. At a coincident
+    pixel edge the weights have a kink and autodiff takes a midpoint slope.
 
     Args:
         source: Source grid.
@@ -2135,15 +2199,14 @@ def footprint_overlap(
         The reusable overlap operator.
 
     Raises:
-        ValueError: A traced ``center_shift`` with a sequence of grids or a
-            non-diagonal map, or a shift that is not a pair of finite numbers.
+        ValueError: Invalid shift, non-diagonal traced map, or unsupported
+            sequence of grids with traced geometry.
     """
     dtype = float_dtype() if dtype is None else dtype
     nominal = cells
     traced_shift = None
     if center_shift is not None:
         if holds_tracer(center_shift):
-            dtype = canonical(np.zeros(()), precision=dtype).dtype
             traced_shift = jnp.asarray(center_shift)
             if traced_shift.shape != (2,) or not (
                 jnp.issubdtype(traced_shift.dtype, jnp.floating)
@@ -2177,11 +2240,39 @@ def footprint_overlap(
     shape = (sum(math.prod(t.shape) for t in targets), math.prod(source.shape))
     # The collected image is labeled by the grid as passed, never the shifted one.
     target = (tuple(nominal) if flat else (nominal,))[0] if len(targets) == 1 else None
+    traced_geometry = _traced_geometry(source, *targets)
+    if traced_geometry and flat:
+        raise ValueError("traced geometry requires a single grid, not a sequence")
+    if traced_geometry or traced_shift is not None:
+        dtype = canonical(np.zeros(()), precision=dtype).dtype
+        grid = targets[0]
+        sx, sy = _traced_footprint_steps(source, grid, traced_geometry, dtype)
+        dy, dx = (0, 0) if traced_shift is None else traced_shift
+        wy = _axis_overlaps_traced(
+            source.shape[0],
+            grid.shape[0],
+            source.center_y,
+            grid.center_y,
+            sy,
+            dy,
+            dtype,
+        )
+        wx = _axis_overlaps_traced(
+            source.shape[1],
+            grid.shape[1],
+            source.center_x,
+            grid.center_x,
+            sx,
+            dx,
+            dtype,
+        )
+        return CellOverlap(source, target, shape, flat, axes=(wy, wx))
+
     offset = 0
     rows, cols, fractions = [], [], []
     for grid in targets:
         mapping = _pixel_map(source, grid)
-        if target is not None and traced_shift is None:
+        if target is not None:
             # Compare stored bases directly. Recovering the integer ratio by
             # division can miss exact block alignment at decimal plate scales.
             by, bx = (n // m for n, m in zip(source.shape, grid.shape, strict=True))
@@ -2193,41 +2284,8 @@ def footprint_overlap(
                 and np.array_equal(np.asarray(source.basis) * [bx, by], grid.basis)
             ):
                 return CellOverlap(source, target, shape, flat, blocks=(by, bx))
-        # A traced shift accepts a map whose off-diagonal terms are binary64
-        # roundoff of an identity or scaling between rotated or sheared bases.
-        scale = np.abs(np.diag(mapping)).max()
-        tolerance = 0
-        if traced_shift is not None:
-            tolerance = 64 * np.finfo(np.float64).eps * scale
-        if abs(mapping[0, 1]) <= tolerance and abs(mapping[1, 0]) <= tolerance:
+        if mapping[0, 1] == 0 and mapping[1, 0] == 0:
             sx, sy = np.diag(mapping)
-            if traced_shift is not None:
-                return CellOverlap(
-                    source,
-                    target,
-                    shape,
-                    flat,
-                    axes=(
-                        _axis_overlaps_traced(
-                            source.shape[0],
-                            grid.shape[0],
-                            source.center_y,
-                            grid.center_y,
-                            sy,
-                            traced_shift[0],
-                            dtype,
-                        ),
-                        _axis_overlaps_traced(
-                            source.shape[1],
-                            grid.shape[1],
-                            source.center_x,
-                            grid.center_x,
-                            sx,
-                            traced_shift[1],
-                            dtype,
-                        ),
-                    ),
-                )
             wx = _axis_overlaps(
                 source.shape[1], grid.shape[1], source.center_x, grid.center_x, sx
             )
@@ -2248,11 +2306,6 @@ def footprint_overlap(
             rows.extend((offset + ty[:, None] * grid.shape[1] + tx).ravel())
             cols.extend((y[:, None] * source.shape[1] + x).ravel())
             fractions.extend((wy[ty, y, None] * wx[tx, x]).ravel())
-        elif traced_shift is not None:
-            raise ValueError(
-                "a traced center_shift needs an axis-aligned map between the "
-                "grids; rotated or sheared grids use host geometry"
-            )
         else:
             for row, col, area in _polygon_overlaps(source, grid, mapping):
                 rows.append(offset + row)

@@ -8,9 +8,11 @@ from hwoutils.leaves import require_tree
 from hwoutils.testing import ulps
 
 from optixstuff.grids import (
+    Frame,
     Image,
     Measure,
     PixelGrid,
+    SkyOrientation,
     footprint_overlap,
     integrate_footprints,
 )
@@ -81,6 +83,120 @@ def test_rebin_partial_coverage():
     target = PixelGrid.regular((1, 2), 1.5, "pixel")
     result = integrate_footprints(source, footprint_overlap(source.grid, target))
     np.testing.assert_array_equal(result.data, [[2.5, 5.0]])
+
+
+@pytest.mark.parametrize("vary_source", [False, True], ids=["target", "source"])
+def test_traced_pitch_matches_host(vary_source, precision):
+    """Fails if a traced basis reaches NumPy or drops partial edge pixels.
+
+    The target reflects y and extends past the source. Allow 16 weight ulps for
+    the ratio and edge arithmetic across eight source pixels, and 32 at
+    peak flux for the two matrix products.
+    """
+    pixels = np.random.default_rng(0).random((7, 8)).astype(precision)
+
+    def read(pitch):
+        src, dst = (pitch, 1.7) if vary_source else (1.0, pitch)
+        source = PixelGrid.regular(pixels.shape, src, "pixel")
+        target = PixelGrid((5, 4), 1.5, 2, ((dst, 0), (0, -1.125 * dst)), "pixel")
+        image = Image(pixels, source, (), Measure.integral(), "ph")
+        overlap = footprint_overlap(source, target, dtype=precision)
+        return overlap.axes, integrate_footprints(image, overlap).data
+
+    pitch = precision.type(1.1 if vary_source else 1.7)
+    axes, result = jax.jit(read)(pitch)
+    expected_axes, expected = read(float(pitch))
+    for weights, reference in zip(axes, expected_axes, strict=True):
+        assert weights.dtype == precision
+        np.testing.assert_allclose(
+            weights, reference, rtol=0, atol=ulps(16, precision.type(1))
+        )
+    np.testing.assert_allclose(result, expected, rtol=0, atol=ulps(32, expected.max()))
+
+
+def test_traced_wavelength_and_shift(precision):
+    """Fails if unit conversion hides diagonal structure or loses the shift.
+
+    Allow 16 unit-weight ulps for conversion and shifted edges within
+    five source pixels. Request float32 even with a float64 wavelength.
+    """
+    frame = Frame(500, 6, "circumscribed")
+    source = PixelGrid.focal(9, 0.3, frame)
+    detector = PixelGrid.regular((4, 3), 0.01, "arcsec")
+
+    def weights(wavelength, shift):
+        target = detector.to_lod(wavelength, frame)
+        return footprint_overlap(
+            source, target, center_shift=shift, dtype=np.float32
+        ).axes
+
+    shift = np.array([0.25, -0.375], dtype=precision)
+    actual = jax.jit(weights)(precision.type(550), shift)
+    expected = weights(550.0, shift)
+    for axis, reference in zip(actual, expected, strict=True):
+        assert axis.dtype == np.float32
+        np.testing.assert_allclose(
+            axis, reference, rtol=0, atol=ulps(16, np.float32(1))
+        )
+
+
+def test_footprint_pitch_gradient(precision):
+    """Fails if a pitch change detaches the moving edges from the flux.
+
+    At pitch 1.25 the nearest kink is 1/8 source pixel away. A 1/64 pitch
+    step moves edges by at most 3/128 pixel. Flux is locally quadratic, so
+    the central difference is exact apart from rounding. Allow eight ulps
+    at the total flux scale for the sums, amplified by the inverse step.
+    """
+    pixels = np.random.default_rng(0).random((7, 8)).astype(precision)
+    image = _integral(pixels)
+
+    def flux(pitch):
+        target = PixelGrid.regular((3, 3), pitch, "pixel")
+        overlap = footprint_overlap(image.grid, target)
+        return integrate_footprints(image, overlap).data.sum()
+
+    pitch, step = 1.25, 1 / 64
+    gradient = jax.jit(jax.grad(flux))(precision.type(pitch))
+    central = (flux(pitch + step) - flux(pitch - step)) / (2 * step)
+    np.testing.assert_allclose(
+        gradient, central, rtol=0, atol=ulps(8, flux(pitch)) / step
+    )
+
+
+@pytest.mark.parametrize(
+    "case,reason",
+    [
+        ("rotation", "axis-aligned"),
+        ("traced_angle", "axis-aligned"),
+        ("shear", "axis-aligned"),
+        ("sequence", "sequence"),
+    ],
+)
+def test_unsupported_traced_geometry(case, reason):
+    """Fails if a traced map silently drops cross terms or flattens a sequence."""
+    source = PixelGrid.regular((5, 5), 1, "pixel", orientation=SkyOrientation(0))
+
+    @jax.jit
+    def weights(pitch):
+        angle = {"rotation": 30, "traced_angle": pitch}.get(case, 0)
+        basis = ((pitch, pitch / 4 if case == "shear" else 0), (0, pitch))
+        grid = PixelGrid(
+            (3, 3), 1, 1, basis, "pixel", orientation=SkyOrientation(angle)
+        )
+        cells = (source, grid) if case == "sequence" else grid
+        return footprint_overlap(source, cells).axes
+
+    with pytest.raises(ValueError, match=reason):
+        weights(1.5)
+
+
+def test_diagonal_footprint_storage():
+    """Fails if a non-integer read stores all cell-by-source pixel pairs."""
+    source = PixelGrid.regular((256, 256), 1, "pixel")
+    target = PixelGrid.regular((64, 64), 3.9, "pixel")
+    overlap = footprint_overlap(source, target)
+    assert [leaf.shape for leaf in jax.tree.leaves(overlap)] == [(64, 256), (64, 256)]
 
 
 def test_rebin_noninteger_ratio_and_gradient():
