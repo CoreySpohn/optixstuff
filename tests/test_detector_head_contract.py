@@ -125,6 +125,22 @@ def test_h17_counted_frame_binding():
 
 
 @FLOAT64
+@pytest.mark.parametrize("level", [-3.0, 2.5])
+def test_recorded_plan_check_ignores_the_exposure_pedestal(level):
+    """Fails if a signed exposure pedestal changes the recorded plan comparison."""
+    detector = make_detector(ox.EMCCDDetector)
+    plan = ox.FramePlan(1.0, 2)
+    data = measurement(detector, [[[1.0]]], plan)
+    data = replace(data, exposure=replace(data.exposure, pedestal_e_per_s=level))
+    assert data.exposure.pedestal_e_per_s.item() == level
+    observation = detector.bind(data, ox.FramePlan(1.0, 2))
+    np.testing.assert_array_equal(observation.observed, [[[1.0]]])
+    testing.check_binding_refusal(
+        detector, data, ox.FramePlan(2.0, 2), field="recorded plan"
+    )
+
+
+@FLOAT64
 @pytest.mark.parametrize("name", NAMES)
 def test_h10_joint_mask_and_empty(name):
     """Masking precedes scoring, including the relative rate floor."""
