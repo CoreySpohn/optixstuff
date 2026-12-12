@@ -46,8 +46,10 @@ def _state(name="s0", instrument="nircam", outline=None, frame="stop", **kwargs)
     )
 
 
-def _epoch(name="e0", instrument="nircam", n=3):
-    return ox.InstrumentEpoch(jnp.zeros(n), instrument=instrument, name=name)
+def _epoch(name="e0", instrument="nircam", n=3, d=0):
+    return ox.InstrumentEpoch(
+        jnp.zeros(n), si_drift_coeffs=jnp.zeros(d), instrument=instrument, name=name
+    )
 
 
 def _tel_epoch(name="t0"):
@@ -150,6 +152,11 @@ REFUSALS = {
         lambda: _check(instrument_epochs=(_epoch("e0", n=3), _epoch("e1", n=4))),
         "disagree",
     ),
+    "epochs-disagree-on-drift-size": (
+        "_check_epochs",
+        lambda: _check(instrument_epochs=(_epoch("e0", d=2), _epoch("e1", d=3))),
+        "disagree",
+    ),
 }
 
 
@@ -191,6 +198,10 @@ def test_valid_records_pass_and_single_fields_are_refused():
         _epoch(name="bad name")
     with pytest.raises(ValueError, match="shape"):
         ox.InstrumentEpoch(jnp.zeros((2, 2)), instrument="nircam", name="e")
+    with pytest.raises(ValueError, match="si_drift_coeffs"):
+        ox.InstrumentEpoch(
+            jnp.zeros(2), si_drift_coeffs=jnp.zeros((2, 2)), instrument="n", name="e"
+        )
 
 
 @vv.case("epoch-state-records", "code-verification")

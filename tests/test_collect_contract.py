@@ -1,5 +1,7 @@
 """The pixel-integration contract of an abstract detector and the image tags."""
 
+from dataclasses import replace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -254,3 +256,28 @@ def test_undersampling_resample_drops_the_band_limit_tag():
     out = resample(image, PixelGrid.regular((2, 2), 1.5, "arcsec"))
     assert out.reconstruction == "linear"
     assert out.cutoff_cycles_per_sample is None
+
+
+def test_resample_keeps_a_critically_sampled_band_and_converts_with_the_transpose():
+    """Fails if the Nyquist edge is treated as aliased or |M|^T is applied wrongly.
+
+    Source pitch 0.5 and cutoff (0.5, 0.5), as a diffraction-limited image
+    sampled at 0.5 lambda/D: the identity resample must stay band_limited with
+    the same cutoff, and a 1.01 coarsening (0.505) must drop to linear. For a
+    target basis sheared to ((1, 1), (0, 1)) times the source pitch, |M| is
+    [[1, 1], [0, 1]] and the target cutoff is |M|^T c = (c0, c0 + c1); with
+    c = (0.1, 0.2) that is (0.1, 0.3), not the untransposed (0.3, 0.2).
+    Basis: closed form, float64 rounding of the pitch ratio.
+    """
+    image = _fine(jnp.float32, cutoff_cycles_per_sample=(0.5, 0.5))
+    same = resample(image, image.grid)
+    assert same.reconstruction == "band_limited"
+    assert same.cutoff_cycles_per_sample == (0.5, 0.5)
+    coarse = resample(image, PixelGrid.regular((4, 6), 0.505, "arcsec"))
+    assert coarse.reconstruction == "linear"
+    assert coarse.cutoff_cycles_per_sample is None
+    low = _fine(jnp.float32, cutoff_cycles_per_sample=(0.1, 0.2))
+    sheared = replace(low.grid, basis=((0.5, 0.5), (0.0, 0.5)))
+    out = resample(low, sheared, reconstruction="linear")
+    assert out.reconstruction == "band_limited"
+    np.testing.assert_allclose(out.cutoff_cycles_per_sample, (0.1, 0.3), rtol=1e-12)

@@ -85,13 +85,18 @@ class InstrumentEpoch(Module):
     """The science-instrument wavefront residual of one thermal epoch.
 
     Attributes:
-        si_coeffs: Coefficients on the instrument's tilt-free basis, shape
+        si_coeffs: Coefficients on the instrument's tilt-free low-order basis, shape
             (n,), zero for no residual.
+        si_drift_coeffs: Retained white coordinates of the instrument's coloured
+            drift map, shape (d,); empty when the instrument has no drift map.
         instrument: Name of the instrument configuration it belongs to.
         name: Key name, unique among the instrument epochs of a model.
     """
 
     si_coeffs: Array = field(converter=as_float_leaf)
+    si_drift_coeffs: Array = field(
+        default_factory=lambda: np.zeros(0), converter=as_float_leaf, kw_only=True
+    )
     instrument: str = field(static=True, kw_only=True)
     name: str = field(static=True, kw_only=True)
 
@@ -100,6 +105,11 @@ class InstrumentEpoch(Module):
         if self.si_coeffs.ndim != 1:
             raise ValueError(
                 f"si_coeffs must have shape (n,), got {self.si_coeffs.shape}"
+            )
+        if self.si_drift_coeffs.ndim != 1:
+            raise ValueError(
+                "si_drift_coeffs must have shape (d,), got "
+                f"{self.si_drift_coeffs.shape}"
             )
         check_name(self.instrument, "InstrumentEpoch instrument")
         check_name(self.name, "InstrumentEpoch")
@@ -129,7 +139,10 @@ def _check_states(instrument: Instrument, outline: Outline, states) -> None:
 
 
 def _check_epochs(instrument: Instrument, instrument_epochs) -> None:
-    sizes = {int(e.si_coeffs.shape[0]) for e in instrument_epochs}
+    sizes = {
+        (int(e.si_coeffs.shape[0]), int(e.si_drift_coeffs.shape[0]))
+        for e in instrument_epochs
+    }
     for epoch in instrument_epochs:
         if epoch.instrument != instrument.name:
             raise ValueError(
@@ -138,12 +151,13 @@ def _check_epochs(instrument: Instrument, instrument_epochs) -> None:
             )
     if len(sizes) > 1:
         raise ValueError(f"instrument epochs disagree on coefficient count {sizes}")
-    if any(
-        not np.all(np.isfinite(np.asarray(e.si_coeffs)))
-        for e in instrument_epochs
-        if not is_traced(e.si_coeffs)
-    ):
-        raise ValueError("si_coeffs must be finite")
+    for label in ("si_coeffs", "si_drift_coeffs"):
+        if any(
+            not np.all(np.isfinite(np.asarray(getattr(e, label))))
+            for e in instrument_epochs
+            if not is_traced(getattr(e, label))
+        ):
+            raise ValueError(f"{label} must be finite")
 
 
 def check_epoch_records(
