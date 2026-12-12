@@ -521,18 +521,14 @@ class SelectedInstrument(eqx.Module):
         *,
         conditions: Mapping[str, ArrayLike] | None = None,
     ) -> Rates:
-        """Apply pixel gain followed by inter-pixel coupling in each band.
+        """Apply pixel gain in each band and tag the rates in the detector frame.
 
-        For each source, output (y, x) sums tap (i, j) times the gain-scaled
-        rate at (y + i - 1, x + j - 1). The central tap is (1, 1). Rates
-        outside the frame are zero, so charge can leave through the edges.
-        Independent input variances acquire the squared gain followed by
-        correlation with the elementwise squared taps, which is exact for each
-        output pixel's marginal variance. The covariance coupling creates between
-        neighbouring pixels is not represented, and heads score pixels as
-        independent. When variance is absent, the detector computes its model
-        variance from the coupled mean.
-        Electronic offsets are available separately through detector_offset.
+        The detector applies interpixel capacitance (IPC), when configured,
+        to accumulated charge before adding read noise. A tap at offset
+        (dy, dx) from the kernel center contributes charge from (y - dy, x - dx)
+        to output (y, x). An interior impulse therefore produces the kernel
+        in its stored orientation. Charge beyond the frame edges is lost.
+        Electronic offsets are available separately through ``detector_offset``.
 
         Args:
             electron_rates: Band-integrated Rates in electron/s.
@@ -540,14 +536,10 @@ class SelectedInstrument(eqx.Module):
                 coordinate in the installed pixel record domains.
 
         Returns:
-            Gain-scaled and coupled electron rates for each source, tagged as
-            the detector frame even when nothing is installed.
-            The trial word merges mean and variance status, both kinds of
-            pixel record domain, invalid gains, nonfinite variance and nonfinite or
-            negative coupled values. Delivered variance receives the squared gain and
-            the squared taps of the pixel response, which give the exact marginal
-            variance for independent input pixels. The neighbour correlation that the
-            coupling creates is not represented.
+            Electron rates before IPC, scaled by the installed gains for each
+            source. Delivered variance receives the squared gain. The detector
+            frame tag applies even with no installed records. The trial word
+            combines rate and variance status with record domain and gain checks.
 
         Raises:
             ValueError: If the input is not band-integrated raw electron rates, a

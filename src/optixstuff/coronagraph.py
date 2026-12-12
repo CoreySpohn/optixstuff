@@ -23,6 +23,7 @@ from optixstuff.grids import (
     _overlap_integral,
     _reads_footprint,
     _resample,
+    _traced_geometry,
     footprint_overlap,
     integrate_footprints,
     require_grid_for_shift,
@@ -92,7 +93,12 @@ def on_grid(image: Image, grid: PixelGrid, *, shift_pix=None) -> Image:
     measured_cells = (
         image.measure == Measure.integral() and image.reconstruction == "nearest"
     )
-    if measured_cells and source == target and shift is None:
+    if (
+        measured_cells
+        and shift is None
+        and not _traced_geometry(source, target)
+        and source == target
+    ):
         return image
     footprint = _reads_footprint(image.measure, image.reconstruction)
     if image.measure != Measure.intensive() and not footprint:

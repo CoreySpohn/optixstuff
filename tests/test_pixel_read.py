@@ -879,7 +879,7 @@ def test_non_square_table_and_anisotropic_flipped_pixels():
 
 
 def test_traced_orientation_that_differs_raises():
-    """Fails if a rotation hidden behind a traced angle is read as axis-aligned.
+    """Fails if tracing an angle or wavelength hides a relative rotation.
 
     The footprint read and the cubic_spline branch of ``resample`` are
     axis-aligned only. Under ``jit`` a target whose orientation angle is traced
@@ -900,10 +900,15 @@ def test_traced_orientation_that_differs_raises():
             (12, 12), 0.7, "arcsec", orientation=SkyOrientation(angle)
         )
 
+    rotated = target(45.0)
     for reconstruction in ("cubic_spline", "linear"):
         image = Image(data, source, (), DENSITY, "flux", reconstruction)
         with pytest.raises(NotImplementedError, match="orientation"):
             jax.jit(lambda angle, image=image: on_grid(image, target(angle)).data)(30.0)
+        with pytest.raises(NotImplementedError, match="rotated"):
+            jax.jit(
+                lambda w, image=image: on_grid(image, rotated.to_lod(w, FRAME)).data
+            )(500.0)
     image = Image(data, source, (), DENSITY, "flux", "cubic_spline")
     with pytest.raises(NotImplementedError, match="orientation"):
         jax.jit(lambda angle: resample(image, target(angle)).data)(30.0)

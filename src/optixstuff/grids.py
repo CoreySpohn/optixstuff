@@ -1236,27 +1236,43 @@ def _footprint_matrix(n_source, positions, width, reconstruction, dtype):
     return matrix.astype(dtype)
 
 
-def _require_axis_aligned(name, source_grid, target_grid, mapping):
-    """Raise for a rotated or sheared basis or map.
+def _traced_geometry(*grids):
+    """Whether comparing grid geometry would inspect a traced value."""
+    return any(
+        holds_tracer(grid.basis)
+        or (grid.orientation is not None and is_traced(grid.orientation.pa_y_deg))
+        for grid in grids
+    )
 
-    A traced basis keeps the diagonal form it was built with, so a map traced
-    only through the bases is accepted. Two different orientations with a
-    traced angle may hold any rotation, which cannot be checked on the host,
-    so they raise.
-    """
-    source, target = source_grid.orientation, target_grid.orientation
-    if (
-        source is not None
-        and not _same_orientation(source, target)
-        and holds_tracer((source.pa_y_deg, target.pa_y_deg))
+
+def _unscaled_transform(source, target):
+    """Return the relative orientation for known diagonal bases, else None."""
+    angles = _map_angles(source, target)
+    if holds_tracer(angles) and not _same_orientation(
+        source.orientation, target.orientation
     ):
-        raise NotImplementedError(
-            f"{name} reconstruction does not support a traced orientation angle "
-            "that differs between the grids; give both grids one orientation"
-        )
-    for matrix in (source_grid.basis, target_grid.basis, mapping):
-        if holds_tracer(matrix):
-            continue  # a traced basis keeps the diagonal form it was built with
+        return None
+    # Wavelength conversion preserves concrete zeros in both bases.
+    for grid in (source, target):
+        for entry in (grid.basis[0][1], grid.basis[1][0]):
+            if is_traced(entry) or entry != 0:
+                return None
+    return _orientation_transform(source, target, np, None)
+
+
+def _require_axis_aligned(name, source_grid, target_grid, mapping):
+    """Require diagonal bases and a diagonal map independently of traced pitch."""
+    if holds_tracer(mapping):
+        transform = _unscaled_transform(source_grid, target_grid)
+        if transform is None:
+            raise NotImplementedError(
+                f"{name} reconstruction needs axis-aligned bases and a known "
+                "relative orientation"
+            )
+        matrices = (transform,)
+    else:
+        matrices = (source_grid.basis, target_grid.basis, mapping)
+    for matrix in matrices:
         matrix = np.asarray(matrix)
         tolerance = 32 * np.finfo(float).eps * np.max(np.abs(matrix))
         if np.any(np.abs(matrix[[0, 1], [1, 0]]) > tolerance):
@@ -2064,16 +2080,9 @@ def _traced_footprint_steps(source, target, traced_geometry, dtype):
         "grids need concrete geometry"
     )
     if traced_geometry:
-        angles = _map_angles(source, target)
-        if holds_tracer(angles) and not _same_orientation(
-            source.orientation, target.orientation
-        ):
+        mapping = _unscaled_transform(source, target)
+        if mapping is None:
             raise ValueError(error)
-        for grid in (source, target):
-            for entry in (grid.basis[0][1], grid.basis[1][0]):
-                if is_traced(entry) or entry != 0:
-                    raise ValueError(error)
-        mapping = _orientation_transform(source, target, np, None)
     else:
         # A shift alone can also move between equally rotated or sheared bases.
         mapping = _pixel_map(source, target)
@@ -2231,11 +2240,7 @@ def footprint_overlap(
     shape = (sum(math.prod(t.shape) for t in targets), math.prod(source.shape))
     # The collected image is labeled by the grid as passed, never the shifted one.
     target = (tuple(nominal) if flat else (nominal,))[0] if len(targets) == 1 else None
-    traced_geometry = any(
-        holds_tracer(grid.basis)
-        or (grid.orientation is not None and is_traced(grid.orientation.pa_y_deg))
-        for grid in (source, *targets)
-    )
+    traced_geometry = _traced_geometry(source, *targets)
     if traced_geometry and flat:
         raise ValueError("traced geometry requires a single grid, not a sequence")
     if traced_geometry or traced_shift is not None:

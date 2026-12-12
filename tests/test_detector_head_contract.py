@@ -106,7 +106,7 @@ def test_h3_h17_impossible_counted_frames(value):
 
 @FLOAT64
 def test_h17_counted_frame_binding():
-    """The frame count and modeled variance are fixed when binding data."""
+    """Fails if binding changes the recorded frame plan or variance source."""
     detector = make_detector(ox.EMCCDDetector)
     plan = ox.FramePlan(1.0, 2)
     data = measurement(detector, [[[1.0]]], plan)
@@ -117,6 +117,11 @@ def test_h17_counted_frame_binding():
     testing.check_binding_refusal(
         detector, data, ox.FramePlan(1.0, 0), field="n_frames"
     )
+    for other in (ox.FramePlan(2.0, 2), ox.FramePlan([1.0], 2)):
+        testing.check_binding_refusal(detector, data, other, field="recorded plan")
+    # A ramp can have the same two leaves while describing a different acquisition.
+    ramp = measurement(detector, [[[1.0]]], ox.RampPlan(1.0, 4, 2))
+    testing.check_binding_refusal(detector, ramp, plan, field="recorded plan")
 
 
 @FLOAT64

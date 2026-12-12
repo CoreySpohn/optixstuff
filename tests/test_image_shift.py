@@ -16,7 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.precision import PrecisionError, float_dtype
-from hwoutils.testing import assert_precision_closed
+from hwoutils.testing import assert_precision_closed, ulps
 
 from optixstuff.coronagraph import on_grid
 from optixstuff.grids import (
@@ -321,7 +321,7 @@ def test_shift_composes_with_an_offset_source():
     assert replace(centred, data=c).grid == grid
 
 
-def test_measured_cells_shift_collects_covered_fractions():
+def test_measured_cells_shift_collects_covered_fractions(frame):
     """Fails if a shifted piecewise-constant cell integral loses or misplaces flux.
 
     Truth: closed form. A shift of half a pixel along +x gives each output
@@ -329,7 +329,8 @@ def test_measured_cells_shift_collects_covered_fractions():
     rolls the columns, and the central difference of the sum of squares is
     exact between knots (the read is piecewise linear in the shift); roundoff
     bound 8 ulp of the peak, difference step 1e-3 pixel, tolerance 1e-9 in
-    float64 only.
+    float64 only. With either zero shift, a traced half-pitch read collects
+    one quarter of the central cell, allowing 16 ulps for conversion and overlap.
     """
     grid = PixelGrid.regular((12, 12), STEP, "arcsec")
     data = jnp.asarray(np.random.default_rng(6).random((12, 12)))
@@ -353,6 +354,21 @@ def test_measured_cells_shift_collects_covered_fractions():
             step = jnp.zeros(2).at[axis].set(h)
             fd = (total(shift + step) - total(shift - step)) / (2 * h)
             np.testing.assert_allclose(jax.grad(total)(shift)[axis], fd, rtol=1e-9)
+
+    source = PixelGrid.regular((1, 3), 1.0, "lod", frame=frame)
+    cells = replace(image, data=jnp.array([[0.0, 4.0, 0.0]]), grid=source)
+
+    @eqx.filter_jit
+    def read(wavelength, detector):
+        target = detector.to_lod(wavelength, frame)
+        return tuple(on_grid(cells, target, shift_pix=s).data for s in (None, (0, 0)))
+
+    for full, half in ((cells.data, [[0.5, 1.0, 0.5]]), (cells.data[:, 1:2], [[1.0]])):
+        detector = PixelGrid.regular(full.shape, frame.lod_to_arcsec(550.0), "arcsec")
+        for result in read(jnp.asarray(550.0), detector):
+            np.testing.assert_allclose(result, full, rtol=0, atol=ulps(16, 4.0))
+        for result in read(jnp.asarray(1100.0), detector):
+            np.testing.assert_allclose(result, half, rtol=0, atol=ulps(16, 1.0))
 
 
 # A rotated and sheared target basis (pixel offsets to arcsec), not symmetric.

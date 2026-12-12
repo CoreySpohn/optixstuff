@@ -214,6 +214,12 @@ def _bind(detector, data, plan, variance_source, zero_point, pedestal=None):
         raise ValueError("image shape must be (band, ny, nx) on the detector")
     bands = data.image.data.shape[0]
     _binding_plan(plan, bands)
+    recorded = data.exposure.plan
+    if recorded is not None and (
+        jax.tree.structure(recorded) != jax.tree.structure(plan)
+        or not jax.tree.all(jax.tree.map(np.array_equal, recorded, plan))
+    ):
+        raise ValueError("plan must match the exposure's recorded plan")
     quantity = _observable_quantity(data.image.quantity)
     observable = _observable_quantity(detector.observable)
     if quantity == observable and data.image.measure.kind != "integral":
@@ -238,6 +244,8 @@ def _bind(detector, data, plan, variance_source, zero_point, pedestal=None):
                 "a ZeroPoint calibrates one band: bind one exposure per band, "
                 f"not {bands} bands"
             )
+        if data.exposure.bands[0] != zero_point.band:
+            raise ValueError("ZeroPoint band must match the exposure band")
         if observable != "electron/s":
             raise ValueError(
                 f"image.quantity {quantity!r} cannot convert to {observable!r}: "
