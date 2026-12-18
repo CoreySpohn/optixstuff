@@ -825,6 +825,53 @@ def test_diameter_knots_read_the_measured_rows_exactly():
     )
 
 
+def test_diameter_knot_mixed_curvature():
+    """Fails if the diameter tangent loses its dependence on separation.
+
+    These rows interpolate to 2**((s - 1) * d). Allow 48 operations for the
+    row fits, diameter weights and exponentiation in either derivative order.
+    """
+    rows = np.array([[1.0, 1.0], [1.0, 2.0], [1.0, 4.0]])
+    record = replace(
+        _short_record(Circular(0.7), last=2.0, extent=4.0),
+        stellar_diameters_lod=np.array([0.0, 1.0, 2.0]),
+        **dict.fromkeys(DIAMETER_QUANTITIES, rows),
+    )
+
+    def leakage(point, curves):
+        return curves.evaluate("leakage_fraction", *point)
+
+    curvature = jax.hessian(leakage)
+    hessian = curvature(jnp.array([1.5, 1.0]), record)
+    expected = np.sqrt(2) * np.log(2) * (1 + np.log(2) / 2)
+    np.testing.assert_allclose(
+        [hessian[0, 1], hessian[1, 0]], expected, rtol=float(ulps(48, 1.0)), atol=0
+    )
+    # Zero neighbors must not contaminate the selected row's radial curvature.
+    rows[[0, 2]] = 0
+    mixed = replace(record, **dict.fromkeys(DIAMETER_QUANTITIES, rows))
+    hessian = curvature(jnp.array([1.0, 1.0]), mixed)
+    np.testing.assert_allclose(
+        hessian[0, 0], np.log(2) ** 2, rtol=float(ulps(48, 1.0)), atol=0
+    )
+    # A narrow diameter interval gives the zero row a weight slope of -100.
+    # At the upper knot, L = 0.1 * 2**(s - 1) and L_d = 100 * L * log(L/tiny).
+    narrow = replace(
+        record,
+        stellar_diameters_lod=np.array([0.0, 0.01]),
+        **dict.fromkeys(DIAMETER_QUANTITIES, np.array([[0.0, 0.0], [0.1, 0.2]])),
+    )
+    hessian = eqx.filter_jit(curvature)(jnp.array([1.0, 0.01]), narrow)
+    tiny = float(np.finfo(hessian.dtype).tiny)
+    log_ratio = np.log(0.1) - np.log(tiny)
+    expected = 10 * np.log(2) * (1 + log_ratio)
+    # A rounding error in the zero row's weight enters exp scaled by log_ratio.
+    tolerance = (48 + log_ratio) * eps(hessian.dtype)
+    np.testing.assert_allclose(
+        [hessian[0, 1], hessian[1, 0]], expected, rtol=tolerance, atol=0
+    )
+
+
 def test_record_tabulates_the_leakage_at_each_diameter():
     """Fails if a leakage profile is read from the wrong diameter plane.
 

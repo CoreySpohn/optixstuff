@@ -496,6 +496,57 @@ def test_coefficient_gradient(linear_speckle):
     np.testing.assert_allclose(gradient, finite, rtol=0, atol=1e-10)
 
 
+def test_coefficient_null_curvature(linear_speckle):
+    """Fails if a zero perturbation loses the quadratic intensity term.
+
+    At the reference wavelength the summed intensity has Hessian twice the
+    real Gram matrix per unit input energy. Allow 32 operations for scaling,
+    complex products and the reduction over twelve pixels.
+    """
+    field = linear_speckle
+
+    def excess(offset):
+        changed = eqx.tree_at(lambda f: f.offset_nm, field, offset)
+        return changed.realize(wavelength_nm=500.0).image.data.sum()
+
+    _, response = field.response.per_pixel()
+    modes = np.asarray(response).reshape(2, -1)
+    gram = (modes.conj() @ modes.T).real
+    expected = 2 * gram / np.asarray(field.response.input_energy)
+    actual = jax.hessian(excess)(jnp.zeros_like(field.offset_nm))
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=ulps(32, expected.max()))
+
+
+def test_dark_field_flux_fraction(linear_speckle):
+    """Fails if two subnormal component squares erase a normal intensity.
+
+    Each pixel has two components of 0.75 * sqrt(tiny). Allow 12 operations
+    for pixel scaling, the complex magnitude, squaring and normalization.
+    """
+    field = linear_speckle
+    tiny = np.finfo(field.offset_nm.dtype).tiny
+    unit = jnp.ones_like(field.response.e_nom) / np.sqrt(field.grid.pixel_area).item()
+    dark = eqx.tree_at(
+        lambda f: (
+            f.response.e_nom,
+            f.response.G,
+            f.response.input_energy,
+            f.offset_nm,
+        ),
+        field,
+        (
+            jnp.zeros_like(unit),
+            jnp.stack([unit, 1j * unit]),
+            jnp.asarray(2.0**20 * tiny),
+            jnp.full_like(field.offset_nm, 0.75 * np.sqrt(tiny)),
+        ),
+    )
+    fraction = dark.realize(wavelength_nm=500.0).image.data
+    np.testing.assert_allclose(
+        fraction, 1.125 / 2**20, rtol=float(ulps(12, 1.0)), atol=0
+    )
+
+
 def test_exposure_average(linear_speckle, precision):
     """Fails if averaging coefficients, a step left in days or metadata loss.
 

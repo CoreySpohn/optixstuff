@@ -307,6 +307,19 @@ def _sensitivity_scale(response, wavelengths):
     raise ValueError("a tabulated response must be read at its wavelength nodes")
 
 
+@jax.custom_jvp
+def _intensity(field):
+    """Take the magnitude first so the component squares cannot underflow separately."""
+    return jnp.abs(field) ** 2
+
+
+@_intensity.defjvp
+def _intensity_jvp(primals, tangents):
+    """Differentiate the quadratic directly to retain curvature at a field null."""
+    (field,), (d_field,) = primals, tangents
+    return _intensity(field), 2 * jnp.real(jnp.conj(field) * d_field)
+
+
 class SpeckleRealization(eqx.Module):
     """A realized speckle image and the status word of each of its planes.
 
@@ -654,7 +667,7 @@ class LinearSpeckleField(AbstractSpeckleField):
         delta_e = jnp.einsum("...m,myx->...yx", eps, self.response.G) * pixel_scale
         scale = _sensitivity_scale(self.response, wavelengths)
         delta_e = scale.reshape((*scale.shape, *((1,) * delta_e.ndim))) * delta_e
-        delta = 2 * jnp.real(jnp.conj(e_nom) * delta_e) + jnp.abs(delta_e) ** 2
+        delta = 2 * jnp.real(jnp.conj(e_nom) * delta_e) + _intensity(delta_e)
         if wavelengths.ndim == 2:
             wave_axes = ("band", "quadrature")
         elif wavelengths.ndim == 1:

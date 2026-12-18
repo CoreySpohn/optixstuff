@@ -2037,19 +2037,31 @@ class PerformanceCurves(eqx.Module):
         interval = jnp.minimum(k, n_rows - 2)
         weights = _diameter_weights(diameters, self._diameter_basis, d, interval)
         tiny = np.finfo(per_row.dtype).tiny
-        # At a measured knot, the row supplies separation derivatives.
-        # The spline still supplies the diameter tangent there.
-        logs = jnp.log(jnp.maximum(per_row, tiny))
-        logs = jnp.where(at_knot[..., None], jax.lax.stop_gradient(logs), logs)
+        # At the floor, differentiating log twice can form 0 * (1 / tiny**2).
+        # Expand around the current sample so AD divides by the sample once
+        # per tangent, and the log1p correction is exactly zero in value.
+        samples = jnp.maximum(per_row, tiny)
+        base = jax.lax.stop_gradient(samples)
+        # Below the floor the correction is constant. Dividing its cotangent
+        # by tiny can overflow before maximum masks it in reverse mode.
+        denominator = jnp.where(per_row < tiny, 1, base)
+        logs = jnp.log(base) + jnp.log1p((samples - base) / denominator)
         # The weights sum to one. Center the log values on an adjacent row
         # so error in that sum does not multiply the common log level.
         reference = jnp.take_along_axis(logs, k[..., None], axis=-1)
-        log_value = reference[..., 0] + jnp.sum(weights * (logs - reference), axis=-1)
-        value = jnp.exp(log_value)
-        interpolated = jnp.where(
-            jnp.all(per_row <= 0, axis=-1), value.dtype.type(0), value
-        )
-        measured = measured + (interpolated - jax.lax.stop_gradient(interpolated))
+        centered = logs - reference
+        all_zero = jnp.all(per_row <= 0, axis=-1)
+
+        def spline(w):
+            log_value = reference[..., 0] + jnp.sum(w * centered, axis=-1)
+            return jnp.where(all_zero, 0, jnp.exp(log_value))
+
+        interpolated = spline(weights)
+        # Anchor at the actual query even when only its float32 value matches.
+        # Freeze just the diameter weights so pure radial derivatives cancel
+        # in the difference but the diameter slope still varies with radius.
+        anchor = spline(jax.lax.stop_gradient(weights))
+        measured = measured + (interpolated - anchor)
         return jnp.where(at_knot, measured, interpolated)
 
     def supported(self, separation_lod):
