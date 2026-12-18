@@ -496,6 +496,27 @@ def test_coefficient_gradient(linear_speckle):
     np.testing.assert_allclose(gradient, finite, rtol=0, atol=1e-10)
 
 
+def test_coefficient_null_curvature(linear_speckle):
+    """Fails if a zero perturbation loses the quadratic intensity term.
+
+    At the reference wavelength the summed intensity has Hessian twice the
+    real Gram matrix per unit input energy. Allow 32 operations for scaling,
+    complex products and the reduction over twelve pixels.
+    """
+    field = linear_speckle
+
+    def excess(offset):
+        changed = eqx.tree_at(lambda f: f.offset_nm, field, offset)
+        return changed.realize(wavelength_nm=500.0).image.data.sum()
+
+    _, response = field.response.per_pixel()
+    modes = np.asarray(response).reshape(2, -1)
+    gram = (modes.conj() @ modes.T).real
+    expected = 2 * gram / np.asarray(field.response.input_energy)
+    actual = jax.hessian(excess)(jnp.zeros_like(field.offset_nm))
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=ulps(32, expected.max()))
+
+
 def test_exposure_average(linear_speckle, precision):
     """Fails if averaging coefficients, a step left in days or metadata loss.
 

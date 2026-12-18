@@ -654,7 +654,9 @@ class LinearSpeckleField(AbstractSpeckleField):
         delta_e = jnp.einsum("...m,myx->...yx", eps, self.response.G) * pixel_scale
         scale = _sensitivity_scale(self.response, wavelengths)
         delta_e = scale.reshape((*scale.shape, *((1,) * delta_e.ndim))) * delta_e
-        delta = 2 * jnp.real(jnp.conj(e_nom) * delta_e) + jnp.abs(delta_e) ** 2
+        # Squaring the complex norm loses its curvature at a field null.
+        intensity = delta_e.real**2 + delta_e.imag**2
+        delta = 2 * jnp.real(jnp.conj(e_nom) * delta_e) + intensity
         if wavelengths.ndim == 2:
             wave_axes = ("band", "quadrature")
         elif wavelengths.ndim == 1:
