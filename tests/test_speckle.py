@@ -517,6 +517,36 @@ def test_coefficient_null_curvature(linear_speckle):
     np.testing.assert_allclose(actual, expected, rtol=0, atol=ulps(32, expected.max()))
 
 
+def test_dark_field_flux_fraction(linear_speckle):
+    """Fails if two subnormal component squares erase a normal intensity.
+
+    Each pixel has two components of 0.75 * sqrt(tiny). Allow 12 operations
+    for pixel scaling, the complex magnitude, squaring and normalization.
+    """
+    field = linear_speckle
+    tiny = np.finfo(field.offset_nm.dtype).tiny
+    unit = jnp.ones_like(field.response.e_nom) / np.sqrt(field.grid.pixel_area).item()
+    dark = eqx.tree_at(
+        lambda f: (
+            f.response.e_nom,
+            f.response.G,
+            f.response.input_energy,
+            f.offset_nm,
+        ),
+        field,
+        (
+            jnp.zeros_like(unit),
+            jnp.stack([unit, 1j * unit]),
+            jnp.asarray(2.0**20 * tiny),
+            jnp.full_like(field.offset_nm, 0.75 * np.sqrt(tiny)),
+        ),
+    )
+    fraction = dark.realize(wavelength_nm=500.0).image.data
+    np.testing.assert_allclose(
+        fraction, 1.125 / 2**20, rtol=float(ulps(12, 1.0)), atol=0
+    )
+
+
 def test_exposure_average(linear_speckle, precision):
     """Fails if averaging coefficients, a step left in days or metadata loss.
 

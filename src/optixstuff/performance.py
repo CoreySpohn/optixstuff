@@ -2042,7 +2042,10 @@ class PerformanceCurves(eqx.Module):
         # per tangent, and the log1p correction is exactly zero in value.
         samples = jnp.maximum(per_row, tiny)
         base = jax.lax.stop_gradient(samples)
-        logs = jnp.log(base) + jnp.log1p((samples - base) / base)
+        # Below the floor the correction is constant. Dividing its cotangent
+        # by tiny can overflow before maximum masks it in reverse mode.
+        denominator = jnp.where(per_row < tiny, 1, base)
+        logs = jnp.log(base) + jnp.log1p((samples - base) / denominator)
         # The weights sum to one. Center the log values on an adjacent row
         # so error in that sum does not multiply the common log level.
         reference = jnp.take_along_axis(logs, k[..., None], axis=-1)

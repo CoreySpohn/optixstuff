@@ -854,6 +854,22 @@ def test_diameter_knot_mixed_curvature():
     np.testing.assert_allclose(
         hessian[0, 0], np.log(2) ** 2, rtol=float(ulps(48, 1.0)), atol=0
     )
+    # A narrow diameter interval gives the zero row a weight slope of -100.
+    # At the upper knot, L = 0.1 * 2**(s - 1) and L_d = 100 * L * log(L/tiny).
+    narrow = replace(
+        record,
+        stellar_diameters_lod=np.array([0.0, 0.01]),
+        **dict.fromkeys(DIAMETER_QUANTITIES, np.array([[0.0, 0.0], [0.1, 0.2]])),
+    )
+    hessian = eqx.filter_jit(curvature)(jnp.array([1.0, 0.01]), narrow)
+    tiny = float(np.finfo(hessian.dtype).tiny)
+    log_ratio = np.log(0.1) - np.log(tiny)
+    expected = 10 * np.log(2) * (1 + log_ratio)
+    # A rounding error in the zero row's weight enters exp scaled by log_ratio.
+    tolerance = (48 + log_ratio) * eps(hessian.dtype)
+    np.testing.assert_allclose(
+        [hessian[0, 1], hessian[1, 0]], expected, rtol=tolerance, atol=0
+    )
 
 
 def test_record_tabulates_the_leakage_at_each_diameter():
