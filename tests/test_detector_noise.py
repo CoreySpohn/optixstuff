@@ -62,7 +62,9 @@ def test_frames_for_time(precision):
 
 
 @pytest.mark.parametrize(
-    "make_plan", [ox.frames_for_time, eqx.filter_jit(ox.frames_for_time)]
+    "make_plan",
+    [ox.frames_for_time, eqx.filter_jit(ox.frames_for_time)],
+    ids=["eager", "jit"],
 )
 def test_frames_for_invalid_and_zero_time(make_plan):
     """Exact frame-plan rules catch invalid requests reported as zero frames."""
