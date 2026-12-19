@@ -1364,6 +1364,30 @@ def _evaluate_profile(x, values, fit, interpolation, q, *, exact_knots):
         return jnp.full_like(q, values[0], dtype=values.dtype)
     x, residual, lower, upper, exact = host_knot_coordinates(x, np.dtype(values.dtype))
     c, t = fit
+    return _evaluate_fit(
+        x,
+        residual,
+        lower,
+        upper,
+        exact,
+        c,
+        t,
+        values,
+        q,
+        interpolation=interpolation,
+        exact_knots=exact_knots,
+    )
+
+
+@functools.partial(jax.jit, static_argnames=("interpolation", "exact_knots"))
+def _evaluate_fit(
+    x, residual, lower, upper, exact, c, t, values, q, *, interpolation, exact_knots
+):
+    """Evaluate a fitted profile as one program per query shape.
+
+    The knot coordinates are arguments, not constants, so every profile of a
+    shape shares the program.
+    """
     k = jnp.clip(jnp.searchsorted(lower, q, side="right") - 1, 0, len(x) - 1)
     i = jnp.minimum(k, len(x) - 2)
     at_sample = (q == x[k]) & exact[k]
