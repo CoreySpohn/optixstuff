@@ -14,15 +14,23 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from scipy.stats import beta, binom, norm, poisson, skellam
+from hwoutils.testing import ulps
+from jax.scipy.signal import convolve
+from scipy.stats import beta, binom, multivariate_normal, norm, poisson, skellam
 
 from optixstuff.data import ExposureData
-from optixstuff.detector import AbstractDetector
+from optixstuff.detector import (
+    AbstractDetector,
+    AbstractGaussianDetector,
+    EMCCDDetector,
+)
 from optixstuff.information import AbstractInformation
 from optixstuff.observation import Observation, stack_observations
 from optixstuff.status import INFEASIBLE_RATE
 
 __all__ = [
+    "CoupledGaussianDetector",
+    "FourTapInterpixelCapacitance",
     "check_binding_refusal",
     "check_count_draw_mean",
     "check_dense_information",
@@ -30,12 +38,14 @@ __all__ = [
     "check_detector_contract",
     "check_detector_set",
     "check_draw_moments",
+    "check_independent_mask_matches_zeroed_rates_bitwise",
     "check_likelihood_normalization",
     "check_likelihood_value",
     "check_masked_likelihood",
     "check_pixel_normalization",
     "check_point_mass",
     "check_record_subclass",
+    "check_residual_matches_scoring_law",
     "check_stacked_likelihood",
     "check_standard_deviation_binding",
     "check_status_lanes",
@@ -45,6 +55,64 @@ __all__ = [
     "count_pair_square_sum_cdf",
     "observations_with_values",
 ]
+
+
+class FourTapInterpixelCapacitance:
+    """Couple a fraction of each pixel's charge to each axial neighbor.
+
+    Attributes:
+        tap: Fraction transferred to each neighbor.
+    """
+
+    tap = 0.006
+
+    @property
+    def kernel(self):
+        """Return the charge-conserving three-by-three kernel."""
+        a = self.tap
+        return jnp.array([[0, a, 0], [a, 1 - 4 * a, a], [0, a, 0]])
+
+
+class CoupledGaussianDetector(AbstractGaussianDetector):
+    """Model one frame with four equal taps and five electrons of read noise.
+
+    Attributes:
+        law: Exact Gaussian scoring law for the fixture.
+        ipc: Interpixel capacitance applied before read noise.
+    """
+
+    law: ClassVar[str] = "exact"
+    ipc: ClassVar = FourTapInterpixelCapacitance()
+
+    def mean_and_variance(self, rates, plan, **kwargs):
+        """Propagate charge through the taps and shot variance through their squares.
+
+        Args:
+            rates: Band-integrated electron rates.
+            plan: Frame integration plan.
+            **kwargs: Additional arguments for the frame moments.
+
+        Returns:
+            Coupled mean and marginal variance including read noise.
+        """
+        charge, shot = super().mean_and_variance(rates, plan, **kwargs)
+        kernel = self.ipc.kernel[None]
+        return convolve(charge, kernel, "same"), convolve(shot, kernel**2, "same") + 25
+
+    def draw(self, key, rates, plan, *, offset=None, variance=None):
+        """Draw Gaussian pixels with the coupled moments.
+
+        Args:
+            key: JAX random key.
+            rates: Band-integrated electron rates.
+            plan: Frame integration plan.
+            offset: Electronic offset in electrons.
+            variance: Optional delivered variance plane.
+
+        Returns:
+            A simulated exposure in electrons.
+        """
+        return self._draw_gaussian(key, rates, plan, offset, variance)
 
 
 def _require(condition, message):
@@ -179,6 +247,7 @@ def check_detector_set(
         cls
         for cls in _subclasses(AbstractDetector)
         if (cls.__module__ == package or cls.__module__.startswith(package + "."))
+        and cls is not CoupledGaussianDetector
         and _is_concrete(cls)
     }
     expected = set(documented) - set(pending)
@@ -288,6 +357,121 @@ def check_detector_contract(
         if detector.has_factor:
             factored = information.factor_transpose(information.factor(tangent))
             _check_information_shape(factored, tangent, detector.count_law)
+
+
+def check_residual_matches_scoring_law(
+    detector, observation, rates, plan, *, covariance=None
+) -> None:
+    """Compare residuals and normalized scores on the same retained pixels.
+
+    Allow 32 roundings at the output scale for logs, summation over four
+    pixels and the symmetric inverse square root of a joint covariance.
+
+    Args:
+        detector: Count or Gaussian detector.
+        observation: Bound exposure with positive variance on valid pixels.
+        rates: Band-integrated electron rates.
+        plan: Integration plan used to bind the exposure.
+        covariance: Independent reference covariance on retained pixels for
+            a joint Gaussian law, in flattened mask order.
+
+    Raises:
+        AssertionError: If the moments, score, residual or mask disagree.
+    """
+    name = type(detector).__name__
+    _require(eqx.tree_equal(plan, observation.plan), "plan differs from bound plan")
+    offset = None if detector.count_law else 0.25
+    result = detector.residual(observation, rates, offset=offset)
+    valid = np.asarray(observation.valid)
+    data = np.asarray(observation.observed)[valid]
+    mean, variance = detector.mean_and_variance(
+        rates, plan, offset=offset, variance=observation.variance
+    )
+    mean, variance = np.asarray(mean)[valid], np.asarray(variance)[valid]
+    expected = (data - mean) / np.sqrt(variance)
+    if isinstance(detector, EMCCDDetector):
+        frames = np.asarray(plan.n_frames).item()
+        score = binom.logpmf(data, frames, mean / frames).sum()
+        np.testing.assert_array_max_ulp(variance, mean * (1 - mean / frames), maxulp=8)
+    elif detector.count_law:
+        score = poisson.logpmf(data, mean).sum()
+        np.testing.assert_array_equal(
+            variance, mean, err_msg=f"{name} Poisson variance"
+        )
+    elif detector.pixels_independent:
+        score = norm.logpdf(data, mean, np.sqrt(variance)).sum()
+    else:
+        _require(covariance is not None, f"{name} requires a reference covariance")
+        score = multivariate_normal.logpdf(data, mean, covariance)
+        values, vectors = np.linalg.eigh(covariance)
+        expected = vectors @ ((vectors.T @ (data - mean)) / np.sqrt(values))
+
+    np.testing.assert_array_equal(result.status, 0, err_msg=f"{name} residual status")
+    np.testing.assert_array_equal(
+        result.defined, valid, err_msg=f"{name} residual definition mask"
+    )
+    _require(
+        np.isnan(np.asarray(result.residual)[~valid]).all(),
+        f"{name} masked residuals must be NaN",
+    )
+    np.testing.assert_allclose(
+        result.residual[valid],
+        expected,
+        rtol=0,
+        atol=float(ulps(32, abs(expected).max())),
+        err_msg=f"{name} residual differs from the scoring law",
+    )
+    np.testing.assert_allclose(
+        detector.log_prob(observation, rates, offset=offset),
+        score,
+        rtol=0,
+        atol=float(ulps(32, score)),
+        err_msg=f"{name} log probability differs from the normalized score",
+    )
+
+
+def check_independent_mask_matches_zeroed_rates_bitwise(
+    detector, observation, rates, plan
+) -> None:
+    """Check that masked light has no effect on independent detector outputs.
+
+    Args:
+        detector: Independent detector with an information operator.
+        observation: Bound exposure with masked pixels.
+        rates: Band-integrated electron rates in the planet component.
+        plan: Integration plan used to bind the exposure.
+
+    Raises:
+        AssertionError: If a bright masked input changes any output bit.
+    """
+    _require(eqx.tree_equal(plan, observation.plan), "plan differs from bound plan")
+    base = rates.planet
+
+    def evaluate(fill):
+        trial = eqx.tree_at(
+            lambda r: r.planet, rates, jnp.where(observation.valid, base, fill)
+        )
+        info = detector.information(observation, trial)
+        result = detector.residual(observation, trial)
+        return {
+            "log_prob": detector.log_prob(observation, trial),
+            "pixel_log_prob": detector.pixel_log_prob(observation, trial),
+            "residual": result.residual,
+            "defined": result.defined,
+            "status": result.status,
+            "whiten": None
+            if detector.count_law
+            else detector.whiten(observation, base, trial),
+            "information": info.product(base, None if detector.count_law else base),
+        }
+
+    bright = jax.tree_util.tree_leaves_with_path(evaluate(1e6))
+    zeroed = jax.tree.leaves(evaluate(0.0))
+    for (path, actual), reference in zip(bright, zeroed, strict=True):
+        _require(
+            np.asarray(actual).tobytes() == np.asarray(reference).tobytes(),
+            f"{type(detector).__name__} mask changed {jax.tree_util.keystr(path)}",
+        )
 
 
 def _check_information_shape(product, tangent, count_law):
