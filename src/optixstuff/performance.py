@@ -1687,15 +1687,58 @@ def _diameter_spline_basis(diameters):
     return np.ascontiguousarray(CubicSpline(x, np.eye(len(x))).c.transpose(1, 0, 2))
 
 
-def _diameter_weights(diameters, basis, diameter, interval):
+@jax.jit
+def _combine_diameter_rows(rows, knots, query, d, anchor, residual, basis):
+    """Interpolate per-diameter profile reads to the query diameter, one program.
+
+    ``rows`` holds the profile of each tabulated diameter read at the
+    separations, ``knots`` and ``query`` are the diameter axis and the query
+    diameter, and ``d`` is the query broadcast with the separations.
+    """
+    per_row = jnp.stack(rows, axis=-1)
+    n_rows = per_row.shape[-1]
+    query = jnp.broadcast_to(query, d.shape)
+    k = jnp.clip(jnp.searchsorted(knots, query, side="right") - 1, 0, n_rows - 1)
+    at_knot = query == knots[k]
+    measured = jnp.take_along_axis(per_row, k[..., None], axis=-1)[..., 0]
+    interval = jnp.minimum(k, n_rows - 2)
+    weights = _diameter_weights(anchor, residual, basis, d, interval)
+    tiny = np.finfo(per_row.dtype).tiny
+    # At the floor, differentiating log twice can form 0 * (1 / tiny**2).
+    # Expand around the current sample so AD divides by the sample once
+    # per tangent, and the log1p correction is exactly zero in value.
+    samples = jnp.maximum(per_row, tiny)
+    base = jax.lax.stop_gradient(samples)
+    # Below the floor the correction is constant. Dividing its cotangent
+    # by tiny can overflow before maximum masks it in reverse mode.
+    denominator = jnp.where(per_row < tiny, 1, base)
+    logs = jnp.log(base) + jnp.log1p((samples - base) / denominator)
+    # The weights sum to one. Center the log values on an adjacent row
+    # so error in that sum does not multiply the common log level.
+    reference = jnp.take_along_axis(logs, k[..., None], axis=-1)
+    centered = logs - reference
+    all_zero = jnp.all(per_row <= 0, axis=-1)
+
+    def spline(w):
+        log_value = reference[..., 0] + jnp.sum(w * centered, axis=-1)
+        return jnp.where(all_zero, 0, jnp.exp(log_value))
+
+    interpolated = spline(weights)
+    # Anchor at the actual query even when only its float32 value matches.
+    # Freeze just the diameter weights so pure radial derivatives cancel
+    # in the difference but the diameter slope still varies with radius.
+    anchor = spline(jax.lax.stop_gradient(weights))
+    measured = measured + (interpolated - anchor)
+    return jnp.where(at_knot, measured, interpolated)
+
+
+def _diameter_weights(anchor, residual, basis, diameter, interval):
     """Spline weights of the K tabulated diameters at ``diameter``, shape (..., K).
 
-    ``diameters`` is the static host axis, read as working anchors and float64
-    residuals; ``basis`` and ``diameter`` share the record's precision.
+    ``anchor`` and ``residual`` are the host diameter axis read as working
+    anchors and float64 residuals; ``basis`` and ``diameter`` share the record's
+    precision.
     """
-    anchor, residual, *_ = host_knot_coordinates(
-        diameters.values, np.dtype(diameter.dtype)
-    )
     dx = ((diameter - anchor[interval]) - residual[interval])[..., None]
     c = basis[interval]
     return ((c[..., 0, :] * dx + c[..., 1, :]) * dx + c[..., 2, :]) * dx + c[..., 3, :]
@@ -2053,40 +2096,18 @@ class PerformanceCurves(eqx.Module):
             d,
             "the stellar diameter is outside the tabulated range of the record",
         )
-        per_row = jnp.stack([profile(k, q) for k in range(n_rows)], axis=-1)
-        query = jnp.broadcast_to(query, d.shape)
-        k = jnp.clip(jnp.searchsorted(knots, query, side="right") - 1, 0, n_rows - 1)
-        at_knot = query == knots[k]
-        measured = jnp.take_along_axis(per_row, k[..., None], axis=-1)[..., 0]
-        interval = jnp.minimum(k, n_rows - 2)
-        weights = _diameter_weights(diameters, self._diameter_basis, d, interval)
-        tiny = np.finfo(per_row.dtype).tiny
-        # At the floor, differentiating log twice can form 0 * (1 / tiny**2).
-        # Expand around the current sample so AD divides by the sample once
-        # per tangent, and the log1p correction is exactly zero in value.
-        samples = jnp.maximum(per_row, tiny)
-        base = jax.lax.stop_gradient(samples)
-        # Below the floor the correction is constant. Dividing its cotangent
-        # by tiny can overflow before maximum masks it in reverse mode.
-        denominator = jnp.where(per_row < tiny, 1, base)
-        logs = jnp.log(base) + jnp.log1p((samples - base) / denominator)
-        # The weights sum to one. Center the log values on an adjacent row
-        # so error in that sum does not multiply the common log level.
-        reference = jnp.take_along_axis(logs, k[..., None], axis=-1)
-        centered = logs - reference
-        all_zero = jnp.all(per_row <= 0, axis=-1)
-
-        def spline(w):
-            log_value = reference[..., 0] + jnp.sum(w * centered, axis=-1)
-            return jnp.where(all_zero, 0, jnp.exp(log_value))
-
-        interpolated = spline(weights)
-        # Anchor at the actual query even when only its float32 value matches.
-        # Freeze just the diameter weights so pure radial derivatives cancel
-        # in the difference but the diameter slope still varies with radius.
-        anchor = spline(jax.lax.stop_gradient(weights))
-        measured = measured + (interpolated - anchor)
-        return jnp.where(at_knot, measured, interpolated)
+        anchor, residual, *_ = host_knot_coordinates(
+            diameters.values, np.dtype(d.dtype)
+        )
+        return _combine_diameter_rows(
+            tuple(profile(k, q) for k in range(n_rows)),
+            knots,
+            query,
+            d,
+            anchor,
+            residual,
+            self._diameter_basis,
+        )
 
     def supported(self, separation_lod):
         """Report where the record holds data for this record's aperture rule.
