@@ -26,7 +26,11 @@ from optixstuff.grids import (
     footprint_overlap,
     integrate_footprints,
 )
-from optixstuff.information import AbstractInformation, _DiagonalInformation
+from optixstuff.information import (
+    AbstractInformation,
+    _CoupledGaussianInformation,
+    _DiagonalInformation,
+)
 from optixstuff.observation import Observation, _bind
 from optixstuff.rates import (
     RATE_FLOOR_RTOL,
@@ -38,6 +42,18 @@ from optixstuff.rates import (
 from optixstuff.spectral import Knots, as_knots
 from optixstuff.status import HEAD_ACCURACY, INFEASIBLE_RATE
 from optixstuff.zero_point import ZeroPoint
+
+
+def _dilate(mask, footprint):
+    """Select pixels with a marked neighbour at any forward tap, band by band."""
+    # Cross-correlation pulls the output mask back to contributing inputs.
+    hits = jax.lax.conv_general_dilated(
+        mask[:, None].astype(jnp.int32),
+        footprint[None, None].astype(jnp.int32),
+        window_strides=(1, 1),
+        padding="SAME",
+    )
+    return hits[:, 0] > 0
 
 
 def _per_band_pixels(n_pix, rate):
@@ -127,7 +143,8 @@ class AbstractDetector(eqx.Module):
         registration_mas: Optional (x, y) image displacement in mas.
         observable: Unit of the detector's data.
         law: Relationship of the scoring law to its sampler.
-        pixels_independent: Whether the joint law factors over pixels.
+        pixels_independent: Whether the joint law factors over output pixels
+            conditional on the input rates.
         plan_type: Integration plan accepted by the detector.
         variance_sources: Variance sources supported by the scoring law.
         aperture_reducible: Whether the calculator can use aperture-summed rates.
@@ -446,8 +463,24 @@ class AbstractDetector(eqx.Module):
         """
         raise NotImplementedError("a detector must implement draw")
 
+    @property
+    def rate_footprint(self) -> Array | None:
+        """Return the odd-by-odd boolean footprint of the forward coupling.
+
+        A true tap marks an output offset reached by one input pixel, relative
+        to the centre. Override for rate mixing other than IPC. Correlated
+        read noise alone needs no footprint.
+        """
+        ipc = getattr(self, "ipc", None)
+        return None if ipc is None else ipc.kernel != 0
+
     def _scoring_inputs(self, observation, rates, offset):
-        """Prepare finite inputs and per-pixel rate status for a bound exposure."""
+        """Prepare rates on input support and data on the scored pixels.
+
+        The last result selects rate tangents before the detector law. A
+        masked input can contribute to a scored neighbour, but a nonfinite
+        or clipped rate has no tangent. Offsets act after charge mixing.
+        """
         check_electrons(rates)
         require_float64("Detector log density")
         if rates.n_pix is not None or rates.variance is not None:
@@ -485,7 +518,9 @@ class AbstractDetector(eqx.Module):
                 "observation was bound with a count pedestal"
             )
         dtype = float_dtype()
-        floored, below, total = _floored_total(rates, valid, dtype)
+        footprint = self.rate_footprint
+        support = None if footprint is None else _dilate(valid, footprint)
+        floored, below, total = _floored_total(rates, valid, dtype, support=support)
         observed = jnp.where(valid, observation.observed.astype(dtype), 0.0)
         offset = jnp.asarray(0.0 if offset is None else offset, dtype=dtype)
         offset = align_band(offset, valid.ndim)
@@ -495,7 +530,17 @@ class AbstractDetector(eqx.Module):
                 f"shape {valid.shape}; give a scalar, band or image offset"
             )
         offset = jnp.where(valid, offset, 0.0)
-        bad = below | ~jnp.isfinite(offset) | ~jnp.isfinite(observed)
+        bad_rate = below
+        if footprint is not None:
+            # Push invalid inputs forward to the outputs that need them.
+            # Downstream scores and information only inspect scored bits.
+            bad_rate = valid & _dilate(below, jnp.flip(footprint))
+        bad = bad_rate | ~jnp.isfinite(offset) | ~jnp.isfinite(observed)
+        active_rate = (
+            valid & ~bad & (total >= 0)
+            if support is None
+            else support & ~below & (total >= 0)
+        )
         return (
             Rates(
                 rates.bands,
@@ -507,7 +552,7 @@ class AbstractDetector(eqx.Module):
             jnp.where(bad, 0.0, observed),
             jnp.where(bad, 0.0, offset),
             _rate_status(bad),
-            valid & ~bad & (total >= 0),
+            active_rate,
         )
 
     def _pixel_score(self, observation, rates, observed, offset):
@@ -1304,9 +1349,14 @@ class AbstractGaussianDetector(AbstractFrameDetector):
                 inputs, observation.plan, variance=observation.variance
             )
 
-        (mean, variance), (d_mean, d_variance) = jax.jvp(
-            moments, (prepared.planet,), (jnp.ones_like(prepared.planet),)
-        )
+        coupled = self.rate_footprint is not None
+        if coupled:
+            # An all-ones direction loses the individual off-diagonal slopes.
+            (mean, variance), pushforward = jax.linearize(moments, prepared.planet)
+        else:
+            (mean, variance), (d_mean, d_variance) = jax.jvp(
+                moments, (prepared.planet,), (jnp.ones_like(prepared.planet),)
+            )
         mean = mean.astype(observed.dtype) + offset
         variance = variance.astype(observed.dtype)
         bad = ~jnp.isfinite(mean) | ~jnp.isfinite(variance) | (variance <= 0)
@@ -1317,6 +1367,19 @@ class AbstractGaussianDetector(AbstractFrameDetector):
         use = observation.valid & (status == 0)
         safe_variance = jnp.where(use, variance, 1.0)
         inverse_sigma = jnp.where(use, jax.lax.rsqrt(safe_variance), 0.0)
+        if coupled:
+            variance_weight = None
+            if observation.variance_source == "model":
+                variance_weight = jnp.where(
+                    use, 1.0 / (jnp.sqrt(2.0) * safe_variance), 0.0
+                )
+            return _CoupledGaussianInformation(
+                pushforward,
+                active_rate & (status == 0),
+                inverse_sigma,
+                variance_weight,
+                status=status,
+            )
         use_rate = use & active_rate
         variance_rate = None
         if observation.variance_source == "model":

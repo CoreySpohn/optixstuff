@@ -1,7 +1,11 @@
 """Local expected information on rate and electronic-offset tangents."""
 
+from collections.abc import Callable
+
 import equinox as eqx
+import jax
 import jax.numpy as jnp
+from hwoutils.precision import like
 from jaxtyping import Array
 
 
@@ -74,6 +78,55 @@ class AbstractInformation(eqx.Module):
             NotImplementedError: If the information has no factor.
         """
         raise NotImplementedError("this information operator has no factor")
+
+
+class _CoupledGaussianInformation(AbstractInformation):
+    """Gaussian factor with a nonlocal rate-to-moments Jacobian.
+
+    Attributes:
+        pushforward: Linear map from a rate tangent to mean and variance tangents.
+        active_rate: Input pixels whose rates reach a scored output.
+        inverse_sigma: Inverse standard deviation on scored outputs, zero elsewhere.
+        variance_weight: Weight of the variance tangent, or None for a mean-only law.
+    """
+
+    pushforward: Callable
+    active_rate: Array
+    inverse_sigma: Array
+    variance_weight: Array | None
+
+    def factor(self, d_rate, d_offset=None) -> Array:
+        """Mix supported rate tangents before weighting scored outputs.
+
+        Args:
+            d_rate: Rate tangent on the input grid.
+            d_offset: Optional offset tangent added to the mean.
+
+        Returns:
+            The whitened mean tangent, stacked with the weighted variance
+            tangent when the law has one.
+        """
+        # The linearization expects the precision of the widened scoring base.
+        rate = like(d_rate, self.inverse_sigma)
+        mean, variance = self.pushforward(jnp.where(self.active_rate, rate, 0.0))
+        if d_offset is not None:
+            mean = mean + d_offset
+        mean = _weigh(self.inverse_sigma, mean)
+        if self.variance_weight is None:
+            return mean
+        return jnp.stack((mean, _weigh(self.variance_weight, variance)))
+
+    def factor_transpose(self, vector) -> tuple[Array, Array]:
+        """Pull scored directions back to all contributing input pixels.
+
+        Args:
+            vector: Direction in the factor's output space.
+
+        Returns:
+            The rate and offset cotangents on the input grid.
+        """
+        zeros = jnp.zeros_like(self.inverse_sigma)
+        return jax.linear_transpose(self.factor, zeros, zeros)(like(vector, zeros))
 
 
 class _DiagonalInformation(AbstractInformation):
