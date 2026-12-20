@@ -1,12 +1,16 @@
-"""H6 and H7 expected information of the bound scoring law."""
+"""Expected information and whitened residuals of the bound scoring law."""
 
 from typing import ClassVar
 
 import ineedvalidation as vv
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.provenance import build_stamps
+from hwoutils.testing import ulps
 from jax.scipy.signal import convolve
+from scipy import stats
 from test_detector_head_support import (
     DOCUMENTED,
     PENDING,
@@ -21,16 +25,40 @@ from optixstuff import testing
 
 pytestmark = pytest.mark.float64_only(reason="expected information uses float64")
 NAMES = sorted(DOCUMENTED - PENDING)
+CHARGEDUP = ["IntegratingDetector", "OffsetNoiseDetector"]
 
 
 def _case(name):
-    cls = getattr(ox, name)
-    hardware = detector_cases()[cls]
+    plan = ox.FramePlan(0.75, 4)
+    binding = {}
+    if name in CHARGEDUP:
+        chargedup = pytest.importorskip(
+            "chargedup",
+            reason="optional chargedup detector",
+            exc_type=ModuleNotFoundError,
+        )
+        testing.check_detector_set(CHARGEDUP, package="chargedup")
+        cls = getattr(chargedup, name)
+        hardware = {}
+        if name == "OffsetNoiseDetector":
+            plan = ox.RampPlan(1.0, 2, 1)
+            product = dict(readout_pattern="uniform", product_level="native")
+            conversion = dict(zero_point_conversion="unit")
+            hardware = dict(
+                variance_floor=1.0,
+                variance_slope=0.0,
+                offsets=chargedup.ReadOffsets(0.5, 0.0),
+                built_at=build_stamps(**conversion),
+                **product,
+            )
+            binding["built_at"] = build_stamps(**product, **conversion, resampled=False)
+    else:
+        cls = getattr(ox, name)
+        hardware = detector_cases()[cls]
     if name == "EMCCDDetector":
         # In the strict zero-threshold limit, any input electron is counted.
         hardware = hardware | dict(read_noise_e_rms=0.0, threshold_e=0.0)
     detector = make_detector(cls, (2, 3), **hardware)
-    plan = ox.FramePlan(0.75, 4)
     base = np.linspace(0.2, 1.8, 6).reshape(1, 2, 3)
     valid = (
         np.random.default_rng(614)
@@ -39,7 +67,12 @@ def _case(name):
     )
     delivered = np.linspace(1.3, 2.9, base.size).reshape(base.shape)
     obs = bound(
-        detector, np.full(base.shape, 2.0), plan, variance=delivered, valid=valid
+        detector,
+        np.full(base.shape, 2.0),
+        plan,
+        variance=delivered,
+        valid=valid,
+        **binding,
     )
     return detector, obs, base, hardware
 
@@ -154,6 +187,80 @@ def test_gaussian_whitener(name):
     )
 
 
+@vv.case("detector-readout", "code-verification")
+@pytest.mark.parametrize("name", NAMES + CHARGEDUP)
+def test_residual_matches_scoring_law(name):
+    """Fails if the score and residual disagree on moments, sign or offset.
+
+    Compare to normalized masses and densities on the retained pixels.
+    Allow 32 roundings at the output scale for logs, the sum over four
+    pixels and the symmetric inverse square root of the row covariance.
+    """
+    detector, obs, base, _ = _case(name)
+    trial = rates(base)
+    offset = None if detector.count_law else 0.25
+    result = detector.residual(obs, trial, offset=offset)
+    valid = np.asarray(obs.valid)
+    data = np.asarray(obs.observed)[valid]
+    mean, variance = detector.mean_and_variance(
+        trial, obs.plan, offset=offset, variance=obs.variance
+    )
+    mean, variance = np.asarray(mean)[valid], np.asarray(variance)[valid]
+    expected = (data - mean) / np.sqrt(variance)
+    if name == "EMCCDDetector":
+        score = stats.binom.logpmf(data, 4, mean / 4).sum()
+        np.testing.assert_array_max_ulp(variance, mean * (1 - mean / 4), maxulp=8)
+    elif detector.count_law:
+        score = stats.poisson.logpmf(data, mean).sum()
+        np.testing.assert_array_equal(variance, mean)
+    elif detector.pixels_independent:
+        score = stats.norm.logpdf(data, mean, np.sqrt(variance)).sum()
+    else:
+        rows = np.nonzero(valid)[1]
+        same_row = rows[:, None] == rows[None, :]
+        covariance = np.eye(data.size) + 0.5**2 * same_row
+        score = stats.multivariate_normal.logpdf(data, mean, covariance)
+        values, vectors = np.linalg.eigh(covariance)
+        expected = vectors @ ((vectors.T @ (data - mean)) / np.sqrt(values))
+
+    np.testing.assert_array_equal(result.status, 0)
+    np.testing.assert_array_equal(result.defined, valid)
+    assert np.isnan(np.asarray(result.residual)[~valid]).all()
+    np.testing.assert_allclose(
+        result.residual[valid],
+        expected,
+        rtol=0,
+        atol=float(ulps(32, abs(expected).max())),
+    )
+    np.testing.assert_allclose(
+        detector.log_prob(obs, trial, offset=offset),
+        score,
+        rtol=0,
+        atol=float(ulps(32, score)),
+    )
+
+
+@vv.case("detector-readout", "code-verification")
+def test_undefined_residual_has_zero_derivative():
+    """Fails if a masked, infeasible or zero-variance pixel poisons a derivative.
+
+    At four observed and expected counts the Pearson slope is exactly -1/2.
+    """
+    detector = make_detector(ox.IdealDetector, (1, 4))
+    valid = jnp.array([[[True, False, True, True]]])
+    obs = bound(detector, [[[4.0, 0.0, 0.0, 0.0]]], ox.FramePlan(1.0, 1), valid=valid)
+    base = jnp.array([[[4.0, jnp.nan, -1.0, 0.0]]])
+
+    def residual(image):
+        return detector.residual(obs, rates(image)).residual
+
+    value, tangent = jax.jvp(residual, (base,), (jnp.ones_like(base),))
+    np.testing.assert_array_equal(value, [[[0.0, np.nan, np.nan, np.nan]]])
+    expected = [[[-0.5, 0.0, 0.0, 0.0]]]
+    np.testing.assert_array_equal(tangent, expected)
+    np.testing.assert_array_equal(jax.grad(lambda x: residual(x).sum())(base), expected)
+
+
 class _FourNeighbourIPC:
     tap = 0.006
 
@@ -179,7 +286,7 @@ class _CoupledGaussian(ox.AbstractGaussianDetector):
 
 
 @vv.case("detector-readout", "code-verification")
-def test_masked_charge_reaches_scored_neighbour():
+def test_masked_bright_neighbour_reaches_scored_pixel():
     """Fails if a mask hides required charge, invalid rates or information.
 
     Score just the neighbour. Allow eight ulps for convolution, log and
@@ -192,14 +299,24 @@ def test_masked_charge_reaches_scored_neighbour():
     a = detector.ipc.tap
     mean = 1000 + a * (1e7 - 1000)
     variance = (1 - 4 * a) ** 2 * 1000 + a**2 * (1e7 + 3000) + 25
+    observed = mean + 32
+    expected_z = (observed - mean) / np.sqrt(variance)
     obs = bound(
-        detector, jnp.where(valid, mean, jnp.nan), ox.FramePlan(10.0, 1), valid=valid
+        detector,
+        jnp.where(valid, observed, jnp.nan),
+        ox.FramePlan(10.0, 1),
+        valid=valid,
     )
     trial = rates(image)
     score = detector.log_prob(obs, trial)
     np.testing.assert_array_max_ulp(
-        score, -0.5 * np.log(2 * np.pi * variance), maxulp=8
+        score, -0.5 * (expected_z**2 + np.log(2 * np.pi * variance)), maxulp=8
     )
+    result = detector.residual(obs, trial)
+    np.testing.assert_array_equal(result.defined, valid)
+    np.testing.assert_array_equal(result.status, 0)
+    np.testing.assert_array_max_ulp(result.residual[neighbour], expected_z, maxulp=8)
+    assert jnp.isnan(result.residual[~valid]).all()
     residual = jnp.where(valid, np.sqrt(variance), jnp.nan)
     np.testing.assert_array_max_ulp(
         detector.whiten(obs, residual, trial), valid.astype(image.dtype), maxulp=8
@@ -222,6 +339,10 @@ def test_masked_charge_reaches_scored_neighbour():
         assert detector.status(obs, missing) == ox.INFEASIBLE_RATE
         assert detector.log_prob(obs, missing) == -jnp.inf
         assert detector.pixel_log_prob(obs, missing)[neighbour] == -jnp.inf
+        rejected_pixel = detector.residual(obs, missing)
+        np.testing.assert_array_equal(rejected_pixel.status, valid * ox.INFEASIBLE_RATE)
+        assert not rejected_pixel.defined.any()
+        assert jnp.isnan(rejected_pixel.residual).all()
         np.testing.assert_array_equal(detector.whiten(obs, residual, missing), 0)
         rejected = detector.information(obs, missing)
         assert rejected.status == ox.INFEASIBLE_RATE
@@ -230,6 +351,9 @@ def test_masked_charge_reaches_scored_neighbour():
     diagonal = rates(image.at[0, 1, 2].set(jnp.nan))
     assert detector.status(obs, diagonal) == 0
     assert detector.log_prob(obs, diagonal) == score
+    np.testing.assert_array_equal(
+        detector.residual(obs, diagonal).residual, result.residual
+    )
     np.testing.assert_array_equal(
         detector.pixel_log_prob(obs, diagonal), detector.pixel_log_prob(obs, trial)
     )
@@ -240,18 +364,26 @@ def test_masked_charge_reaches_scored_neighbour():
 
 
 @vv.regression
-def test_independent_mask_matches_zeroed_rates_bitwise():
-    """Fails if a masked bright pixel changes independent scores or information."""
-    detector, obs, base, _ = _case("GaussianDetector")
+@pytest.mark.parametrize("name", [*NAMES, "IntegratingDetector"])
+def test_independent_mask_matches_zeroed_rates_bitwise(name):
+    """Fails if masked light changes an independent score, residual or information."""
+    detector, obs, base, _ = _case(name)
 
     def evaluate(fill):
         trial = rates(jnp.where(obs.valid, base, fill))
         info = detector.information(obs, trial)
-        return (
-            detector.log_prob(obs, trial),
-            detector.pixel_log_prob(obs, trial),
-            detector.whiten(obs, base, trial),
-            *info.product(base, base),
+        result = detector.residual(obs, trial)
+        whitened = () if detector.count_law else (detector.whiten(obs, base, trial),)
+        return jax.tree.leaves(
+            (
+                detector.log_prob(obs, trial),
+                detector.pixel_log_prob(obs, trial),
+                result.residual,
+                result.defined,
+                result.status,
+                *whitened,
+                *info.product(base, None if detector.count_law else base),
+            )
         )
 
     for actual, zeroed in zip(evaluate(1e6), evaluate(0.0), strict=True):

@@ -128,6 +128,20 @@ def moment_rate(rates: Rates, dtype=None) -> Array:
     return _floored_total(rates, dtype=dtype)[2]
 
 
+class DetectorResidual(eqx.Module):
+    """Whitened diagnostics for one exposure, all shaped (W, ny, nx).
+
+    Attributes:
+        residual: Dimensionless residual, NaN with zero derivative where undefined.
+        defined: True where the pixel has a usable residual.
+        status: Per-pixel trial bits, zero outside the scored mask.
+    """
+
+    residual: Array
+    defined: Array
+    status: Array
+
+
 class AbstractDetector(eqx.Module):
     """Photon conversion and the scoring law for one detector exposure.
 
@@ -474,7 +488,7 @@ class AbstractDetector(eqx.Module):
         ipc = getattr(self, "ipc", None)
         return None if ipc is None else ipc.kernel != 0
 
-    def _scoring_inputs(self, observation, rates, offset):
+    def _scoring_inputs(self, observation, rates, offset, *, diagnostic=False):
         """Prepare rates on input support and data on the scored pixels.
 
         The last result selects rate tangents before the detector law. A
@@ -482,7 +496,8 @@ class AbstractDetector(eqx.Module):
         or clipped rate has no tangent. Offsets act after charge mixing.
         """
         check_electrons(rates)
-        require_float64("Detector log density")
+        if not diagnostic:
+            require_float64("Detector log density")
         if rates.n_pix is not None or rates.variance is not None:
             raise ValueError("an observation requires per-pixel rates")
         if observation.observable != self.observable:
@@ -518,9 +533,18 @@ class AbstractDetector(eqx.Module):
                 "observation was bound with a count pedestal"
             )
         dtype = float_dtype()
+        if diagnostic:
+            dtype = jnp.result_type(observation.observed, jnp.float32)
+            if offset is not None:
+                dtype = jnp.result_type(dtype, jnp.asarray(offset))
         footprint = self.rate_footprint
         support = None if footprint is None else _dilate(valid, footprint)
-        floored, below, total = _floored_total(rates, valid, dtype, support=support)
+        # Preserve native moments until subtraction from a wide observation.
+        # IPC mixes the supported rates at the observation precision.
+        rate_dtype = None if diagnostic and footprint is None else dtype
+        floored, below, total = _floored_total(
+            rates, valid, rate_dtype, support=support
+        )
         observed = jnp.where(valid, observation.observed.astype(dtype), 0.0)
         offset = jnp.asarray(0.0 if offset is None else offset, dtype=dtype)
         offset = align_band(offset, valid.ndim)
@@ -636,6 +660,58 @@ class AbstractDetector(eqx.Module):
         """
         _, status = self._joint_score(observation, rates, offset)
         return status
+
+    def residual(self, observation, rates, *, offset=None) -> DetectorResidual:
+        """Whiten the observed minus expected image on the scoring support.
+
+        Independent pixels use their marginal standard deviation, including
+        for count laws (Pearson residuals). These diagnostics can run at
+        native precision when the law supports it. Joint laws use their own
+        whitener and share the trial status across all scored pixels.
+
+        Args:
+            observation: One exposure in the detector observable.
+            rates: Band-integrated electron/s per pixel, including every input
+                that contributes to a scored pixel.
+            offset: Electronic offset in the observable unit. A count law
+                accepts only its bound pedestal or None.
+
+        Returns:
+            Residual, defined mask and status. Unscored pixels, rejected
+            trials, unsupported observations and zero variance give NaN
+            with zero derivative.
+        """
+        prepared, observed, pedestal, bits, _ = self._scoring_inputs(
+            observation, rates, offset, diagnostic=self.pixels_independent
+        )
+        mean, variance = self.mean_and_variance(
+            prepared, observation.plan, variance=observation.variance
+        )
+        dtype = jnp.result_type(observed, mean, variance)
+        delta = observed.astype(dtype) - (mean.astype(dtype) + pedestal)
+        variance = variance.astype(dtype)
+        defined = jnp.isfinite(delta) & jnp.isfinite(variance) & (variance > 0)
+        if self.pixels_independent:
+            # A custom pixel mass can restrict support beyond the moment law.
+            if type(self).pixel_log_prob is not AbstractDetector.pixel_log_prob:
+                density = self.pixel_log_prob(observation, rates, offset=offset)
+            else:
+                density, law_bits = self._pixel_score(
+                    observation, prepared, observed.astype(dtype), pedestal
+                )
+                bits = bits | law_bits
+            defined &= jnp.isfinite(density)
+        else:
+            bits = bits | self.status(observation, rates, offset=offset)
+
+        status = jnp.where(observation.valid, bits | rates.status, 0)
+        defined &= observation.valid & (status == 0)
+        delta = jnp.where(defined, delta, 0.0)
+        if self.pixels_independent:
+            value = delta / jnp.sqrt(jnp.where(defined, variance, 1.0))
+        else:
+            value = self.whiten(observation, delta, rates, offset=offset)
+        return DetectorResidual(jnp.where(defined, value, jnp.nan), defined, status)
 
     def information(self, observation, rates, *, offset=None) -> AbstractInformation:
         """Return the local expected-information operator, where supported.
@@ -1975,8 +2051,10 @@ class EMCCDDetector(AbstractFrameDetector):
         bound = len(rates.component_names()) * jnp.finfo(total.dtype).tiny
         return subnormal & (jnp.abs(total) * self.accuracy <= bound)
 
-    def _scoring_inputs(self, observation, rates, offset):
+    def _scoring_inputs(self, observation, rates, offset, *, diagnostic=False):
         """Check the raw source bits before the scoring total loses subnormals."""
+        # Even diagnostic moments require float64. Widen before summation so
+        # a representable float32 subnormal survives the count law.
         prepared, observed, offset, bits, active = super()._scoring_inputs(
             observation, rates, offset
         )

@@ -319,7 +319,7 @@ def test_observed_curvature_at_faint_positive_rate():
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_subnormal_rate_reports_accuracy_before_summing_components(dtype):
-    """A flushed source cannot be certified as an exactly empty frame."""
+    """Fails if scoring or whitening treats a flushed source as an empty frame."""
     detector = _detector(0.0, 0.0, shape=(1, 3), max_electrons=4, quadrature_order=2)
     plan = ox.FramePlan(1.0, 1)
     observation = bound(detector, np.zeros((1, 1, 3)), plan)
@@ -335,12 +335,18 @@ def test_subnormal_rate_reports_accuracy_before_summing_components(dtype):
             detector.status(observation, flux),
             detector.log_prob(observation, flux),
             detector.pixel_log_prob(observation, flux),
+            detector.residual(observation, flux),
             *detector.mean_and_variance(flux, plan),
             detector.draw(jax.random.key(0), flux, plan),
         )
 
-    status, joint, pixels, *forward = evaluate(flux)
+    status, joint, pixels, residual, *forward = evaluate(flux)
     assert status == (ox.HEAD_ACCURACY if dtype == np.float64 else 0)
+    np.testing.assert_array_equal(residual.status, [[[status, 0, 0]]])
+    np.testing.assert_array_equal(
+        residual.defined, [[[dtype == np.float32, False, True]]]
+    )
+    np.testing.assert_array_equal(jnp.isnan(residual.residual), ~residual.defined)
     assert np.isneginf(joint) if dtype == np.float64 else np.isfinite(joint)
     expected = -np.inf if dtype == np.float64 else -float(tiny)
     np.testing.assert_array_equal(pixels, [[[expected, 0.0, -1.0]]])
