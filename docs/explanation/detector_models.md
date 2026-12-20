@@ -374,6 +374,27 @@ can supply the rates. The detector widens them to float64 before evaluating
 the log density, and refuses an observation whose observable, variance source
 or bands differ from the ones the detector scores.
 
+`Observation.valid` selects measured pixels for the score, whitening and
+information. Charge from a masked pixel, such as a saturated core, can still
+reach a scored neighbour through inter-pixel capacitance (IPC). Each scored
+pixel requires every input rate that reaches it through a nonzero kernel
+tap. A nonfinite or below-floor rate there sets `INFEASIBLE_RATE` on the
+affected outputs and makes the joint log likelihood `-inf`. Rates outside
+this support are zeroed. Only scored pixels set the frame peak for the
+negative-rate tolerance, so a masked bright core cannot hide an infeasible
+rate in the measured region.
+
+For detector authors, `pixels_independent` describes whether the likelihood
+factors over output pixels given the rates. `rate_footprint` gives the
+odd-by-odd boolean mask of output offsets reached by one input. It defaults
+to `ipc.kernel != 0` for IPC and `None` for pixel-local rates. Override it
+for other forms of rate mixing. Scoring dilates the measured mask backwards
+through this footprint within each band. With no footprint, only scored
+pixels supply rates, even when read noise is correlated. A coupled
+information factor mixes rate directions before applying the output mask.
+Its transpose can therefore return a nonzero rate component at a masked
+pixel. Electronic offsets enter after coupling and only on scored pixels.
+
 Each detector class scores its own law. The Poisson and ideal detectors score
 the exact Poisson mass, the EMCCD scores the Poisson-gamma mixture with the
 read integral, and the moment-matched detector scores the Gaussian with the

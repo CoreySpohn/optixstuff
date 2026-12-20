@@ -1,8 +1,12 @@
 """H6 and H7 expected information of the bound scoring law."""
 
+from typing import ClassVar
+
+import ineedvalidation as vv
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.scipy.signal import convolve
 from test_detector_head_support import (
     DOCUMENTED,
     PENDING,
@@ -148,6 +152,110 @@ def test_gaussian_whitener(name):
     np.testing.assert_array_max_ulp(
         whitened, np.where(observation.valid, 2.0, 0.0), maxulp=2
     )
+
+
+class _FourNeighbourIPC:
+    tap = 0.006
+
+    @property
+    def kernel(self):
+        a = self.tap
+        return jnp.array([[0, a, 0], [a, 1 - 4 * a, a], [0, a, 0]])
+
+
+class _CoupledGaussian(ox.AbstractGaussianDetector):
+    """One frame with four equal IPC taps and five electrons of read noise."""
+
+    law: ClassVar[str] = "exact"
+    ipc: ClassVar = _FourNeighbourIPC()
+
+    def mean_and_variance(self, rates, plan, **kwargs):
+        charge, shot = super().mean_and_variance(rates, plan, **kwargs)
+        kernel = self.ipc.kernel[None]
+        return convolve(charge, kernel, "same"), convolve(shot, kernel**2, "same") + 25
+
+    def draw(self, key, rates, plan, *, offset=None, variance=None):
+        return self._draw_gaussian(key, rates, plan, offset, variance)
+
+
+@vv.case("detector-readout", "code-verification")
+def test_masked_charge_reaches_scored_neighbour():
+    """Fails if a mask hides required charge, invalid rates or information.
+
+    Score just the neighbour. Allow eight ulps for convolution, log and
+    whitening roundoff against the single-pixel Gaussian closed form.
+    """
+    detector = make_detector(_CoupledGaussian, (5, 5))
+    core, neighbour = (0, 2, 2), (0, 2, 3)
+    image = jnp.full((1, 5, 5), 100.0).at[core].set(1e6)
+    valid = jnp.zeros_like(image, dtype=bool).at[neighbour].set(True)
+    a = detector.ipc.tap
+    mean = 1000 + a * (1e7 - 1000)
+    variance = (1 - 4 * a) ** 2 * 1000 + a**2 * (1e7 + 3000) + 25
+    obs = bound(
+        detector, jnp.where(valid, mean, jnp.nan), ox.FramePlan(10.0, 1), valid=valid
+    )
+    trial = rates(image)
+    score = detector.log_prob(obs, trial)
+    np.testing.assert_array_max_ulp(
+        score, -0.5 * np.log(2 * np.pi * variance), maxulp=8
+    )
+    residual = jnp.where(valid, np.sqrt(variance), jnp.nan)
+    np.testing.assert_array_max_ulp(
+        detector.whiten(obs, residual, trial), valid.astype(image.dtype), maxulp=8
+    )
+
+    direction = jnp.zeros_like(image).at[core].set(1.0)
+    info = detector.information(obs, trial)
+    slopes = np.array([10 * a / np.sqrt(variance), 10 * a**2 / (np.sqrt(2) * variance)])
+    expected = slopes[:, None, None, None] * np.asarray(valid)
+    np.testing.assert_array_max_ulp(info.factor(direction), expected, maxulp=8)
+    rate, offset = info.product(direction)
+    np.testing.assert_array_max_ulp(rate[core], slopes @ slopes, maxulp=8)
+    np.testing.assert_array_max_ulp(
+        offset, 10 * a / variance * np.asarray(valid), maxulp=8
+    )
+
+    # A masked axial neighbour is required, but a diagonal tap is zero.
+    for value in (jnp.nan, jnp.inf):
+        missing = rates(image.at[core].set(value))
+        assert detector.status(obs, missing) == ox.INFEASIBLE_RATE
+        assert detector.log_prob(obs, missing) == -jnp.inf
+        assert detector.pixel_log_prob(obs, missing)[neighbour] == -jnp.inf
+        np.testing.assert_array_equal(detector.whiten(obs, residual, missing), 0)
+        rejected = detector.information(obs, missing)
+        assert rejected.status == ox.INFEASIBLE_RATE
+        np.testing.assert_array_equal(rejected.factor(direction), 0)
+
+    diagonal = rates(image.at[0, 1, 2].set(jnp.nan))
+    assert detector.status(obs, diagonal) == 0
+    assert detector.log_prob(obs, diagonal) == score
+    np.testing.assert_array_equal(
+        detector.pixel_log_prob(obs, diagonal), detector.pixel_log_prob(obs, trial)
+    )
+
+    # A bright input outside the score must not relax the scored rate floor.
+    negative = rates(image.at[neighbour].set(-1.0))
+    assert detector.status(obs, negative) == ox.INFEASIBLE_RATE
+
+
+@vv.regression
+def test_independent_mask_matches_zeroed_rates_bitwise():
+    """Fails if a masked bright pixel changes independent scores or information."""
+    detector, obs, base, _ = _case("GaussianDetector")
+
+    def evaluate(fill):
+        trial = rates(jnp.where(obs.valid, base, fill))
+        info = detector.information(obs, trial)
+        return (
+            detector.log_prob(obs, trial),
+            detector.pixel_log_prob(obs, trial),
+            detector.whiten(obs, base, trial),
+            *info.product(base, base),
+        )
+
+    for actual, zeroed in zip(evaluate(1e6), evaluate(0.0), strict=True):
+        assert np.asarray(actual).tobytes() == np.asarray(zeroed).tobytes()
 
 
 class _BareInformation(ox.AbstractInformation):

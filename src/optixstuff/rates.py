@@ -544,21 +544,23 @@ def floor_rate(rate: ArrayLike, scale: ArrayLike) -> tuple[Array, Array]:
     return jnp.where(rate < 0, jnp.zeros_like(rate), rate), bad
 
 
-def _floored_total(rates: Rates, valid=None, dtype=None):
+def _floored_total(rates: Rates, valid=None, dtype=None, *, support=None):
     """Widened total rate floored at zero against its frame peak, with its flags.
 
     The frame peak is the largest sum of absolute components over each
     band's spatial axes. An empty frame has zero peak. A read without
-    spatial axes is its own frame. ``valid`` zeros discarded pixels before
-    the sum and the peak. Nonfinite totals and magnitudes are flagged.
+    spatial axes is its own frame. Only scored pixels set the peak, even
+    when masked inputs contribute to their neighbours. Nonfinite totals
+    and magnitudes are flagged and replaced by zero in the floored rate.
 
     Components accumulate at their common floating precision, at least
     float32. Callers can request a wider sum with ``dtype``.
 
     Args:
         rates: Record whose components share the band-integrated axes.
-        valid: Optional boolean image selecting the pixels that count.
+        valid: Optional boolean image selecting scored pixels.
         dtype: Minimum floating precision of the sum.
+        support: Required input pixels for a coupled law. Defaults to ``valid``.
 
     Returns:
         Floored total, the flag for a rate beyond the floor or not finite, and
@@ -569,6 +571,7 @@ def _floored_total(rates: Rates, valid=None, dtype=None):
         jnp.float32 if dtype is None else dtype,
     )
     shape = _component_shape(rates) if valid is None else valid.shape
+    required = valid if support is None else support
     ndim = len(shape)
     components = []
     precision = jnp.zeros((), dtype=dtype)
@@ -578,12 +581,16 @@ def _floored_total(rates: Rates, valid=None, dtype=None):
             value = value.reshape(value.shape + (1,) * (ndim - 1))
         value = jnp.broadcast_to(value, shape)
         components.append(
-            value if valid is None else jnp.where(valid, value, jnp.zeros_like(value))
+            value
+            if required is None
+            else jnp.where(required, value, jnp.zeros_like(value))
         )
     total = sum(components)
     magnitude = sum(jnp.abs(component) for component in components)
     finite = jnp.isfinite(total) & jnp.isfinite(magnitude)
     magnitude = jnp.where(finite, magnitude, jnp.zeros_like(magnitude))
+    if support is not None:
+        magnitude = jnp.where(valid, magnitude, 0.0)
     spatial = tuple(range(1, ndim))
     scale = jnp.max(magnitude, axis=spatial, keepdims=True, initial=0)
     safe = jnp.where(finite, total, jnp.zeros_like(total))
