@@ -1128,7 +1128,9 @@ def _compose(interpolant, size, moments, points):
             dense = np.asarray(compose(jnp.asarray(moment), jnp.asarray(wave)))
             used = np.flatnonzero(np.any(dense != 0, axis=0))
             first, last = (used[0], used[-1] + 1) if used.size else (0, 1)
-            blocks.append((first, dense[:, first:last]))
+            # A view would retain the entire operator until all pieces are packed.
+            blocks.append((first, dense[:, first:last].copy()))
+            del dense
         return blocks
 
     # The blocks are a host float64 table; the Reduction narrows them once.
@@ -1385,19 +1387,26 @@ def _interior_knots(knots, lo, hi):
     ``h`` the smaller of the table's knot spacings beside it. The test is
     geometric, so it needs no table values and is the same in both precisions.
     """
-    index = np.flatnonzero((knots > lo) & (knots < hi))
-    inside = knots[index]
+    start = np.searchsorted(knots, lo, side="right")
+    stop = np.searchsorted(knots, hi, side="left")
+    inside = knots[start:stop]
     edge = np.where(np.abs(inside - lo) <= np.abs(hi - inside), lo, hi)
     near = same_wavelength(inside, edge)
     if not near.any():
         return inside
-    gaps = np.diff(knots)
-    left = np.where(index > 0, gaps[np.maximum(index - 1, 0)], np.inf)
+    # A neighbor just outside the piece still sets the local knot spacing.
+    index = start + np.flatnonzero(near)
+    values = knots[index]
+    left = np.where(index > 0, values - knots[np.maximum(index - 1, 0)], np.inf)
     right = np.where(
-        index < knots.size - 1, gaps[np.minimum(index, gaps.size - 1)], np.inf
+        index + 1 < knots.size,
+        knots[np.minimum(index + 1, knots.size - 1)] - values,
+        np.inf,
     )
-    ratio = np.abs(inside - edge) / np.minimum(left, right)
-    return inside[~(near & (ratio**2 <= EDGE_GUARD))]
+    ratio = np.abs(values - edge[near]) / np.minimum(left, right)
+    keep = np.ones(inside.size, dtype=bool)
+    keep[near] = ratio**2 > EDGE_GUARD
+    return inside[keep]
 
 
 def _build_arrays(quadrature, grid, degree, interpolant):

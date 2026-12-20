@@ -32,8 +32,9 @@ from optixstuff.performance import (
     SampledProfile,
     _aperture_weights_on,
     _host_source_pixel,
+    _native_coverage,
     _rule_samples,
-    _rule_weights,
+    _stellar_planes,
     _stellar_samples,
 )
 from optixstuff.radial import radial_profile
@@ -55,15 +56,11 @@ def test_stellar_samples_precision_closed(same_grid):
     frame = Frame(500, 6, "circumscribed")
     stellar = ox.PixelGrid.focal(6, 0.25, frame)
     planet = stellar if same_grid else ox.PixelGrid.focal(6, 0.2, frame)
-    samples = partial(
-        _stellar_samples,
-        sg=stellar,
-        planet_grid=planet,
-        sy=1,
-        sx=2,
-        shape=(4, 4),
-        factor=2,
-    )
+
+    def samples(data):
+        plane = _stellar_planes(data, stellar, planet, 2)
+        return _stellar_samples(plane, stellar, planet, 1, 2, (4, 4), 2)
+
     assert_precision_closed(samples, jnp.ones(stellar.shape, dtype=jnp.float32))
 
 
@@ -1193,13 +1190,16 @@ def test_aperture_weights_follow_image_dtype(rule, dtype):
 def test_aperture_weights_float64_match_the_measurement_path(rule, step):
     """Fails if the native weights differ from the float64 measurement weights.
 
-    The measurement path (`_rule_weights`) sums stellar leakage in float64 and
-    keeps its own weights. The native weights of a float64 image agree to 512
+    The measurement path aggregates subpixel coverage in float64 for ring
+    leakage. The native weights of a float64 image agree to 512
     float64 epsilons (measured at most 144) per pixel and in total.
     """
     image = _gaussian_image(np.float64, step)
     native = np.asarray(rule.weights(image, (0.375, 0.0)))
-    measured = np.asarray(_rule_weights(rule, image, (0.375, 0.0), 10))
+    _, weights, sy, sx, factor = _rule_samples(rule, image, (0.375, 0.0), 10)
+    measured = np.asarray(
+        _native_coverage(weights, factor, image.grid.shape, sy, sx, weights.dtype)
+    )
     bound = roundoff(1.0, n_ops=512, dtype=np.float64)
     np.testing.assert_allclose(native, measured, atol=bound, rtol=0)
     np.testing.assert_allclose(

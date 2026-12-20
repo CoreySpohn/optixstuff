@@ -341,8 +341,7 @@ class Rates(eqx.Module):
                 incompatible axes.
         """
         shape = _component_shape(self)
-        quadrature = self.quadrature
-        if quadrature is None:
+        if self.quadrature is None:
             raise ValueError("rates are already integrated over their bands")
         return Rates(
             self.bands,
@@ -353,10 +352,7 @@ class Rates(eqx.Module):
             static_supported=self.static_supported,
             status=self.status,
             frame=self.frame,
-            **{
-                name: quadrature.integrate(jnp.broadcast_to(getattr(self, name), shape))
-                for name in _COMPONENTS
-            },
+            **_band_components(self, shape),
         )
 
     def floor(self) -> tuple["Rates", Array]:
@@ -491,6 +487,24 @@ def _component_shape(rates: Rates) -> tuple[int, ...]:
                 f"of length one or the matching length in {spatial}"
             )
     return leading + spatial
+
+
+def _band_components(rates: Rates, shape, node_yield=None):
+    """Integrate at each source's spatial size before broadcasting to the band image."""
+    w, q, *spatial = shape
+    compact = (w, q) + (1,) * len(spatial)
+    if node_yield is not None:
+        node_yield = jnp.reshape(node_yield, compact)
+    components = {}
+    for name in _COMPONENTS:
+        value = getattr(rates, name)
+        if jnp.ndim(value) == 0:
+            value = jnp.broadcast_to(value, compact)
+        if node_yield is not None:
+            value = node_yield * value
+        band = rates.quadrature.integrate(value)
+        components[name] = jnp.broadcast_to(band, (w, *spatial))
+    return components
 
 
 RATE_FLOOR_RTOL = 1e-4

@@ -1973,6 +1973,11 @@ def test_every_node_is_checked_and_a_traced_node_is_guarded(precision):
     zero_second = _array([[[[1.0, -1.0]]], [[[0.0, 0.0]]]], precision)
     with pytest.raises(ValueError, match="node 1"):
         replace(_field(precision), basis=_ToyBasis(zero_second))
+    # The first node has zero RMS, but support errors take precedence at any node.
+    with pytest.raises(ValueError, match="exactly zero outside support"):
+        _field(precision, basis=_ToyBasis(zero_second[::-1]), support=[[True, False]])
+    with pytest.raises(ValueError, match="nonempty support"):
+        _field(precision, basis=zero_second[1], support=[[False, False]])
     record = _field(precision, coefficients=[3.0])
     image = jax.jit(lambda node: record.map_at(node))(jnp.asarray(0))
     np.testing.assert_array_equal(image, [[3, -3]])

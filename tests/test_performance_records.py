@@ -474,7 +474,7 @@ def test_absolute_leakage_sampling():
     star = Image(
         source(sep).data / 8, grid, (), Measure.integral(), "stellar_flux_fraction"
     )
-    for factor in (5, 10):
+    for factor in (1, 5, 10):
         record = _performance_curves(
             source, star, rule, separations_lod=[sep], oversample=factor
         )
@@ -1050,12 +1050,15 @@ def test_record_diameters_are_in_the_planet_frame():
     The stellar map's frame has half the planet frame's aperture (3 m against
     6 m), so its lambda/D is twice as large in arcsec and a diameter of one
     tabulated unit there spans two of the planet frame's units, to float
-    rounding.
+    rounding. Each stellar pixel covers four planet pixels. The one separation
+    sample gives a constant profile per diameter, with the same 256-operation
+    Fourier and weighted-sum allowance as the uniform-map test.
     """
     source, *_ = _gaussian_source()
     stellar_grid = PixelGrid.focal(49, 0.25, Frame(500, 3, "circumscribed"))
+    levels = np.array([1e-8, 3e-8])
     star = Image(
-        np.ones((2, *stellar_grid.shape)) * 1e-8,
+        levels[:, None, None] * np.ones(stellar_grid.shape),
         stellar_grid,
         ("diameter",),
         Measure.integral(),
@@ -1069,6 +1072,12 @@ def test_record_diameters_are_in_the_planet_frame():
         stellar_diameters_lod=[0.0, 1.0],
     )
     np.testing.assert_allclose(record.stellar_diameters_lod, [0.0, 2.0], rtol=1e-14)
+    np.testing.assert_allclose(
+        record.evaluate("leakage_fraction", 1.5, record.stellar_diameters_lod.values),
+        levels * record.core_area_lod2[0] / 0.5**2,
+        rtol=float(ulps(256, 1.0)),
+        atol=0,
+    )
 
 
 def test_record_diameter_axis_validation():

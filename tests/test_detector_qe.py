@@ -30,11 +30,13 @@ def test_electrons_from_primitives(spatial, precision):
     )
     base = np.array([[1.0, 4.0, 9.0], [16.0, 25.0, 36.0]])
     image = base.reshape((2, 3, *(1 for _ in spatial))) * np.ones(spatial)
-    rates = ox.Rates(
-        quad,
-        "photon",
-        **{name: (i + 1) * image for i, name in enumerate(ox.Rates.component_names())},
-    )
+    components = {
+        name: (i + 1) * image for i, name in enumerate(ox.Rates.component_names())
+    }
+    if spatial:
+        # A spatially uniform source still returns one value per pixel.
+        components["thermal"] = components["thermal"][..., :1, :]
+    rates = ox.Rates(quad, "photon", **components)
     qe = [[0.2, 0.35, 0.5], [0.8, 0.6, 0.4]]
     expected = np.zeros((2, *spatial))
     for w in range(2):

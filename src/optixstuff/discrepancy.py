@@ -766,6 +766,8 @@ def _check_record(record):
     if isinstance(basis, IndexBasis):
         _check_index_support(basis, shape, record.support)
         return
+    check_rms = isinstance(record, FieldDiscrepancy)
+    rms_error = None
     for node in range(_node_count(record)):
         modes = _mode_images(record, node)
         if modes.shape != (k, *shape):
@@ -776,30 +778,35 @@ def _check_record(record):
                 "law='opd'"
             )
         require_range("basis", modes)
-        if not (is_traced(modes) or is_traced(record.support)):
-            if np.any(np.asarray(modes)[:, ~np.asarray(record.support)] != 0):
-                raise ValueError("basis must be exactly zero outside support")
-
-
-def _check_unit_rms(record):
-    """Require every field mode to have unit RMS over the support at every node."""
-    for node in range(_node_count(record)):
-        modes = _mode_images(record, node)
         if is_traced(modes) or is_traced(record.support):
-            return
+            check_rms = False
+            continue
+        images = np.asarray(modes)
         support = np.asarray(record.support)
-        if not support.any():
-            raise ValueError("a field record needs a nonempty support")
-        inside = np.asarray(modes, dtype=np.float64)[:, support]
-        rms = np.sqrt(np.mean(inside**2, axis=1))
-        bad = np.abs(rms - 1.0) > UNIT_RMS_TOLERANCE
-        if np.any(bad):
-            first = int(np.argmax(bad))
-            raise ValueError(
-                f"field modes must have unit RMS over the support within "
-                f"{UNIT_RMS_TOLERANCE:g}; mode {first} at node {node} has RMS "
-                f"{float(rms[first]):.9g}"
-            )
+        if np.any(images[:, ~support] != 0):
+            raise ValueError("basis must be exactly zero outside support")
+        # Shape, range and support errors at any node take precedence.
+        if check_rms and rms_error is None:
+            rms_error = _unit_rms_error(images, support, node)
+    if rms_error is not None:
+        raise ValueError(rms_error)
+
+
+def _unit_rms_error(images, support, node):
+    """Return the first field normalization error at this node, if any."""
+    if not support.any():
+        return "a field record needs a nonempty support"
+    inside = np.asarray(images, dtype=np.float64)[:, support]
+    rms = np.sqrt(np.mean(inside**2, axis=1))
+    bad = np.abs(rms - 1.0) > UNIT_RMS_TOLERANCE
+    if not np.any(bad):
+        return None
+    first = int(np.argmax(bad))
+    return (
+        f"field modes must have unit RMS over the support within "
+        f"{UNIT_RMS_TOLERANCE:g}; mode {first} at node {node} has RMS "
+        f"{float(rms[first]):.9g}"
+    )
 
 
 def _check_index_support(basis, shape, support):
@@ -869,7 +876,6 @@ class FieldDiscrepancy(AbstractDiscrepancy, strict=True):
         if isinstance(self.basis, IndexBasis):
             raise TypeError("IndexBasis is only supported by PixelDiscrepancy")
         _check_record(self)
-        _check_unit_rms(self)
 
 
 def _pixel_origin(origin):

@@ -31,6 +31,7 @@ from optixstuff.observation import Observation, _bind
 from optixstuff.rates import (
     RATE_FLOOR_RTOL,
     Rates,
+    _band_components,
     _component_shape,
     _floored_total,
 )
@@ -350,9 +351,6 @@ class AbstractDetector(eqx.Module):
         yield_fraction = self.survival_fraction * self.quantum_efficiency(
             quadrature.nodes_nm
         )
-        yield_fraction = jnp.reshape(
-            yield_fraction, yield_fraction.shape + (1,) * (len(shape) - 2)
-        )
         return Rates(
             quadrature.bands,
             "electron",
@@ -361,12 +359,7 @@ class AbstractDetector(eqx.Module):
             supported=rates.supported,
             static_supported=rates.static_supported,
             status=rates.status,
-            **{
-                name: quadrature.integrate(
-                    yield_fraction * jnp.broadcast_to(getattr(rates, name), shape)
-                )
-                for name in rates.component_names()
-            },
+            **_band_components(rates, shape, yield_fraction),
         )
 
     def bind(

@@ -404,11 +404,15 @@ class SegmentedPupil(AbstractPupil):
         x = (np.arange(grid.shape[1]) - grid.center_x) * grid.step * scale
         y = (np.arange(grid.shape[0]) - grid.center_y) * grid.step * scale
         a = self.segment_point_to_point_m / 2
+        height = sqrt(3) / 2 * a
+        limit = sqrt(3) * a
         inside = np.zeros(grid.shape, dtype=bool)
         for cx, cy in self.segment_centers_m:
-            dx = np.abs(x - cx)[None, :]
-            dy = np.abs(y - cy)[:, None]
-            inside |= (dy <= sqrt(3) / 2 * a) & (sqrt(3) * dx + dy <= sqrt(3) * a)
+            dx = sqrt(3) * np.abs(x - cx)
+            dy = np.abs(y - cy)
+            cols = np.flatnonzero(dx <= limit)
+            rows = np.flatnonzero(dy <= height)
+            inside[np.ix_(rows, cols)] |= dx[None, cols] + dy[rows, None] <= limit
         return jnp.asarray(inside, dtype=self.collecting_area_m2.dtype)
 
     def __repr__(self):

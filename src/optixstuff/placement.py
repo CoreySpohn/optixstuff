@@ -318,7 +318,7 @@ class Outline(eqx.Module):
             unit=unit,
             frame=frame,
         )
-        outline._junctions()  # refuses cusps
+        outline._junctions(outline._edges())  # refuses cusps
         box = outline._bounding_box()
         declared = HostTable(box if support is None else support)
         if declared.shape != (2, 2) or not (
@@ -344,24 +344,22 @@ class Outline(eqx.Module):
     # ---- host geometry -------------------------------------------------
 
     def _edges(self):
-        """Per edge: loop index, position in loop, next edge index."""
+        """Previous and next edge indices, wrapping within each loop."""
         out, first = [], 0
-        for loop, size in enumerate(self.loop_sizes):
+        for size in self.loop_sizes:
             for i in range(size):
-                out.append(
-                    (loop, first + i, first + (i + 1) % size, first + (i - 1) % size)
-                )
+                out.append((first + (i - 1) % size, first + (i + 1) % size))
             first += size
         return out
 
     def _radius(self, e: int) -> float:
         return float(np.hypot(*(self.vertices.values[e] - self.centers.values[e])))
 
-    def _tangent(self, e: int, point) -> np.ndarray:
+    def _tangent(self, e: int, point, edges) -> np.ndarray:
         """Unit direction of travel of edge e at a point on it."""
         v = self.vertices.values
         if self.kinds[e] == 0:
-            nxt = self._edges()[e][2]
+            _, nxt = edges[e]
             t = v[nxt] - v[e]
             return t / np.hypot(*t)
         radial = (np.asarray(point) - self.centers.values[e]) / self._radius(e)
@@ -388,14 +386,14 @@ class Outline(eqx.Module):
         points = np.concatenate(points, axis=0)
         return np.stack([points.min(axis=0), points.max(axis=0)], axis=1)
 
-    def _junctions(self):
+    def _junctions(self, edges):
         """Static description of how the offset vertices of each edge start."""
         v = self.vertices.values
         out = []
-        for e, (_, _, _, prev) in enumerate(self._edges()):
+        for e, (prev, _) in enumerate(edges):
             p = v[e]
-            t_in = self._tangent(prev, p)
-            t_out = self._tangent(e, p)
+            t_in = self._tangent(prev, p, edges)
+            t_out = self._tangent(e, p, edges)
             cross = t_in[0] * t_out[1] - t_in[1] * t_out[0]
             if abs(cross) < _TANGENT_TOL:
                 if float(t_in @ t_out) < 0:
@@ -406,22 +404,21 @@ class Outline(eqx.Module):
             if kinds == (0, 0):
                 out.append(("miter", None))
                 continue
-            roots = self._roots(np, prev, e, 0.0, np.float64)
+            roots = self._roots(np, prev, e, 0.0, np.float64, edges)
             distance = [np.hypot(*(r - p)) for r in roots]
             out.append(("root", int(np.argmin(distance))))
         return out
 
-    def _curve(self, e: int, d):
+    def _curve(self, e: int, d, edges):
         """Offset curve of edge e: ('line', n, k) or ('circle', c, r)."""
         v = self.vertices.values
         if self.kinds[e] == 0:
-            t = v[self._edges()[e][2]] - v[e]
-            n = _right_normal(t / np.hypot(*t))
+            n = _right_normal(self._tangent(e, v[e], edges))
             return "line", n, float(n @ v[e]) + d
         return "circle", self.centers.values[e], self._radius(e) + self.kinds[e] * d
 
-    def _roots(self, xp, a: int, b: int, d, dtype):
-        ca, cb = self._curve(a, d), self._curve(b, d)
+    def _roots(self, xp, a: int, b: int, d, dtype, edges):
+        ca, cb = self._curve(a, d, edges), self._curve(b, d, edges)
         if ca[0] == "line" and cb[0] == "line":
             # Miter point from the nominal vertex: p + d (n1 + n2) / (1 + n1 . n2).
             n1, n2 = ca[1], cb[1]
@@ -437,17 +434,17 @@ class Outline(eqx.Module):
         """Offset start vertices (E, 2) and arc radii (E,) for offset d."""
         v = self.vertices.values
         points, radii = [], []
-        for e, (kind, choice) in enumerate(self._junctions()):
-            prev = self._edges()[e][3]
+        edges = self._edges()
+        for e, (kind, choice) in enumerate(self._junctions(edges)):
+            prev, _ = edges[e]
             p = v[e]
             if kind == "tangent":
                 point = _c(xp, p, dtype) + d * _c(
-                    xp, _right_normal(self._tangent(e, p)), dtype
+                    xp, _right_normal(self._tangent(e, p, edges)), dtype
                 )
-            elif kind == "miter":
-                point = self._roots(xp, prev, e, d, dtype)[0]
             else:
-                point = self._roots(xp, prev, e, d, dtype)[choice]
+                roots = self._roots(xp, prev, e, d, dtype, edges)
+                point = roots[0 if kind == "miter" else choice]
             points.append(point)
             radii.append(
                 self._radius(e) + self.kinds[e] * d if self.kinds[e] else d * 0

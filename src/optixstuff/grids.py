@@ -1029,7 +1029,6 @@ def _band_limited_matrix(n_source, positions, width, pad_factor, dtype, integrat
     """
     xp = jnp if holds_tracer((positions, width)) else np
     positions = xp.asarray(positions)
-    samples = np.arange(n_source, dtype=dtype)
     n_padded = math.ceil(pad_factor * n_source)
     frequencies = np.fft.fftfreq(n_padded).astype(dtype)
     phase_step = dtype.type(two_pi)
@@ -1045,8 +1044,9 @@ def _band_limited_matrix(n_source, positions, width, pad_factor, dtype, integrat
         positions = xp.clip(positions, low, high).astype(dtype)
     evaluate = xp.exp(1j * (phase_step * positions[:, None] * frequencies))
     evaluate = evaluate * weights
-    analyze = np.exp(-1j * (phase_step * frequencies[:, None] * samples))
-    return (evaluate @ analyze) / n_padded
+    # At integer source indices the signed frequencies wrap exactly as in a DFT.
+    transformed = xp.fft.fft(evaluate, axis=-1)
+    return (transformed[:, :n_source] / n_padded).astype(evaluate.dtype)
 
 
 def _box_antiderivative(t, xp):

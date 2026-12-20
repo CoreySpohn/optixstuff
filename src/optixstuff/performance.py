@@ -991,24 +991,6 @@ def _rule_samples(rule, psf, source_position, oversample=CORE_OVERSAMPLE):
     return fine, weights, sy, sx, oversample
 
 
-def _rule_weights(rule, psf, source_position, oversample):
-    """Aggregate the common subpixel coverage to native fractional pixel weights.
-
-    Runs inside the performance-curves host build, which supplies float64.
-    """
-    _require_host_photometry(psf, source_position)
-    _, weights, sy, sx, factor = _rule_samples(rule, psf, source_position, oversample)
-    ny, nx = weights.shape[0] // factor, weights.shape[1] // factor
-    # A fully covered subpixel has unit area in subpixel coordinates.
-    # The collected area per native cell gives its fractional coverage.
-    subpixels = PixelGrid.regular(weights.shape, 1, "pixel")
-    pixels = PixelGrid.regular((ny, nx), factor, "pixel")
-    coverage = Image(weights, subpixels, (), Measure.integral(), "aperture_area")
-    collected = integrate_footprints(coverage, footprint_overlap(subpixels, pixels))
-    native = collected.density("grid").data
-    return jax.lax.dynamic_update_slice(jnp.zeros(psf.grid.shape), native, (sy, sx))
-
-
 def _host_source_pixel(grid, source_position):
     """Nominal source (row, column) on the host in binary64, as ``unit_to_pixel``."""
     (a, b), (c, d) = grid.basis
@@ -1165,14 +1147,20 @@ def _aperture_weights_on(rule, data, grid, nominal, oversample):
     return _native_coverage(circle, oversample, grid.shape, sy, sx, dtype)
 
 
-def _stellar_samples(data, sg, planet_grid, sy, sx, shape, factor):
-    """Band-limited stellar per-pixel fractions in the planet's pixel units."""
-    dtype = jnp.result_type(data, 1.0)
-    data = jnp.asarray(data, dtype=dtype)
+def _stellar_planes(data, sg, planet_grid, factor):
+    """Prepare stellar planes once, keeping native pixels for direct slices."""
+    if sg == planet_grid and factor == 1:
+        return data
+    return jnp.fft.fft2(data, axes=(-2, -1))
+
+
+def _stellar_samples(plane, sg, planet_grid, sy, sx, shape, factor):
+    """Read one prepared stellar plane in the planet's pixel units."""
+    if sg == planet_grid and factor == 1:
+        return jax.lax.dynamic_slice(plane, (sy, sx), shape)
+    spectrum = plane
+    dtype = jnp.finfo(spectrum.dtype).dtype
     if sg == planet_grid:
-        if factor == 1:
-            return jax.lax.dynamic_slice(data, (sy, sx), shape)
-        spectrum = jnp.fft.fft2(data)
         by = _band_limited_samples(spectrum, sy, shape[0] // factor, factor)
         bx = _band_limited_samples(spectrum.T, sx, shape[1] // factor, factor)
         return jnp.real(by @ spectrum @ bx.T)
@@ -1202,7 +1190,6 @@ def _stellar_samples(data, sg, planet_grid, sy, sx, shape, factor):
         )
         * ratio
     )
-    spectrum = jnp.fft.fft2(data)
     fy = jnp.fft.fftfreq(sg.shape[0], dtype=dtype)
     fx = jnp.fft.fftfreq(sg.shape[1], dtype=dtype)
     by = jnp.exp(2j * jnp.pi * rows[:, None] * fy) / sg.shape[0]
@@ -1688,14 +1675,13 @@ def _diameter_spline_basis(diameters):
 
 
 @jax.jit
-def _combine_diameter_rows(rows, knots, query, d, anchor, residual, basis):
+def _combine_diameter_rows(per_row, knots, query, d, anchor, residual, basis):
     """Interpolate per-diameter profile reads to the query diameter, one program.
 
-    ``rows`` holds the profile of each tabulated diameter read at the
-    separations, ``knots`` and ``query`` are the diameter axis and the query
+    ``per_row`` holds the profile reads with diameter last.
+    ``knots`` and ``query`` are the diameter axis and the query
     diameter, and ``d`` is the query broadcast with the separations.
     """
-    per_row = jnp.stack(rows, axis=-1)
     n_rows = per_row.shape[-1]
     query = jnp.broadcast_to(query, d.shape)
     k = jnp.clip(jnp.searchsorted(knots, query, side="right") - 1, 0, n_rows - 1)
@@ -1999,11 +1985,18 @@ class PerformanceCurves(eqx.Module):
             if a.shape != shape or not np.all(np.isfinite(a)):
                 raise ValueError(f"{name} must be finite and have shape {shape}")
             tables[name] = a
-            fits[name] = (
-                tuple(_profile_fit(x, row, self.interpolation[name]) for row in a)
-                if by_diameter
-                else _profile_fit(x, a, self.interpolation[name])
-            )
+            space = self.interpolation[name]
+            if not by_diameter:
+                fits[name] = _profile_fit(x, a, space)
+            else:
+                row_fits = tuple(_profile_fit(x, row, space) for row in a)
+                # Stack coefficients and tails separately. Constant profiles
+                # have no fit leaves, so their mapped fit remains None.
+                fits[name] = (
+                    row_fits
+                    if n_diameters == 1
+                    else jax.tree.map(lambda *parts: np.stack(parts), *row_fits)
+                )
         basis = (
             None
             if diameters is None or n_diameters == 1
@@ -2062,11 +2055,11 @@ class PerformanceCurves(eqx.Module):
         diameters = self.stellar_diameters_lod
         n_rows = rows.shape[0]
 
-        def profile(k, q):
+        def profile(row, fit, q):
             return _evaluate_profile(
                 self.separation_lod.values,
-                rows[k],
-                fits[k],
+                row,
+                fit,
                 self.interpolation[name],
                 q,
                 exact_knots=False,
@@ -2074,7 +2067,7 @@ class PerformanceCurves(eqx.Module):
 
         if stellar_diameter_lod is None or diameters is None:
             if n_rows == 1:
-                return profile(0, like(separation_lod, rows))
+                return profile(rows[0], fits[0], like(separation_lod, rows))
             raise ValueError(
                 f"{name} of a record tabulated over diameter needs stellar_diameter_lod"
             )
@@ -2084,7 +2077,7 @@ class PerformanceCurves(eqx.Module):
         if n_rows == 1:
             return _require(
                 distance - _SINGLE_DIAMETER_ATOL <= _SINGLE_DIAMETER_RTOL * knots[0],
-                profile(0, like(separation_lod, rows)),
+                profile(rows[0], fits[0], like(separation_lod, rows)),
                 "this record holds one profile, at one stellar diameter; a star "
                 "of a different diameter needs a record tabulated over diameter",
             )
@@ -2099,8 +2092,9 @@ class PerformanceCurves(eqx.Module):
         anchor, residual, *_ = host_knot_coordinates(
             diameters.values, np.dtype(d.dtype)
         )
+        per_row = jax.vmap(profile, in_axes=(0, 0, None), out_axes=-1)(rows, fits, q)
         return _combine_diameter_rows(
-            tuple(profile(k, q) for k in range(n_rows)),
+            per_row,
             knots,
             query,
             d,
@@ -2332,6 +2326,14 @@ def _performance_curves(
             and isinstance(rule, Circular)
             and rule.centre == "source"
         )
+        sg = stellars[0].grid
+        planes = None
+
+        def flux(plane, sy, sx, weights, factor):
+            star = _stellar_samples(plane, sg, grid, sy, sx, weights.shape, factor)
+            return jnp.sum(star * weights) / factor**2
+
+        column_flux = jax.vmap(flux, in_axes=(0, None, None, None, None))
         ring_columns = []
         ring_weights = []
         symmetric = (
@@ -2353,21 +2355,24 @@ def _performance_curves(
                     _circular_ring_weights(grid, separations[column], rule, factor)
                 )
             elif symmetric is None:
-                for row, image in zip(leakage, stellars, strict=True):
-                    star = _stellar_samples(
-                        like(image.data, fine),
-                        image.grid,
+                # Positive-radius circular rings use the full-map read below.
+                # Prepare the stack only when an aperture needs it.
+                if planes is None:
+                    planes = _stellar_planes(
+                        jnp.stack([like(image.data, fine) for image in stellars]),
+                        sg,
                         grid,
-                        sy,
-                        sx,
-                        weights.shape,
                         factor,
                     )
-                    row[column] = float(jnp.sum(star * weights) / factor**2)
+                leakage[:, column] = np.asarray(
+                    column_flux(planes, sy, sx, weights, factor)
+                )
             else:
                 # Native exact-coverage weights on the symmetrized map; the
                 # band-limited samples ripple on its ring edges.
-                native = _rule_weights(rule, psf, position, oversample)
+                native = _native_coverage(
+                    weights, factor, grid.shape, sy, sx, weights.dtype
+                )
                 for row, ring in zip(leakage, symmetric, strict=True):
                     row[column] = float(jnp.sum(native * ring))
         tau, area = np.asarray(tau), np.asarray(area)
@@ -2375,11 +2380,14 @@ def _performance_curves(
             # Sample each original stellar plane once for all angular sums.
             coverage = vstack(ring_weights, format="csr")
             shape = tuple(n * oversample for n in grid.shape)
-            for row, image in zip(leakage, stellars, strict=True):
-                star = _stellar_samples(
-                    like(image.data, fine), image.grid, grid, 0, 0, shape, oversample
+            for k, image in enumerate(stellars):
+                plane = (
+                    planes[k]
+                    if planes is not None
+                    else _stellar_planes(like(image.data, fine), sg, grid, oversample)
                 )
-                row[ring_columns] = coverage @ np.asarray(star).ravel()
+                star = _stellar_samples(plane, sg, grid, 0, 0, shape, oversample)
+                leakage[k, ring_columns] = coverage @ np.asarray(star).ravel()
         density = np.divide(leakage, area, out=np.zeros_like(leakage), where=area > 0)
         if leakage_rule == "azimuthal_ring_mean":
             density = np.stack(
