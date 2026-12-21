@@ -603,15 +603,27 @@ def prepare_rates(
         required.shape != shape or required.dtype != jnp.bool_
     ):
         raise ValueError("input_support must be boolean and match the target shape")
-    dtype = jnp.result_type(
-        *(getattr(rates, name) for name in _COMPONENTS),
-        jnp.float32 if dtype is None else dtype,
+    components = tuple(getattr(rates, name) for name in _COMPONENTS)
+    dtype = jnp.result_type(*components, jnp.float32 if dtype is None else dtype)
+    covered = rates.supported if input_support is not None else None
+    return _prepare_components(
+        components,
+        shape,
+        dtype,
+        required,
+        scored if covered is not None else None,
+        covered,
     )
+
+
+@eqx.filter_jit
+def _prepare_components(values, shape, dtype, required, scored, covered):
+    """Fuse the per-image operations without specializing on band metadata."""
     ndim = len(shape)
     components = []
     precision = jnp.zeros((), dtype=dtype)
-    for name in rates.component_names():
-        value = align_band(like(getattr(rates, name), precision), ndim)
+    for value in values:
+        value = align_band(like(value, precision), ndim)
         value = jnp.broadcast_to(value, shape)
         components.append(
             value
@@ -632,8 +644,8 @@ def prepare_rates(
         active &= required
         # The image likelihood checks coverage at the scored pixels under
         # its declared speckle policy. It cannot see hidden charge inputs.
-        if rates.supported is not None and input_support is not None:
-            covered = align_band(rates.supported, ndim)
+        if covered is not None:
+            covered = align_band(covered, ndim)
             missing = required & ~jnp.broadcast_to(covered, shape)
             if scored is not None:
                 missing &= ~scored
@@ -657,6 +669,12 @@ def finish_status(prepared, law_status, scored, upstream) -> tuple[Array, Array]
         Usable output mask (empty on any failure) and scalar int32 status.
     """
     bits = prepared.status if isinstance(prepared, PreparedRates) else prepared
+    return _finish_status(bits, law_status, scored, upstream)
+
+
+@jax.jit
+def _finish_status(bits, law_status, scored, upstream):
+    """Reduce only the status arrays, independent of rate and moment layouts."""
     failures = jnp.where(scored, bits | law_status, 0).astype(jnp.int32)
     word = jnp.asarray(upstream, jnp.int32) | jnp.bitwise_or.reduce(failures, axis=None)
     return scored & (word == 0), word

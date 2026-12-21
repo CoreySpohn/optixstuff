@@ -44,6 +44,7 @@ from optixstuff.spectral import SpectralResponse
 from optixstuff.zero_point import ZeroPoint
 
 
+@jax.jit
 def _dilate(mask, footprint):
     """Select pixels with a marked neighbour at any forward tap, band by band."""
     # Cross-correlation pulls the output mask back to contributing inputs.
@@ -1199,6 +1200,24 @@ class AbstractFrameDetector(AbstractDetector):
         )
 
 
+@jax.jit
+def _poisson_log_mass(observed, intensity, offset):
+    """Evaluate the translated count lattice and its intensity status together."""
+    count = observed - offset
+    # Subtracting a nonintegral pedestal can lose an ulp at an integer.
+    nearest = jnp.rint(count)
+    on_lattice = (observed == nearest + offset) & (nearest >= 0.0)
+    bad = ~jnp.isfinite(intensity) | (intensity < 0)
+    positive = (intensity > 0) & ~bad
+    safe = jnp.where(positive, intensity, 1.0)
+    count = jnp.where(on_lattice, nearest, 0.0)
+    interior = count * jnp.log(safe) - safe - jsp.gammaln(count + 1.0)
+    boundary = jnp.where(nearest == 0, -jnp.where(bad, 0.0, intensity), -jnp.inf)
+    return jnp.where(
+        on_lattice, jnp.where(positive, interior, boundary), -jnp.inf
+    ), _rate_status(bad)
+
+
 class AbstractPoissonDetector(AbstractFrameDetector):
     """Poisson count law shared by ideal and dark-current detectors.
 
@@ -1230,19 +1249,7 @@ class AbstractPoissonDetector(AbstractFrameDetector):
         """Score the Poisson mass on the lattice translated by the pedestal."""
         intensity, _ = self.mean_and_variance(rates, observation.plan)
         intensity = intensity.astype(observed.dtype)
-        count = observed - offset
-        # Subtracting a nonintegral pedestal can lose an ulp at an integer.
-        nearest = jnp.rint(count)
-        on_lattice = (observed == nearest + offset) & (nearest >= 0.0)
-        bad = ~jnp.isfinite(intensity) | (intensity < 0)
-        positive = (intensity > 0) & ~bad
-        safe = jnp.where(positive, intensity, 1.0)
-        count = jnp.where(on_lattice, nearest, 0.0)
-        interior = count * jnp.log(safe) - safe - jsp.gammaln(count + 1.0)
-        boundary = jnp.where(nearest == 0, -jnp.where(bad, 0.0, intensity), -jnp.inf)
-        return jnp.where(
-            on_lattice, jnp.where(positive, interior, boundary), -jnp.inf
-        ), _rate_status(bad)
+        return _poisson_log_mass(observed, intensity, offset)
 
     def information(self, observation, rates, *, offset=None) -> AbstractInformation:
         """Return Poisson information on rate tangents at a fixed pedestal.
@@ -1296,6 +1303,7 @@ class AbstractPoissonDetector(AbstractFrameDetector):
         return jnp.where(positive, root, 0.0)
 
 
+@partial(jax.jit, static_argnames=("model_variance",))
 def _gaussian_value_and_slopes(observed, mean, variance, model_variance):
     """Evaluate the log density and its local mean and variance derivatives."""
     sigma = jnp.sqrt(variance)
