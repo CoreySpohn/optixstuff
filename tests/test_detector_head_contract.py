@@ -279,7 +279,9 @@ def test_h17_binding_and_variance_quantity():
 
 
 @FLOAT64
-@pytest.mark.parametrize("cls", [ox.GaussianDetector, ox.EMCCDDetector])
+@pytest.mark.parametrize(
+    "cls", [ox.GaussianDetector, ox.EMCCDDetector, ox.PoissonDetector]
+)
 def test_h21_status_vmap_lanes(cls):
     """One bad rate and an upstream status produce isolated zero-gradient walls."""
     detector = (

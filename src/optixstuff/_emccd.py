@@ -15,6 +15,8 @@ from jaxtyping import Array
 
 from optixstuff.detector import (
     AbstractFrameDetector,
+    _deviance,
+    _stirling_error,
     align_band,
     check_electrons,
     moment_rate,
@@ -234,57 +236,6 @@ def count_logs(lam, threshold, sigma, cut, order, accuracy):
         log_miss,
         unresolved | jnp.where(simple, analytic_failed, failed & ~forced_miss),
     )
-
-
-_STIRLING = (
-    1.0 / 12.0,
-    -1.0 / 360.0,
-    1.0 / 1260.0,
-    -1.0 / 1680.0,
-    1.0 / 1188.0,
-)
-
-
-def _stirling_error(n):
-    """Log n! - log(sqrt(2 pi n) (n / e)^n), by series above 15 and exactly below."""
-    small = n <= 15.0
-    safe = jnp.where(small, 15.5, n)
-    inverse = 1.0 / safe
-    square = inverse * inverse
-    series = inverse * sum(
-        coefficient * square**power for power, coefficient in enumerate(_STIRLING)
-    )
-    exact_n = jnp.where(small, n, 1.0)
-    exact = (
-        jsp.gammaln(exact_n + 1.0)
-        - (exact_n + 0.5) * jnp.log(exact_n)
-        + exact_n
-        - 0.5 * np.log(2 * np.pi)
-    )
-    return jnp.where(small, exact, series)
-
-
-def _deviance(x, mean, log_mean):
-    """X log(x / mean) + mean - x, by series where the two are close.
-
-    The far branch takes ``log_mean`` so that a mean far below the count never
-    forms the quotient, whose derivative overflows.
-    """
-    close = jnp.abs(x - mean) < 0.1 * (x + mean)
-    safe_x = jnp.where(close, x, 1.0)
-    safe_mean = jnp.where(close, mean, 1.0)
-    v = (safe_x - safe_mean) / (safe_x + safe_mean)
-    square = v * v
-    series = (safe_x - safe_mean) * v
-    term = 2.0 * safe_x * v
-    for j in range(1, 14):
-        term = term * square
-        series = series + term / (2 * j + 1)
-    far_x = jnp.where(close, 1.0, x)
-    far_mean = jnp.where(close, 1.0, mean)
-    far_log_mean = jnp.where(close, 0.0, log_mean)
-    far = far_x * (jnp.log(far_x) - far_log_mean) + far_mean - far_x
-    return jnp.where(close, series, far)
 
 
 def binomial_log_mass(count, frames, log_p, log_q):

@@ -308,6 +308,33 @@ def test_draw_moments(detector_cls, f2):
     )
 
 
+@pytest.mark.parametrize(
+    ("detector_cls", "cic"),
+    [
+        (ox.IdealDetector, 0.0),
+        (ox.PoissonDetector, 0.0),
+        (ox.Detector, 0.0),
+        (ox.Detector, 1e7),
+    ],
+)
+def test_high_count_draw_moments(detector_cls, cic):
+    """Fails if float32 rejection sampling distorts bright source or CIC draws.
+
+    Isolate each Poisson term. Six standard errors use the Poisson fourth
+    cumulant (equal to the mean) for the unbiased sample variance.
+    """
+    mean = 1e7
+    shape = (200, 200)
+    kwargs = {"clock_induced_charge_e_per_pixel_frame": cic} if cic else {}
+    det = detector_cls(pixel_scale_arcsec=0.01, shape=shape, **kwargs)
+    rates = ox.Rates(BANDS[:1], "electron", planet=jnp.full((1, *shape), mean - cic))
+    sample = det.draw(jax.random.key(0), rates, ox.FramePlan(1.0, 1))
+    draws = np.asarray(sample, dtype=np.float64)
+    n = draws.size
+    assert abs(draws.mean() - mean) < 6 * np.sqrt(mean / n)
+    assert abs(draws.var(ddof=1) - mean) < 6 * np.sqrt(2 * mean**2 / (n - 1) + mean / n)
+
+
 @pytest.mark.parametrize("detector_cls", (ox.IdealDetector, ox.Detector))
 def test_draw_key_contract(detector_cls):
     """Fails for key reuse/nondeterminism or batch-dependent sampling; bitwise."""

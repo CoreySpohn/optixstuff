@@ -3,7 +3,6 @@
 import re
 from dataclasses import replace
 from functools import partial
-from inspect import unwrap
 
 import equinox as eqx
 import jax
@@ -64,8 +63,9 @@ def test_stellar_samples_precision_closed(same_grid):
     assert_precision_closed(samples, jnp.ones(stellar.shape, dtype=jnp.float32))
 
 
-def _deterministic_poisson(key, lam, shape=None):
+def _deterministic_poisson(key, lam, shape=None, *, method):
     """Return integer fixture means while exercising the caller's mean arithmetic."""
+    assert method == "approximate"
     values = lam if shape is None else jnp.broadcast_to(lam, shape)
     return values.astype(jnp.int32)
 
@@ -768,7 +768,7 @@ def _optics_case(entry):
 def test_forward_precision_closed(group, entry, monkeypatch):
     """Trace each forward and compare to float64 at the peak of each leaf.
 
-    Masks and dyadic frame counts agree exactly. The two exact Poisson draws
+    Masks and dyadic frame counts agree exactly. The two coadded Poisson draws
     use the same key and a positive mean of twelve electrons. The closure
     check isolates Poisson, whose trace is tested directly below.
 
@@ -838,7 +838,9 @@ def test_forward_precision_closed(group, entry, monkeypatch):
         detector, key, rates, plan = args
         source_key = jax.random.split(key, 4)[0] if entry == "draw" else key
         # Uniform band illumination supplies an independent mean at each pixel.
-        expected = jax.random.poisson(source_key, jnp.full((1, 2, 2), 12.0))
+        expected = jax.random.poisson(
+            source_key, jnp.full((1, 2, 2), 12.0), method="approximate"
+        )
         assert np.all(np.asarray(expected) > 0)
         np.testing.assert_array_equal(compare(detector, key, rates, plan), expected)
         monkeypatch.setattr(jax.random, "poisson", _deterministic_poisson)
@@ -867,25 +869,18 @@ def test_forward_precision_closed(group, entry, monkeypatch):
         precision_pair(compare, args, bound=bound)
 
 
-@pytest.mark.xfail(
-    jax.__version_info__ < (0, 12, 1),
-    strict=True,
-    raises=_UpstreamPrecisionFailure,
-    reason="JAX exact Poisson traces float64 uniform bounds under x64.",
-)
-def test_exact_poisson_precision_closed():
-    """The exact sampler alone must reproduce the upstream location and dtype."""
-    try:
-        assert_precision_closed(jax.random.poisson, jax.random.key(0), jnp.float32(12))
-    except AssertionError as error:
-        # The helper reports the sampler definition for this nested bound,
-        # which has no individual source location in the JAX trace.
-        source = unwrap(jax.random.poisson).__code__
-        location = f"{source.co_filename}:{source.co_firstlineno}"
-        expected = f"{location}: precision widened to float64"
-        if str(error) == expected:
-            raise _UpstreamPrecisionFailure(str(error)) from error
-        raise
+def test_approximate_poisson_precision_closed():
+    """Fails if the float32 sampler widens even with a 32-bit count output.
+
+    JAX chooses the computation width from both the mean and the output.
+    Request the float32 lane's int32 output explicitly under x64. Inline
+    nested jits so the trace sees the arithmetic after type promotion.
+    JAX passes weak float64 literals to jnp.where and casts them to float32
+    inside it. The draw tests above exercise the compiled sampler.
+    """
+    sample = partial(jax.random.poisson, method="approximate", dtype=jnp.int32)
+    with jax.disable_jit():
+        assert_precision_closed(sample, jax.random.key(0), jnp.float32(12))
 
 
 def test_noisy_draw_after_poisson(monkeypatch):

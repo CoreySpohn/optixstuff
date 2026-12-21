@@ -3,6 +3,7 @@
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import mpmath as mp
 import numpy as np
 import pytest
 from hwoutils.leaves import canonical
@@ -14,6 +15,7 @@ from test_detector_head_support import bound, make_detector, rates, stack_observ
 from test_error_budget_registry import register
 
 import optixstuff as ox
+from optixstuff.detector import _poisson_log_mass
 from optixstuff.spectral import Band
 
 BANDS = (Band(450, 500),)
@@ -84,6 +86,55 @@ def test_poisson_form_matches_scipy():
     np.testing.assert_allclose(
         det.log_prob(bound(det, observed, PLAN), rates), expected, rtol=1e-12
     )
+
+
+def test_poisson_mass_and_derivatives(precision):
+    """Fails if cancellation loses the mass or its slope near a bright mode.
+
+    Use the actual lane's representable inputs for a 50-digit reference.
+    Include both sides of the Stirling cutoff, the zero-count boundary,
+    tails and one representable step off the mode. Allow 32 rounding steps
+    for the mass and 8 for the score and curvature.
+    """
+    modes = np.array(
+        [1, 2, 7, 15, 16, 50, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8], dtype=precision
+    )
+    count = np.concatenate(([0, 0, 0, 1, 16, 80], np.tile(modes, 4)), dtype=precision)
+    mean = np.concatenate(
+        (
+            [0, 0.25, 1e8, 0.01, 5, 200],
+            modes,
+            np.nextafter(modes, np.inf),
+            modes + np.sqrt(modes),
+            modes - 0.5 * np.sqrt(modes),
+        ),
+        dtype=precision,
+    )
+    with mp.workdps(50):
+        expected = [
+            float(int(k) * mp.log(float(mu)) - float(mu) - mp.loggamma(int(k) + 1))
+            if k
+            else -float(mu)
+            for k, mu in zip(count, mean, strict=True)
+        ]
+    k, mu = count.astype(float), mean.astype(float)
+    safe = np.where(mu == 0, 1.0, mu)
+    score = (k - safe) / safe
+    curvature = -k / safe**2
+
+    def mass(rate, observed):
+        return _poisson_log_mass(observed, rate, 0.0)[0]
+
+    actual = jax.vmap(mass)(mean, count)
+    assert actual.dtype == precision
+    np.testing.assert_array_max_ulp(
+        actual, np.array(expected, dtype=precision), maxulp=32
+    )
+    for diff in (jax.jacfwd, jax.grad):
+        first = jax.vmap(diff(mass))(mean, count)
+        second = jax.vmap(diff(diff(mass)))(mean, count)
+        np.testing.assert_array_max_ulp(first, score.astype(precision), maxulp=8)
+        np.testing.assert_array_max_ulp(second, curvature.astype(precision), maxulp=8)
 
 
 @pytest.mark.float64_only(reason="float64 likelihood reference")

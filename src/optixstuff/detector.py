@@ -3,7 +3,7 @@
 import abc
 from dataclasses import replace
 from functools import partial
-from math import isfinite
+from math import isfinite, log
 from typing import ClassVar, Literal, final
 
 import equinox as eqx
@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 import jax.scipy.special as jsp
 import numpy as np
+from hwoutils.constants import two_pi
 from hwoutils.leaves import as_float_leaf, is_concrete, require_range
 from hwoutils.precision import float_dtype, require_float64
 from jax.typing import ArrayLike
@@ -946,8 +947,11 @@ def coadded_draw(
     )
     key_source, key_cic, key_gain, key_read = jax.random.split(key, 4)
     source_mean = (rate + dark) * live_time
-    source = jax.random.poisson(key_source, source_mean)
-    cic_counts = jax.random.poisson(key_cic, cic * frames, shape=source.shape)
+    # JAX's default float32 rejection test distorts variance at high counts.
+    source = jax.random.poisson(key_source, source_mean, method="approximate")
+    cic_counts = jax.random.poisson(
+        key_cic, cic * frames, shape=source.shape, method="approximate"
+    )
     counts = (source + cic_counts).astype(source_mean.dtype)
 
     def amplified(counts):
@@ -1200,6 +1204,58 @@ class AbstractFrameDetector(AbstractDetector):
         )
 
 
+_LOG_TWO_PI = log(two_pi)
+_STIRLING = (
+    1.0 / 12.0,
+    -1.0 / 360.0,
+    1.0 / 1260.0,
+    -1.0 / 1680.0,
+    1.0 / 1188.0,
+)
+
+
+def _stirling_error(n):
+    """Log n! - log(sqrt(2 pi n) (n / e)^n), by series above 15 and exactly below."""
+    small = n <= 15.0
+    safe = jnp.where(small, 15.5, n)
+    inverse = 1.0 / safe
+    square = inverse * inverse
+    series = inverse * sum(
+        coefficient * square**power for power, coefficient in enumerate(_STIRLING)
+    )
+    exact_n = jnp.where(small, n, 1.0)
+    exact = (
+        jsp.gammaln(exact_n + 1.0)
+        - (exact_n + 0.5) * jnp.log(exact_n)
+        + exact_n
+        - 0.5 * _LOG_TWO_PI
+    )
+    return jnp.where(small, exact, series)
+
+
+def _deviance(x, mean, log_mean):
+    """X log(x / mean) + mean - x, by series where the two are close.
+
+    The far branch takes ``log_mean`` so that a mean far below the count never
+    forms the quotient, whose derivative overflows.
+    """
+    close = jnp.abs(x - mean) < 0.1 * (x + mean)
+    safe_x = jnp.where(close, x, 1.0)
+    safe_mean = jnp.where(close, mean, 1.0)
+    v = (safe_x - safe_mean) / (safe_x + safe_mean)
+    square = v * v
+    series = (safe_x - safe_mean) * v
+    term = 2.0 * safe_x * v
+    for j in range(1, 14):
+        term = term * square
+        series = series + term / (2 * j + 1)
+    far_x = jnp.where(close, 1.0, x)
+    far_mean = jnp.where(close, 1.0, mean)
+    far_log_mean = jnp.where(close, 0.0, log_mean)
+    far = far_x * (jnp.log(far_x) - far_log_mean) + far_mean - far_x
+    return jnp.where(close, series, far)
+
+
 @jax.jit
 def _poisson_log_mass(observed, intensity, offset):
     """Evaluate the translated count lattice and its intensity status together."""
@@ -1210,8 +1266,17 @@ def _poisson_log_mass(observed, intensity, offset):
     bad = ~jnp.isfinite(intensity) | (intensity < 0)
     positive = (intensity > 0) & ~bad
     safe = jnp.where(positive, intensity, 1.0)
-    count = jnp.where(on_lattice, nearest, 0.0)
-    interior = count * jnp.log(safe) - safe - jsp.gammaln(count + 1.0)
+    # Loader (2000) avoids subtracting terms of order count * log(count).
+    # Keep both logarithms benign in the unused zero-count branch under AD.
+    nonzero = on_lattice & (nearest > 0)
+    count = jnp.where(nonzero, nearest, 1.0)
+    mean = jnp.where(nonzero, safe, 1.0)
+    saddle = (
+        -_deviance(count, mean, jnp.log(mean))
+        - 0.5 * (_LOG_TWO_PI + jnp.log(count))
+        - _stirling_error(count)
+    )
+    interior = jnp.where(nonzero, saddle, -safe)
     boundary = jnp.where(nearest == 0, -jnp.where(bad, 0.0, intensity), -jnp.inf)
     return jnp.where(
         on_lattice, jnp.where(positive, interior, boundary), -jnp.inf
@@ -1584,7 +1649,8 @@ class IdealDetector(AbstractPoissonDetector):
             raise ValueError("variance is supplied by this detector's model")
         rate = per_pixel_rate(self._pixel_rates(rates))
         live_time, _ = plan._for_bands(rates.bands, rate.ndim, rate)
-        return offset_mean(jax.random.poisson(key, rate * live_time), offset)
+        counts = jax.random.poisson(key, rate * live_time, method="approximate")
+        return offset_mean(counts, offset)
 
     def __repr__(self) -> str:
         """Summarize detector geometry and ideal yield.
@@ -1717,7 +1783,7 @@ class PoissonDetector(AbstractPoissonDetector):
         mean, _ = self.mean_and_variance(
             self._draw_rates(rates), plan, variance=variance
         )
-        return offset_mean(jax.random.poisson(key, mean), offset)
+        return offset_mean(jax.random.poisson(key, mean, method="approximate"), offset)
 
 
 @final
