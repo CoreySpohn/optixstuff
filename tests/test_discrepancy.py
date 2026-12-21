@@ -174,10 +174,9 @@ def test_pixel_correction_and_shot_noise(precision, kind):
         ):
             assert np.asarray(actual).tobytes() == np.asarray(original).tobytes()
         np.testing.assert_array_equal(result.total(), rates.total())
-        _assert_ulps(selected.detector_offset(), [[0, 0.5, -0.25]], precision)
         plan = ox.FramePlan(1.0, 1)
         mean, variance = selected.detector.mean_and_variance(
-            result, plan, offset=selected.detector_offset()
+            result, plan, offset=_array([[0, 0.5, -0.25]], precision)
         )
         _assert_ulps(
             mean, rates.total() + _array([[[0, 0.5, -0.25]]], precision), precision
@@ -189,7 +188,6 @@ def test_pixel_correction_and_shot_noise(precision, kind):
     for name in rates.component_names():
         _assert_ulps(getattr(result, name), getattr(rates, name) * gain, precision)
     _assert_ulps(result.total(), rates.total() * gain, precision)
-    assert selected.detector_offset() is None
     assert result.status == (ox.INFEASIBLE_RATE if kind == "infeasible" else 0)
     if kind == "response":
         plan = ox.FramePlan(1.0, 1)
@@ -206,32 +204,11 @@ def test_pixel_correction_and_shot_noise(precision, kind):
     )
 
 
-def test_detector_offset_scales_with_live_time(precision):
-    """Fails if detector offsets omit exposure scaling or mix band times.
-
-    Allow one ULP for scaling and two ULPs for scaling and adding to the mean.
-    """
-    selected = _selected(_record(precision, kind="offset"), head=ox.GaussianDetector)
-    rate = selected.detector_offset()
-    offset = selected.detector_offset(live_time_s=100.0)
-    _assert_ulps(offset, 100.0 * rate, precision, n=1)
-
-    band_offset = selected.detector_offset(live_time_s=_array([10.0, 100.0], precision))
-    _assert_ulps(band_offset, jnp.stack([10.0 * rate, 100.0 * rate]), precision, n=1)
-    assert _selected().detector_offset(live_time_s=100.0) is None
-
-    result = selected.detector_frame(_rates(precision))
-    plan = ox.FramePlan(10.0, 10)
-    mean, _ = selected.detector.mean_and_variance(result, plan)
-    offset_mean, _ = selected.detector.mean_and_variance(result, plan, offset=offset)
-    _assert_ulps(offset_mean, mean + 100.0 * rate, precision, n=2)
-
-
 @vv.case("detector-readout", "code-verification")
 def test_stacked_pixel_corrections(precision):
     """Fails for overwritten maps, ignored coefficients, or incorrect placement.
 
-    The two responses multiply and the two offsets add on their overlap.
+    The responses multiply on their overlap. Offsets leave gain unchanged.
     The expected dyadic values require no rounding allowance.
 
     Args:
@@ -251,7 +228,6 @@ def test_stacked_pixel_corrections(precision):
             *records, offset, other_offset, field, head=ox.GaussianDetector
         )
         _assert_ulps(view.detector_frame(rates).planet, expected, precision, n=0)
-        _assert_ulps(view.detector_offset(), [[0.25, 1.5, -0.25]], precision, n=0)
         plain = _selected(head=ox.GaussianDetector).image_reads()
         assert view.image_reads() == (*plain, f"{view.owner_path()}.discrepancies")
         pixels_only = _selected(
@@ -1150,8 +1126,8 @@ def test_index_basis_matches_dense_detector_route(precision, kind):
     ):
         assert np.asarray(expected).tobytes() == np.asarray(actual).tobytes()
     if kind == "offset":
-        offset = np.asarray(indexed_view.detector_offset())
-        assert offset.tobytes() == np.asarray(dense_view.detector_offset()).tobytes()
+        offset = np.asarray(indexed.map)
+        assert offset.tobytes() == np.asarray(dense.map).tobytes()
         assert (offset[0, 0], offset[1, 1], offset[1, 2]) == (0, 0.0625, -0.03125)
         np.testing.assert_array_equal(indexed_frame.planet, rates.planet)
     else:
@@ -1260,26 +1236,17 @@ def test_index_basis_map_stays_sparse_until_scatter(precision, monkeypatch):
     "head",
     [ox.IdealDetector, ox.PoissonDetector, ox.EMCCDDetector, ox.GaussianDetector],
 )
-@pytest.mark.parametrize("route", ["detector_frame", "detector_offset"])
-def test_offset_requires_continuous_law(precision, head, route):
-    """Fails if either route accepts count offsets or refuses Gaussian offsets.
-
-    Args:
-        precision: Active floating-point dtype.
-        head: Detector class used by the selected instrument.
-        route: Selected instrument method to exercise.
-    """
+def test_offset_requires_continuous_law(precision, head):
+    """Only continuous laws accept a calibration domain for an offset."""
     selected = _selected(_record(precision, kind="offset"), head=head)
     rates = _rates(precision)
-    run = getattr(selected, route)
-    args = (rates,) if route == "detector_frame" else ()
     if head is not ox.GaussianDetector:
         with pytest.raises(ValueError, match=rf"offset.*{head.__name__}"):
-            run(*args)
-    elif route == "detector_frame":
-        np.testing.assert_array_equal(run(*args).planet, rates.planet)
+            selected.detector_frame(rates)
     else:
-        np.testing.assert_array_equal(run(), [[0, 0.5, -0.25]])
+        np.testing.assert_array_equal(
+            selected.detector_frame(rates).planet, rates.planet
+        )
 
 
 @vv.case("detector-readout", "code-verification")
@@ -1329,7 +1296,6 @@ def test_response_allows_count_law(precision, head):
     np.testing.assert_array_equal(
         view.detector_frame(_rates(precision)).planet, [[[1, 3, 3]]]
     )
-    assert view.detector_offset() is None
 
 
 @vv.case("detector-readout", "code-verification")
@@ -1674,12 +1640,8 @@ def test_hierarchical_records_cannot_be_installed(precision):
     )
     object.__setattr__(installed, "discrepancies", (record,))
     bypass = ox.Observatory(make_telescope(), (installed,)).select(CONFIGURATION)
-    for call in (
-        lambda: bypass.detector_frame(_rates(precision)),
-        lambda: bypass.detector_offset(),
-    ):
-        with pytest.raises(NotImplementedError, match="hierarchical"):
-            call()
+    with pytest.raises(NotImplementedError, match="hierarchical"):
+        bypass.detector_frame(_rates(precision))
 
 
 @vv.case("detector-readout", "code-verification")
@@ -1952,8 +1914,7 @@ def test_domain_wall_through_the_detector_score(precision, kind):
     def score(x):
         conditions = {AXIS: x}
         frame = selected.detector_frame(rates, conditions=conditions)
-        offset = selected.detector_offset(conditions=conditions)
-        return selected.detector.log_prob(observation, frame, offset=offset)
+        return selected.detector.log_prob(observation, frame)
 
     samples = _array([0.5, 1.0, 1.125, 1.25], precision)
     values = np.asarray(jax.jit(jax.vmap(score))(samples))

@@ -18,6 +18,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.interpolation import host_knot_coordinates, interp_linear
+from hwoutils.kernels import not_a_knot_operator
 from hwoutils.leaves import (
     HostGrid,
     as_float_leaf,
@@ -28,7 +29,7 @@ from hwoutils.leaves import (
 from hwoutils.map_coordinates import map_coordinates
 from hwoutils.numerics import COARSEST
 from hwoutils.precision import host_build, like, precision_of
-from scipy.interpolate import CubicSpline, PchipInterpolator
+from scipy.interpolate import PchipInterpolator
 from scipy.optimize import root_scalar
 from scipy.sparse import csr_array, vstack
 
@@ -1318,65 +1319,93 @@ def _frame_scale(native, frame):
 
 
 class SampledProfile(eqx.Module):
-    """One radial quantity with shape-preserving interpolation in linear or log space.
+    """One radial quantity on a finite angular grid.
 
-    Separations are in the supplied lambda/D frame. The data span the first to the
-    last sample (:meth:`supported`); ``evaluate`` continues the two end segments
-    linearly in the interpolation space beyond them, an interpolant and not data,
-    so gate on :meth:`supported` before treating a read as a measurement. A single
-    sample is constant. Sample values can depend on a traced parameter such as
-    stellar diameter.
-
-    The separation axis is a static float64 host grid; the values and the fit
-    are working-precision leaves. Concrete values are fitted in float64 and
-    cast once to the values' precision; traced values are fitted in the trace.
+    A lambda/D profile uses a shape-preserving cubic fit with end secants
+    in linear or logarithmic space. An arcsecond table uses straight lines
+    between samples and holds its endpoints for reporting. Use ``read`` for
+    a value and its measurement support together.
 
     Attributes:
-        separation_lod: Increasing sample separations in lambda/D, a static
-            float64 ``HostGrid``.
-        values: Sample values, one per separation, in ``quantity`` units.
-        quantity: Name of the sampled quantity.
-        frame: Frame defining lambda/D.
-        interpolation: ``"linear"`` or ``"log"`` interpolation space.
+        separation_lod: Increasing sample separations in lambda/D, if used.
+        separation_arcsec: Increasing angular separations in arcseconds, if used.
+        values: Measured samples, one per retained knot.
+        quantity: Name of the measured quantity.
+        unit: Unit of the ordinate.
+        frame: Frame defining lambda/D, absent for arcseconds.
+        interpolation: Cubic ordinate space ("linear", "log") or "piecewise_linear".
     """
 
-    separation_lod: HostGrid = eqx.field(static=True)
+    separation_lod: HostGrid | None = eqx.field(static=True)
+    separation_arcsec: HostGrid | None = eqx.field(static=True)
     values: jax.Array
     quantity: str = eqx.field(static=True)
-    frame: Frame = eqx.field(static=True)
+    unit: str = eqx.field(static=True)
+    frame: Frame | None = eqx.field(static=True)
     interpolation: str = eqx.field(static=True)
     _fit: tuple | None
 
     def __init__(
-        self, separation_lod, values, *, quantity, frame, interpolation, _fit=None
+        self,
+        separation_lod=None,
+        values=None,
+        *,
+        quantity,
+        frame=None,
+        interpolation,
+        separation_arcsec=None,
+        unit="dimensionless",
+        count=None,
+        _fit=None,
     ):
-        """Fit the supplied samples in their declared quantity and frame.
+        """Fit the measured prefix, dropping padding before interpolation.
 
         Args:
-            separation_lod: Increasing sample separations in lambda/D, concrete.
-            values: Sample values, one per separation.
-            quantity: Name of the sampled quantity.
-            frame: Frame defining lambda/D.
-            interpolation: ``"linear"`` or ``"log"`` interpolation space.
-            _fit: Precomputed fit carried through ``dataclasses.replace``; leave None.
-
-        Raises:
-            TypeError: If the separation axis is traced.
-            ValueError: If the axis or the values are malformed.
+            separation_lod: Concrete lambda/D sample axis.
+            values: One sample per knot, including any padding.
+            quantity: Name of the measured quantity.
+            frame: Frame for a lambda/D axis.
+            interpolation: "linear" or "log" for cubic fits, or
+                "piecewise_linear" for angular response tables.
+            separation_arcsec: Arcsecond axis in place of separation_lod.
+            unit: Unit of the ordinate.
+            count: Number of real knots, default the full axis length.
+            _fit: Fit carried through dataclasses.replace. Refit on construction.
         """
-        if interpolation not in ("linear", "log"):
-            raise ValueError("interpolation must be 'linear' or 'log'")
+        angular = separation_arcsec is not None
+        if (separation_lod is None) != angular or (frame is None) != angular:
+            raise ValueError(
+                "supply separation_lod with a frame or separation_arcsec alone"
+            )
+        if angular and interpolation != "piecewise_linear":
+            raise ValueError("arcsecond tables require piecewise_linear interpolation")
+        if interpolation not in ("linear", "log", "piecewise_linear"):
+            raise ValueError("unknown profile interpolation")
+        axis = separation_arcsec if angular else separation_lod
+        if count is not None:
+            if (
+                isinstance(count, bool)
+                or not isinstance(count, (int, np.integer))
+                or not 0 < count <= len(axis)
+            ):
+                raise ValueError("count must select a nonempty finite prefix")
+            if len(values) != len(axis):
+                raise ValueError("padded values must match the separation axis")
+            axis, values = axis[:count], values[:count]
+        axis = _separation_axis(axis)
         self.quantity, self.frame, self.interpolation = quantity, frame, interpolation
-        self.separation_lod = _separation_axis(separation_lod)
+        self.unit = unit
+        self.separation_lod = None if angular else axis
+        self.separation_arcsec = axis if angular else None
         leaf = as_float_leaf(values)
-        if leaf.shape != self.separation_lod.shape:
-            raise ValueError(f"{quantity} must have shape {self.separation_lod.shape}")
-        host = None if is_traced(leaf) else np.asarray(values, dtype=np.float64)
+        if leaf.shape != axis.shape:
+            raise ValueError(f"{quantity} must have shape {axis.shape}")
         self.values = leaf
-        # dataclasses.replace passes the previous fit; refit the current samples.
-        self._fit = _profile_fit_leaves(
-            self.separation_lod.values, host, leaf, interpolation
-        )
+        if interpolation == "piecewise_linear":
+            self._fit = None
+        else:
+            host = None if is_traced(leaf) else np.asarray(values, dtype=np.float64)
+            self._fit = _profile_fit_leaves(axis.values, host, leaf, interpolation)
 
     @classmethod
     def from_uniform_sky(cls, sky, *, frame=None):
@@ -1406,16 +1435,83 @@ class SampledProfile(eqx.Module):
             interpolation="linear",
         )
 
+    def read(self, separation):
+        """Read the measured profile and flag available samples.
+
+        Args:
+            separation: Query radii in the profile's declared angular unit.
+
+        Returns:
+            Values and boolean support with the query shape. Linear tables
+            require only the neighbours with nonzero weight. Exterior reads
+            return a reporting value with false support.
+        """
+        if self.interpolation == "piecewise_linear":
+            return self._linear_read(separation)
+        value = self.evaluate(separation)
+        return value, self.supported(separation) & jnp.isfinite(value)
+
+    @staticmethod
+    def read_modes(profiles, separation_arcsec):
+        """Read a common angular response across modes with different grids.
+
+        Args:
+            profiles: Nonempty sequence of arcsecond profiles in mode order,
+                measuring the same quantity in the same unit.
+            separation_arcsec: Scalar or array of common radii in arcseconds.
+
+        Returns:
+            Values and support with mode before the query axes.
+        """
+        if not profiles:
+            raise ValueError("at least one mode is required")
+        first = profiles[0]
+        if any(
+            p.separation_arcsec is None
+            or p.quantity != first.quantity
+            or p.unit != first.unit
+            for p in profiles
+        ):
+            raise ValueError("modes must share an angular quantity and unit")
+        values, masks = zip(*(p.read(separation_arcsec) for p in profiles), strict=True)
+        return jnp.stack(values), jnp.stack(masks)
+
+    def _linear_read(self, separation):
+        """Return held values and support without multiplying a NaN by zero."""
+        axis = self.separation_arcsec if self.frame is None else self.separation_lod
+        finite = jnp.isfinite(self.values)
+        # A missing endpoint contributes zero exactly at the opposite knot.
+        table = jnp.stack(
+            (jnp.where(finite, self.values, 0), (~finite).astype(self.values.dtype)),
+            axis=-1,
+        )
+        result = interp_linear(separation, axis, table, axis=0, tail="clamp")
+        # Arcsecond tables have a hard measured boundary. The lambda/D
+        # profile retains its existing float32 coordinate convention.
+        if self.frame is None:
+            if isinstance(separation, jax.Array):
+                query = like(separation, self.values)
+                _, _, lower, upper, _ = host_knot_coordinates(axis.values, query.dtype)
+                inside = (query >= lower[0]) & (query <= upper)
+            else:
+                query = np.asarray(separation)
+                inside = (query >= axis.values[0]) & (query <= axis.values[-1])
+        else:
+            inside = _within_samples(axis, separation)[1]
+        return result[..., 0], inside & (result[..., 1] == 0)
+
     def evaluate(self, separation_lod):
         """Evaluate on an arbitrary scalar or array of separations in this frame.
 
         Args:
-            separation_lod: Separations in lambda/D, scalar or array.
+            separation_lod: Radii in the declared angular unit, scalar or array.
 
         Returns:
             Interpolated values at the precision of ``values``, shaped like
             ``separation_lod``.
         """
+        if self.interpolation == "piecewise_linear":
+            return self._linear_read(separation_lod)[0]
         return _evaluate_profile(
             self.separation_lod.values,
             self.values,
@@ -1432,11 +1528,13 @@ class SampledProfile(eqx.Module):
         Beyond that span ``evaluate`` only continues the end segments.
 
         Args:
-            separation_lod: Separations in lambda/D, scalar or array.
+            separation_lod: Radii in the declared angular unit, scalar or array.
 
         Returns:
             Boolean array shaped like ``separation_lod``, True inside the samples.
         """
+        if self.interpolation == "piecewise_linear":
+            return self._linear_read(separation_lod)[1]
         return _within_samples(self.separation_lod, separation_lod)[1]
 
 
@@ -1527,7 +1625,9 @@ def _ring_symmetrized_f64(image, grid=None, n_theta=None):
     profile = azimuthal_mean_profile(data, center, jnp.asarray(radii), n_theta)
     rows, cols = jnp.indices(grid.shape)
     stellar_radius = jnp.hypot(rows - grid.center_y, cols - grid.center_x) * ratio
-    symmetric = interp_linear(stellar_radius, jnp.asarray(radii), profile)
+    symmetric = interp_linear(
+        stellar_radius, jnp.asarray(radii), profile, axis=0, tail="clamp"
+    )
     symmetric = jnp.where(stellar_radius <= radii[-1], symmetric, 0.0) * ratio**2
     return replace(image, data=symmetric, grid=grid)
 
@@ -1543,21 +1643,6 @@ def _require(ok, value, message):
     if not np.all(np.asarray(ok)):
         raise ValueError(message)
     return value
-
-
-def _diameter_spline_basis(diameters):
-    """Cubic-spline basis of a diameter axis: coefficients for each unit sample.
-
-    Returns an array of shape ``(K - 1, 4, K)``: the polynomial coefficients,
-    highest power first, of the not-a-knot spline through the ``k``-th unit
-    sample, on each of the ``K - 1`` intervals. A spline is linear in its
-    samples, so the weights of a read at one diameter are these polynomials
-    evaluated there, and a read is a weighted sum of the K samples.
-    """
-    x = np.asarray(diameters, dtype=np.float64)
-    if len(x) == 1:
-        return None
-    return np.ascontiguousarray(CubicSpline(x, np.eye(len(x))).c.transpose(1, 0, 2))
 
 
 @jax.jit
@@ -1886,7 +1971,7 @@ class PerformanceCurves(eqx.Module):
         basis = (
             None
             if diameters is None or n_diameters == 1
-            else _diameter_spline_basis(diameters)
+            else not_a_knot_operator(diameters)
         )
         tables = {name: as_float_leaf(a) for name, a in tables.items()}
         for name, table in tables.items():

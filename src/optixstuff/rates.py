@@ -8,11 +8,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_leaf, is_traced
-from hwoutils.precision import like
+from hwoutils.precision import like, promoted_dtype
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
+from optixstuff._offset import align_band
 from optixstuff.spectral import Band, Quadrature
+from optixstuff.status import INFEASIBLE_RATE
 
 _COMPONENTS = (
     "planet",
@@ -205,15 +207,7 @@ class Rates(eqx.Module):
         refs = components if n_pix is None else (*components, n_pix)
         if self.quadrature is not None:
             refs = (*refs, self.quadrature.weights_nm)
-        dtype = jnp.result_type(
-            *(
-                value
-                for value in refs
-                if value is not None
-                and jnp.issubdtype(jnp.result_type(value), jnp.inexact)
-            ),
-            1.0,
-        )
+        dtype = promoted_dtype(*refs)
         for name, value in zip(_COMPONENTS, components, strict=True):
             setattr(
                 self,
@@ -372,7 +366,8 @@ class Rates(eqx.Module):
         Raises:
             ValueError: If source components have incompatible axes.
         """
-        total, bad, _ = _floored_total(self)
+        prepared = prepare_rates(self)
+        total, bad = prepared.total, prepared.status != 0
         variance = self.variance
         if variance is not None:
             variance, bad_variance = variance.floor()
@@ -558,41 +553,65 @@ def floor_rate(rate: ArrayLike, scale: ArrayLike) -> tuple[Array, Array]:
     return jnp.where(rate < 0, jnp.zeros_like(rate), rate), bad
 
 
-def _floored_total(rates: Rates, valid=None, dtype=None, *, support=None):
-    """Widened total rate floored at zero against its frame peak, with its flags.
+def _rate_status(bad):
+    """Encode an infeasible-rate predicate as int32."""
+    return jnp.where(bad, jnp.int32(INFEASIBLE_RATE), jnp.int32(0))
 
-    The frame peak is the largest sum of absolute components over each
-    band's spatial axes. An empty frame has zero peak. A read without
-    spatial axes is its own frame. Only scored pixels set the peak, even
-    when masked inputs contribute to their neighbours. Nonfinite totals
-    and magnitudes are flagged and replaced by zero in the floored rate.
 
-    Components accumulate at their common floating precision, at least
-    float32. Callers can request a wider sum with ``dtype``.
+class PreparedRates(eqx.Module):
+    """Detector inputs before charge transport, in the units of the rates.
+
+    Attributes:
+        total: Safe nonnegative sum, zero outside input support.
+        raw_total: Unclipped sum for algebraic moments.
+        scale: Peak absolute component sum per band, with singleton spatial axes.
+        active: Required inputs with unit clipping derivative.
+        status: Per-input int32 failure bits before transport.
+    """
+
+    total: Array
+    raw_total: Array
+    scale: Array
+    active: Array
+    status: Array
+
+
+def prepare_rates(
+    rates: Rates, *, scored=None, input_support=None, dtype=None
+) -> PreparedRates:
+    """Sum components and apply the relative floor on required inputs.
 
     Args:
-        rates: Record whose components share the band-integrated axes.
-        valid: Optional boolean image selecting scored pixels.
-        dtype: Minimum floating precision of the sum.
-        support: Required input pixels for a coupled law. Defaults to ``valid``.
+        rates: Source contributions with band first.
+        scored: Boolean output mask defining the target shape, default all.
+        input_support: Boolean required inputs, default the scored pixels.
+            Coupled detectors supply the inverse footprint of the output mask.
+        dtype: Minimum precision of the sum, default float32.
 
     Returns:
-        Floored total, the flag for a rate beyond the floor or not finite, and
-        the unfloored total.
+        Prepared sums and input status. Unused components are masked before
+        summation. Missing model coverage fails a hidden required input.
     """
+    shape = _component_shape(rates)
+    if scored is not None:
+        scored = jnp.asarray(scored)
+        if scored.dtype != jnp.bool_ or scored.shape[:1] != shape[:1]:
+            raise ValueError("scored must be a boolean mask with one entry per band")
+        shape = scored.shape
+    required = scored if input_support is None else jnp.asarray(input_support)
+    if required is not None and (
+        required.shape != shape or required.dtype != jnp.bool_
+    ):
+        raise ValueError("input_support must be boolean and match the target shape")
     dtype = jnp.result_type(
         *(getattr(rates, name) for name in _COMPONENTS),
         jnp.float32 if dtype is None else dtype,
     )
-    shape = _component_shape(rates) if valid is None else valid.shape
-    required = valid if support is None else support
     ndim = len(shape)
     components = []
     precision = jnp.zeros((), dtype=dtype)
     for name in rates.component_names():
-        value = like(getattr(rates, name), precision)
-        if value.ndim == 1 and ndim > 1:
-            value = value.reshape(value.shape + (1,) * (ndim - 1))
+        value = align_band(like(getattr(rates, name), precision), ndim)
         value = jnp.broadcast_to(value, shape)
         components.append(
             value
@@ -603,10 +622,56 @@ def _floored_total(rates: Rates, valid=None, dtype=None, *, support=None):
     magnitude = sum(jnp.abs(component) for component in components)
     finite = jnp.isfinite(total) & jnp.isfinite(magnitude)
     magnitude = jnp.where(finite, magnitude, jnp.zeros_like(magnitude))
-    if support is not None:
-        magnitude = jnp.where(valid, magnitude, 0.0)
     spatial = tuple(range(1, ndim))
     scale = jnp.max(magnitude, axis=spatial, keepdims=True, initial=0)
     safe = jnp.where(finite, total, jnp.zeros_like(total))
-    bad = rate_below_floor(safe, scale) | ~finite
-    return jnp.where(safe < 0, jnp.zeros_like(safe), safe), bad, total
+    clipped, below = floor_rate(safe, scale)
+    bad = below | ~finite
+    active = finite & (safe >= 0)
+    if required is not None:
+        active &= required
+        # The image likelihood checks coverage at the scored pixels under
+        # its declared speckle policy. It cannot see hidden charge inputs.
+        if rates.supported is not None and input_support is not None:
+            covered = align_band(rates.supported, ndim)
+            missing = required & ~jnp.broadcast_to(covered, shape)
+            if scored is not None:
+                missing &= ~scored
+            bad |= missing
+            active &= ~missing
+            clipped = jnp.where(missing, 0.0, clipped)
+    return PreparedRates(clipped, total, scale, active, _rate_status(bad))
+
+
+def finish_status(prepared, law_status, scored, upstream) -> tuple[Array, Array]:
+    """Combine rate and law failures for one scored experiment.
+
+    Args:
+        prepared: PreparedRates for pointwise inputs, or rate bits already
+            transported to output pixels by a coupled detector.
+        law_status: Int32 failure bits at the output pixels.
+        scored: Boolean output mask.
+        upstream: Scalar trial status before detector evaluation.
+
+    Returns:
+        Usable output mask (empty on any failure) and scalar int32 status.
+    """
+    bits = prepared.status if isinstance(prepared, PreparedRates) else prepared
+    failures = jnp.where(scored, bits | law_status, 0).astype(jnp.int32)
+    word = jnp.asarray(upstream, jnp.int32) | jnp.bitwise_or.reduce(failures, axis=None)
+    return scored & (word == 0), word
+
+
+def diagonal_slopes(moments, rate: Array, *, has_aux: bool = False):
+    """Evaluate pointwise moments and their per-input derivatives together.
+
+    Args:
+        moments: Pointwise law. For coupled pixels pass the charge law before
+            transport, since an all-ones tangent sums off-diagonal terms.
+        rate: Input intensity in the units expected by the law.
+        has_aux: Whether the law also returns nondifferentiated diagnostics.
+
+    Returns:
+        Values and slopes, followed by diagnostics when requested.
+    """
+    return jax.jvp(moments, (rate,), (jnp.ones_like(rate),), has_aux=has_aux)

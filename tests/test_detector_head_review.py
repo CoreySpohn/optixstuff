@@ -2,6 +2,7 @@
 
 import inspect
 import math
+import re
 from dataclasses import replace
 
 import equinox as eqx
@@ -289,7 +290,7 @@ def test_every_rates_rebuild_passes_status_through():
     assert int(electrons.status) == 5
     assert int(_spectral(5).integrate().status) == 5
     assert int(electrons.floor()[0].status) == 5
-    assert int(detector._draw_rates(electrons, None).status) == 5
+    assert int(detector._draw_rates(electrons).status) == 5
     obs = bound(detector, [[[1.0]]], plan)
     prepared = detector._scoring_inputs(obs, electrons, None)[0]
     assert int(prepared.status) == 5
@@ -396,7 +397,9 @@ def _rates_returning_functions():
                 if not member.startswith("_") and inspect.isfunction(value):
                     members[f"{name}.{member}"] = value
         for label, function in members.items():
-            if "Rates" in str(inspect.signature(function).return_annotation):
+            if re.search(
+                r"\bRates\b", str(inspect.signature(function).return_annotation)
+            ):
                 found.add(label)
     return found
 

@@ -12,14 +12,20 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from operator import index
-from typing import NamedTuple, Protocol, Self, runtime_checkable
+from typing import Literal, NamedTuple, Protocol, Self, runtime_checkable
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.interpolation import interp_linear
-from hwoutils.leaves import HostGrid, as_float_leaf, is_concrete, is_traced
+from hwoutils.leaves import (
+    HostGrid,
+    as_float_leaf,
+    is_concrete,
+    is_traced,
+    require_range,
+)
 from hwoutils.numerics import COARSEST, same, same_tolerance, ulp
 from hwoutils.precision import host_build
 from numpy.polynomial.legendre import leggauss
@@ -33,6 +39,7 @@ __all__ = [
     "Reduction",
     "Resolution",
     "SpectralBreaks",
+    "SpectralResponse",
     "SpectralRow",
     "SpectralTable",
     "Transmission",
@@ -404,9 +411,62 @@ def trapezoid_weights(x):
     )
 
 
-@jax.tree_util.register_pytree_node_class
-@dataclass(frozen=True, eq=False)
-class Transmission:
+class SpectralResponse(eqx.Module):
+    """A measured power response with a declared wavelength boundary rule.
+
+    Attributes:
+        wavelength_nm: Increasing, positive host knots in nm.
+        values: Dimensionless powers at the knots, one per wavelength.
+        quantity: QE or split fraction in [0, 1], or nonnegative weighted power.
+        outside: Zero outside the measured passband or clamp to the end powers.
+    """
+
+    wavelength_nm: Knots = eqx.field(static=True, converter=as_knots)
+    values: jax.Array = eqx.field(converter=as_float_leaf)
+    quantity: Literal["qe", "split", "weighted"] = eqx.field(static=True)
+    outside: Literal["zero", "clamp"] = eqx.field(static=True)
+
+    def __check_init__(self):
+        """Reject nonphysical powers and unknown interpolation conventions."""
+        if self.quantity not in ("qe", "split", "weighted"):
+            raise ValueError("quantity must be qe, split or weighted")
+        if self.outside not in ("zero", "clamp"):
+            raise ValueError("outside must be zero or clamp")
+        if self.values.shape != (len(self.wavelength_nm),):
+            raise ValueError("response must have one power per wavelength")
+        name = "QE" if self.quantity == "qe" else self.quantity
+        require_range(
+            name, self.values, 0.0, np.inf if self.quantity == "weighted" else 1.0
+        )
+
+    def __call__(self, wavelength_nm):
+        """Interpolate power before any amplitude conversion.
+
+        Args:
+            wavelength_nm: Scalar or array of wavelengths in nm.
+
+        Returns:
+            Dimensionless powers with the query shape.
+        """
+        if self.outside == "zero":
+            # Retain the one-dimensional passband arithmetic at narrow knots.
+            return interp_linear(
+                wavelength_nm, self.wavelength_nm, self.values, left=0, right=0
+            )
+        return interp_linear(
+            wavelength_nm, self.wavelength_nm, self.values, axis=0, tail="clamp"
+        )
+
+    def spectral_breaks_nm(self) -> np.ndarray:
+        """Include both passband edges in a spectral integration rule.
+
+        Returns:
+            Measured knots in nm.
+        """
+        return self.wavelength_nm.nm
+
+
+class Transmission(eqx.Module):
     """Tabulated dimensionless response, linear in wavelength, zero outside.
 
     Construct with concrete, matching 1D arrays of at least two samples:
@@ -425,32 +485,31 @@ class Transmission:
     energy-to-photon weighting or normalization is implicit.
 
     Attributes:
-        wavelength_nm: Strictly increasing wavelengths of the table [nm].
-        transmission: Dimensionless response at those wavelengths.
+        response: Weighted spectral powers with zero exterior transmission.
     """
 
-    wavelength_nm: Knots
-    transmission: jax.Array
+    response: SpectralResponse
 
-    def __post_init__(self):
-        """Store the wavelengths as static knots and validate the response table."""
-        if not isinstance(self.wavelength_nm, Knots):
-            wave = np.asarray(self.wavelength_nm, dtype=float)
-            if wave.ndim != 1 or wave.size < 2:
-                raise ValueError("tables must share shape (N,) with N >= 2")
-            try:
-                object.__setattr__(self, "wavelength_nm", Knots(wave))
-            except ValueError as error:
-                raise ValueError(
-                    f"wavelength_nm must be finite, positive and increasing: {error}"
-                ) from None
-        if not is_traced(self.transmission):
-            response = np.asarray(self.transmission, dtype=float)
-            if response.shape != (len(self.wavelength_nm),):
-                raise ValueError("tables must share shape (N,) with N >= 2")
-            if not np.all(np.isfinite(response)) or np.any(response < 0):
-                raise ValueError("transmission must be finite and nonnegative")
-        object.__setattr__(self, "transmission", as_float_leaf(self.transmission))
+    def __init__(self, wavelength_nm, transmission):
+        """Store a weighted response with zero power outside its knots.
+
+        Args:
+            wavelength_nm: Strictly increasing wavelengths in nm.
+            transmission: Dimensionless response at those wavelengths.
+        """
+        self.response = SpectralResponse(
+            wavelength_nm, transmission, "weighted", "zero"
+        )
+
+    @property
+    def wavelength_nm(self) -> Knots:
+        """Return the measured wavelength knots in nm."""
+        return self.response.wavelength_nm
+
+    @property
+    def transmission(self) -> jax.Array:
+        """Return dimensionless power at each knot."""
+        return self.response.values
 
     @classmethod
     def from_band(cls, band: Band) -> "Transmission":
@@ -474,9 +533,7 @@ class Transmission:
             Dimensionless response, shaped like ``wavelength_nm``, zero outside the
             table.
         """
-        return interp_linear(
-            wavelength_nm, self.wavelength_nm, self.transmission, left=0, right=0
-        )
+        return self.response(wavelength_nm)
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """All breakpoints [nm], including support endpoints for zero extension.
@@ -484,7 +541,7 @@ class Transmission:
         Returns:
             The tabulated wavelengths in nm.
         """
-        return self.wavelength_nm.nm
+        return self.response.spectral_breaks_nm()
 
     @property
     def low_nm(self) -> float:
@@ -544,30 +601,6 @@ class Transmission:
             return rule.integrate(self(rule.nodes_nm))[0]
         values = jax.vmap(lambda w: self(w) * fn(w))(rule.nodes_nm[0])
         return rule.integrate(values[None])[0]
-
-    def tree_flatten(self):
-        """Expose the response as the one leaf and the knots as static data.
-
-        Returns:
-            The transmission array as the leaf, and the knots as auxiliary data.
-        """
-        return (self.transmission,), self.wavelength_nm
-
-    @classmethod
-    def tree_unflatten(cls, metadata, arrays):
-        """Rebuild transformed tables without host validation.
-
-        Args:
-            metadata: The knots, from ``tree_flatten``.
-            arrays: The transmission array.
-
-        Returns:
-            The rebuilt Transmission.
-        """
-        result = object.__new__(cls)
-        object.__setattr__(result, "wavelength_nm", metadata)
-        object.__setattr__(result, "transmission", arrays[0])
-        return result
 
 
 NODES_PER_CYCLE = 3

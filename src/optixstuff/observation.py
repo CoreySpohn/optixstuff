@@ -11,6 +11,7 @@ import numpy as np
 from hwoutils.leaves import is_concrete
 from hwoutils.precision import require_float64
 from hwoutils.provenance import (
+    UNKNOWN,
     StampMismatchError,
     Stamps,
     build_stamps,
@@ -20,12 +21,16 @@ from hwoutils.provenance import (
 )
 from jaxtyping import Array
 
+from optixstuff._offset import align_offset
 from optixstuff.data import ELECTRON_COUNT_QUANTITIES
 from optixstuff.exposure import FramePlan, RampPlan
 from optixstuff.grids import PLANE_QUANTITIES, plane_unit
 from optixstuff.zero_point import ZeroPoint
 
 _IMAGE, _VARIANCE, _ = PLANE_QUANTITIES
+_OLD_COUNT_DETECTOR = dict(
+    build_stamps(detector_class="optixstuff.detector.EMCCDDetector")
+)["detector_class"]
 
 
 class Observation(eqx.Module):
@@ -64,10 +69,29 @@ class Observation(eqx.Module):
 
     def __check_init__(self):
         """Reject persisted stacks that lost the binding detector."""
+        self._check_binding()
+
+    def _check_binding(self):
+        """Refuse obsolete binding stamps even after deserialization or mapping."""
         stamps = dict(self.built_at)
-        if "observations" in stamps and "detector_class" not in stamps:
+        detector = stamps.get("detector_class")
+        stacked = (
+            "observations" in stamps or self.child_stamps or len(self.leading_axes) > 1
+        )
+        if stacked and detector in (None, UNKNOWN):
             raise StampMismatchError(
                 "stack lacks detector_class, rebuild the observation"
+            )
+
+        if detector == _OLD_COUNT_DETECTOR:
+            raise StampMismatchError(
+                "obsolete EMCCDDetector class, rebuild the observation"
+            )
+        if any(
+            dict(child).get("detector_class") != detector for child in self.child_stamps
+        ):
+            raise StampMismatchError(
+                "stack detector_class differs from a child binding"
             )
 
     def check_zero_point(self, zero_point: ZeroPoint) -> tuple[str, ...]:
@@ -89,6 +113,7 @@ class Observation(eqx.Module):
             StampMismatchError: If a recorded fact differs from the zero point's.
             ValueError: If ``zero_point`` has no data calibration.
         """
+        self._check_binding()
         if zero_point.data_unit is None:
             raise ValueError("zero point has no data calibration")
         current = build_stamps(**_zero_point_facts(zero_point))
@@ -126,6 +151,8 @@ def stack_observations(
         raise ValueError("stack event before draw, once per axis")
     if not is_concrete(observations):
         raise ValueError("stacking requires concrete observations")
+    for item in observations:
+        item._check_binding()
     ordered = tuple(item.built_at for item in observations)
     children = tuple(
         stamp
@@ -250,15 +277,7 @@ def _remove_pedestal(detector, observed, valid, pedestal, datum_dtype):
     if not is_concrete(pedestal):
         raise ValueError("bind requires a concrete pedestal")
     pedestal = np.asarray(pedestal, dtype=np.float64)
-    if pedestal.ndim == 1:
-        raise ValueError("pedestal must be a scalar or a (band, ny, nx) plane")
-    try:
-        pedestal = np.broadcast_to(pedestal, observed.shape)
-    except ValueError:
-        raise ValueError(
-            f"pedestal of shape {pedestal.shape} does not fit the image of shape "
-            f"{observed.shape}"
-        ) from None
+    pedestal = align_offset(pedestal, observed.shape, xp=np)
     if not np.all(np.isfinite(pedestal)):
         raise ValueError("pedestal must be finite")
     shifted = observed - pedestal

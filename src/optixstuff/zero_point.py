@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.conversions import jy_to_photons_per_nm_per_m2, mjy_per_sr_to_jy
-from hwoutils.leaves import as_float_leaf, is_traced, require_range
+from hwoutils.leaves import as_float_leaf, is_traced, optional, require_range
 from hwoutils.provenance import (
     Digest,
     StampMismatchError,
@@ -210,6 +210,8 @@ class ZeroPoint(eqx.Module):
             detector's gain and readout label (the detector owns both; see
             ``AbstractDetector.check_zero_point``).
         reference_spectrum: Spectral convention of the reference source.
+        with_reference_fraction: Scalar alias for callers migrating to
+            ``with_node_fractions``.
     """
 
     band: Band = eqx.field(static=True)
@@ -221,9 +223,7 @@ class ZeroPoint(eqx.Module):
     node_gain: Array = eqx.field(converter=as_float_leaf)
     pixel_solid_angle_sr: Array = eqx.field(converter=as_float_leaf)
     data_unit: str | None = eqx.field(static=True)
-    data_per_electron_rate: Array | None = eqx.field(
-        converter=lambda value: None if value is None else as_float_leaf(value)
-    )
+    data_per_electron_rate: Array | None = eqx.field(converter=optional(as_float_leaf))
     provenance: tuple[tuple[str, str], ...] = eqx.field(static=True)
     built_at: Stamps = eqx.field(static=True)
     reference_spectrum: Literal["flat_fnu"] = eqx.field(static=True, default="flat_fnu")
@@ -409,6 +409,11 @@ class ZeroPoint(eqx.Module):
     def with_node_fractions(self, fractions_q: ArrayLike) -> ZeroPoint:
         """Normalize gains by the live throughput of the reference spectrum.
 
+        Each gain is multiplied by the old reference fraction divided by
+        the new one, so repeated updates divide out the throughput once.
+        The live fraction must be positive. Overshoots of one within
+        summation roundoff are clipped to one.
+
         Args:
             fractions_q: Fraction transmitted at each node, shape (Q,).
 
@@ -459,43 +464,8 @@ class ZeroPoint(eqx.Module):
             for name in values
         )
 
-    def with_reference_fraction(self, reference_fraction: ArrayLike) -> ZeroPoint:
-        """Use with_node_fractions for a live reference spectrum.
-
-        Args:
-            reference_fraction: Pre-averaged optical throughput.
-
-        Returns:
-            The live calibration.
-        """
-        return self._with_reference_fraction(reference_fraction)
-
     def _with_reference_fraction(self, reference_fraction: ArrayLike) -> ZeroPoint:
-        """Re-express the node gains for a live reference fraction.
-
-        The build divides the throughput of its own reference fractions out of
-        the gains. This divides that factor back out and the throughput of a
-        live configuration in instead:
-        ``G_k = node_gain_k * reference_fraction / t_ref``. The nominal
-        fraction cancels, so ``t_ref`` may be traced (for example a
-        differentiable stop placement) and the throughput is divided out
-        exactly once. Applying it twice is the same as applying the last
-        value alone.
-
-        Args:
-            reference_fraction: Reference-spectrum-weighted fraction of the
-                reference photons that survive the optical path of the
-                configuration, a scalar in (0, 1]. A value above one by no more
-                than the rounding of a sum of fractions is clipped to one.
-
-        Returns:
-            Zero point with rescaled node gains whose ``reference_fraction``
-            is the supplied value. Every other field is unchanged.
-
-        Raises:
-            ValueError: If the calibration aperture is not infinite, or the
-                value is not a scalar in (0, 1].
-        """
+        """Use with_node_fractions for a live reference spectrum."""
         if self.aperture.kind != "infinite":
             raise ValueError(
                 "a live reference fraction replaces the throughput of the whole "
@@ -515,6 +485,8 @@ class ZeroPoint(eqx.Module):
             node_gain=self.node_gain * (self.reference_fraction / fraction),
             reference_fraction=fraction,
         )
+
+    with_reference_fraction = _with_reference_fraction
 
     def from_data(self, image: Image, plane: str = "image") -> Image:
         """Convert a surface-brightness image or its uncertainty to electron rates.

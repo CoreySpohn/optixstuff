@@ -22,7 +22,7 @@ from hwoutils.leaves import as_float_leaf, require_range
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
-from optixstuff.detector import AbstractDetector
+from optixstuff.detector import AbstractDetector, align_band
 from optixstuff.exposure import FramePlan
 from optixstuff.observatory import SelectedInstrument, _pixel_records
 from optixstuff.rates import Rates
@@ -99,14 +99,6 @@ class ExposureTime(eqx.Module):
     status: Array
 
 
-def _per_band(value, ndim):
-    """Align a scalar or (W,) value with the band axis of ndim-dimensional rates."""
-    value = jnp.asarray(value)
-    if value.ndim > 1:
-        raise ValueError("per-band inputs must be scalar or shape (W,)")
-    return value.reshape(value.shape + (1,) * (ndim - 1)) if value.ndim else value
-
-
 def _like(value, shape):
     """Broadcast a field with fewer trailing axes than ``shape``, band axis first."""
     value = jnp.asarray(value)
@@ -158,13 +150,17 @@ def _statistics(rates, hardware, frame_time_s, post_processing, conditions, unve
     plan = FramePlan(jnp.where(usable, frame_time_s, one), one)
     _, one_frame = detector.mean_and_variance(electrons, plan)
     b = jnp.where(
-        _per_band(usable, one_frame.ndim),
-        one_frame / _per_band(frame_time_s, one_frame.ndim),
+        align_band(usable, one_frame.ndim, vector_only=True),
+        one_frame / align_band(frame_time_s, one_frame.ndim, vector_only=True),
         one_frame.dtype.type(jnp.nan),
     )
     floor_sq = jnp.zeros_like(b)
-    speckle = _per_band(post_processing.speckle_residual_fraction, b.ndim)
-    exozodi = _per_band(post_processing.exozodi_residual_fraction, b.ndim)
+    speckle = align_band(
+        post_processing.speckle_residual_fraction, b.ndim, vector_only=True
+    )
+    exozodi = align_band(
+        post_processing.exozodi_residual_fraction, b.ndim, vector_only=True
+    )
     floor_sq = (
         floor_sq
         + (speckle * _like(electrons.star_leakage, b.shape)) ** 2
@@ -174,7 +170,9 @@ def _statistics(rates, hardware, frame_time_s, post_processing, conditions, unve
     excess_noise_factor_sq = detector.excess_noise_factor_sq
     planet_variance = excess_noise_factor_sq * _like(shot.planet, b.shape)
     # m = 1 adds exactly zero, leaving the detector variance unchanged.
-    factor = _per_band(post_processing.background_variance_factor, b.ndim)
+    factor = align_band(
+        post_processing.background_variance_factor, b.ndim, vector_only=True
+    )
     b = b + (factor - 1.0) * (b - planet_variance)
     admitted = jnp.broadcast_to(ok, b.shape)
     if rates.supported is not None:
@@ -247,7 +245,7 @@ def snr(
     p, b, floor_sq, admitted, _ = _statistics(
         rates, detector, frame_time_s, post_processing, conditions, unverified
     )
-    time_s = _per_band(time_s, p.ndim)
+    time_s = align_band(time_s, p.ndim, vector_only=True)
     variance = b * time_s + floor_sq * time_s**2
     # Only an exact zero is replaced; a NaN variance propagates.
     result = p * time_s / jnp.sqrt(jnp.where(variance == 0, 1, variance))
@@ -311,7 +309,7 @@ def exposure_time(
     p, b, floor_sq, admitted, status = _statistics(
         rates, detector, frame_time_s, post_processing, conditions, unverified
     )
-    target_snr = _per_band(target_snr, p.ndim)
+    target_snr = align_band(target_snr, p.ndim, vector_only=True)
     denominator = p**2 - target_snr**2 * floor_sq
     # Feasibility compares rates, not a difference of squares, so a target
     # exactly at the residual ceiling is unreachable despite rounding.

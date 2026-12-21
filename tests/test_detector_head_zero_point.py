@@ -293,6 +293,13 @@ def test_stack_keeps_detector_stamp():
     old = build_stamps(observations=(a.built_at, b.built_at))
     with pytest.raises(StampMismatchError, match="detector_class"):
         replace(batch, built_at=old)
+    # Deserialization can bypass Equinox construction checks.
+    stale = replace(batch)
+    object.__setattr__(stale, "built_at", old)
+    with pytest.raises(StampMismatchError, match="detector_class"):
+        stale.check_zero_point(zp)
+    with pytest.raises(StampMismatchError, match="detector_class"):
+        detector.score(stale, ox.Rates((zp.band,), "electron", planet=1.0))
     with pytest.raises(ValueError, match="exposures"):
         ox.stack_observations((a, b), axis="draw")
     both = ox.stack_observations((batch, batch), axis="draw")
@@ -348,3 +355,18 @@ def test_parity_draw_binding():
             variance_source="delivered",
             zero_point=zp,
         )
+
+
+@FLOAT64
+def test_obsolete_count_binding():
+    """A serialized binding from the former detector module requires rebuilding."""
+    detector = make_detector(ox.EMCCDDetector, em_gain=10.0, threshold_e=5.0)
+    plan = ox.FramePlan(1.0, 2)
+    obs = detector.bind(
+        measurement(detector, [[[1.0]]], plan), plan, variance_source="model"
+    )
+    old = build_stamps(detector_class="optixstuff.detector.EMCCDDetector")
+    assert dict(obs.built_at)["detector_class"] != dict(old)["detector_class"]
+    object.__setattr__(obs, "built_at", old)
+    with pytest.raises(StampMismatchError, match="obsolete EMCCDDetector"):
+        detector.log_prob(obs, ox.Rates(BANDS, "electron", planet=1.0))

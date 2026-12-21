@@ -1,5 +1,7 @@
 """optixstuff -- Hardware abstractions for the HWO simulation suite."""
 
+from optixstuff._emccd import EMCCDDetector
+from optixstuff._offset import align_offset
 from optixstuff._version import __version__
 from optixstuff.apertures import (
     DEFAULT_APERTURE_RULE,
@@ -33,7 +35,6 @@ from optixstuff.detector import (
     DeliveredVarianceDetector,
     Detector,
     DetectorResidual,
-    EMCCDDetector,
     GaussianDetector,
     IdealDetector,
     PoissonDetector,
@@ -137,7 +138,13 @@ from optixstuff.pupil import (
     SimplePupil,
     check_pupil_matches_frame,
 )
-from optixstuff.rates import Rates
+from optixstuff.rates import (
+    PreparedRates,
+    Rates,
+    diagonal_slopes,
+    finish_status,
+    prepare_rates,
+)
 from optixstuff.sampling import (
     SpectralSampling,
     build_facts,
@@ -159,6 +166,7 @@ from optixstuff.spectral import (
     Quadrature,
     Reduction,
     Resolution,
+    SpectralResponse,
     SpectralRow,
     gauss_legendre_cells,
     same_wavelength,
@@ -275,6 +283,7 @@ __all__ = [  # noqa: RUF022
     "ProductKey",
     "Quadrature",
     "RampPlan",
+    "PreparedRates",
     "Rates",
     "Reduction",
     "ReferenceAperture",
@@ -290,6 +299,7 @@ __all__ = [  # noqa: RUF022
     "SourcePSFs",
     "SpeckleRealization",
     "spectral_axis_names",
+    "SpectralResponse",
     "SpectralRow",
     "SpectralSampling",
     "Telescope",
@@ -302,8 +312,12 @@ __all__ = [  # noqa: RUF022
     "apply_status",
     "bracket_tail",
     "align_band",
+    "align_offset",
     "build_facts",
     "check_discrepancy",
+    "prepare_rates",
+    "finish_status",
+    "diagonal_slopes",
     "check_electrons",
     "check_node_images",
     "coadded_draw",

@@ -367,3 +367,23 @@ H24_DEFERRED = (
 def test_h24_detector_migration():
     """Reserve the seven-library migration check."""
     raise NotImplementedError(f"deferred: {H24_DEFERRED}")
+
+
+@FLOAT64
+@pytest.mark.parametrize("name", NAMES)
+def test_offset_never_enlarges(name):
+    """Moments, independent draws and scores all refuse an extra image axis."""
+    cls = getattr(ox, name)
+    detector = make_detector(cls, **detector_cases()[cls])
+    plan = ox.FramePlan(1.0, 2)
+    trial = rates([[[1.0]]])
+    obs = bound(detector, [[[1.0]]], plan, variance=jnp.ones((1, 1, 1)))
+    offset = jnp.zeros((1, 1, 2))
+    with pytest.raises(ValueError, match="offset"):
+        detector.mean_and_variance(trial, plan, variance=obs.variance, offset=offset)
+    with pytest.raises(ValueError, match="offset"):
+        detector.draw(
+            jax.random.key(91), trial, plan, variance=obs.variance, offset=offset
+        )
+    with pytest.raises(ValueError, match="offset"):
+        detector.score(obs, trial, offset=offset)

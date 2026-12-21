@@ -1550,3 +1550,35 @@ def test_frame_scale_is_the_lambda_over_d_ratio():
     np.testing.assert_allclose(
         performance._frame_scale(native, wider), expected, rtol=4 * eps(np.float64)
     )
+
+
+def test_separation_support():
+    """Exact dyadic knots distinguish missing neighbours from trailing padding."""
+    fields = dict(
+        separation_arcsec=[0.0, 1.0, 2.0, 2.5, np.inf],
+        values=[8.0, np.nan, 4.0, 2.0, np.nan],
+        quantity="response",
+        unit="count/s/contrast",
+        interpolation="piecewise_linear",
+    )
+    profile = SampledProfile(**fields, count=4)
+    queries = jnp.array([0.0, 0.5, 1.0, 2.0, 2.25, 2.5, 3.0])
+    values, support = eqx.filter_jit(SampledProfile.read)(profile, queries)
+    np.testing.assert_array_equal(
+        support, [True, False, False, True, True, True, False]
+    )
+    np.testing.assert_array_equal(values[support], [8.0, 4.0, 3.0, 2.0])
+    assert values[-1] == 2.0
+    with pytest.raises(ValueError, match="count"):
+        SampledProfile(**fields, count=0)
+    with pytest.raises(ValueError, match="frame"):
+        SampledProfile(**fields, count=4, frame=_FRAME)
+
+    short = SampledProfile(**fields, count=1)
+    by_mode, valid = SampledProfile.read_modes(
+        (profile, short), jnp.asarray([0.0, 2.5])
+    )
+    np.testing.assert_array_equal(by_mode, [[8.0, 2.0], [8.0, 8.0]])
+    np.testing.assert_array_equal(valid, [[True, True], [True, False]])
+    with pytest.raises(ValueError, match="unit"):
+        SampledProfile.read_modes((profile, replace(short, unit="Jy")), 0.0)

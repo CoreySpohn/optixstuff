@@ -151,9 +151,30 @@ def test_qe_grid_is_static_and_values_are_leaves():
         shape=(1, 1),
         qe_curve=([400, 600, 800], [0.2, 0.8, 0.4]),
     )
-    moved = eqx.tree_at(lambda d: d._qe_values, det, jnp.array([0.5, 0.5, 0.5]))
+    moved = eqx.tree_at(lambda d: d._qe_curve.values, det, jnp.array([0.5, 0.5, 0.5]))
     np.testing.assert_array_equal(moved.spectral_breaks_nm(), det.spectral_breaks_nm())
-    assert det.spectral_breaks_nm() is det._qe_knots.nm
-    assert not any(leaf is det._qe_knots for leaf in jax.tree.leaves(det))
+    assert det.spectral_breaks_nm() is det._qe_curve.wavelength_nm.nm
+    assert not any(leaf is det._qe_curve.wavelength_nm for leaf in jax.tree.leaves(det))
     with pytest.raises(TypeError, match="not a leaf"):
-        eqx.tree_at(lambda d: d._qe_knots, det, ox.spectral.Knots([1.0, 2.0]))
+        eqx.tree_at(
+            lambda d: d._qe_curve.wavelength_nm, det, ox.spectral.Knots([1.0, 2.0])
+        )
+
+
+def test_spectral_tails():
+    """Power is interpolated before splitting. Both tails follow the table rule."""
+    knots = [400.0, 600.0]
+    query = jnp.asarray([300.0, 400.0, 500.0, 600.0, 700.0])
+    split = ox.SpectralResponse(knots, [0.0, 1.0], "split", "clamp")
+    np.testing.assert_array_equal(split(query), [0.0, 0.0, 0.5, 1.0, 1.0])
+    np.testing.assert_array_equal(split.spectral_breaks_nm(), knots)
+    weighted = ox.SpectralResponse(knots, [1.0, 3.0], "weighted", "zero")
+    np.testing.assert_array_equal(weighted(query), [0.0, 1.0, 2.0, 3.0, 0.0])
+    for quantity, outside in (
+        ("split", "zero"),
+        ("qe", "zero"),
+        ("unknown", "zero"),
+        ("weighted", "hold"),
+    ):
+        with pytest.raises(ValueError):
+            ox.SpectralResponse(knots, [1.0, 3.0], quantity, outside)

@@ -42,6 +42,9 @@ class AbstractToyDetector(ox.AbstractDetector):
     def pixel_log_prob(self, observation, rates, **kwargs):
         return self.backend.pixel_log_prob(observation, rates, **kwargs)
 
+    def score(self, observation, rates, **kwargs):
+        return self.backend.score(observation, rates, **kwargs)
+
     def log_prob(self, observation, rates, **kwargs):
         return self.backend.log_prob(observation, rates, **kwargs)
 

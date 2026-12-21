@@ -837,7 +837,8 @@ def test_forward_precision_closed(group, entry, monkeypatch):
         precision_pair(compare, args, bound=bound)
         detector, key, rates, plan = args
         source_key = jax.random.split(key, 4)[0] if entry == "draw" else key
-        expected = jax.random.poisson(source_key, jnp.array([12.0]))
+        # Uniform band illumination supplies an independent mean at each pixel.
+        expected = jax.random.poisson(source_key, jnp.full((1, 2, 2), 12.0))
         assert np.all(np.asarray(expected) > 0)
         np.testing.assert_array_equal(compare(detector, key, rates, plan), expected)
         monkeypatch.setattr(jax.random, "poisson", _deterministic_poisson)
@@ -911,8 +912,9 @@ def test_noisy_draw_after_poisson(monkeypatch):
     ]:
         # Six seconds give 15 source electrons plus 3 CIC electrons.
         # The gain scale is half an electron and the read variance is 3*1.5**2.
-        gain = 0.5 * jax.random.gamma(gain_key, jnp.array([36], dtype), dtype=dtype)
-        read = dtype(1.5 * np.sqrt(3)) * jax.random.normal(read_key, (1,), dtype=dtype)
+        shape = (1, 2, 2)
+        gain = 0.5 * jax.random.gamma(gain_key, jnp.full(shape, 36, dtype), dtype=dtype)
+        read = dtype(1.5 * np.sqrt(3)) * jax.random.normal(read_key, shape, dtype=dtype)
         assert np.all(np.asarray(gain) > 0) and np.all(np.asarray(read) != 0)
         np.testing.assert_allclose(
             eqx.filter_jit(fn)(*args),

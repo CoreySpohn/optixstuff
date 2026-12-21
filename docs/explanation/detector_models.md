@@ -277,9 +277,13 @@ keyword-only. `quantum_efficiency(wavelength_nm)` returns an array with
 the same shape as the input, including for constant QE.
 
 On the detector grid, `SelectedInstrument.detector_frame` applies the per-pixel
-gain of the installed response records. Electronic offsets are read through
-`detector_offset`. Charge diffusion and inter-pixel coupling belong to the
-integrating detector in chargedup, not to the optixstuff detectors.
+gain of the installed response records. Pass electronic offsets directly to the
+detector in its observable unit. A band vector indexes bands even when the
+number of columns matches the band count. An offset cannot enlarge an image.
+For a draw with one rate per band, the detector first repeats each rate over
+its declared grid so pixels receive independent random samples. Explicit
+image axes set the output shape. Charge diffusion and inter-pixel coupling
+belong to the integrating detector in chargedup.
 
 A `Rates` record carries a static `frame` tag: `"detector"` once `detector_frame`
 has applied the installed pixel records, `"raw"` for everything else, including
@@ -380,9 +384,11 @@ reach a scored neighbour through inter-pixel capacitance (IPC). Each scored
 pixel requires every input rate that reaches it through a nonzero kernel
 tap. A nonfinite or below-floor rate there sets `INFEASIBLE_RATE` on the
 affected outputs and makes the joint log likelihood `-inf`. Rates outside
-this support are zeroed. Only scored pixels set the frame peak for the
-negative-rate tolerance, so a masked bright core cannot hide an infeasible
-rate in the measured region.
+this support are zeroed. The peak for the negative-rate tolerance uses all
+required inputs in a band. A masked star affects that tolerance only if
+its charge reaches at least one scored pixel. The detector's
+`input_support(scored)` gives the required mask. Call `score` to get the
+joint log probability and the status word from a single evaluation.
 
 For detector authors, `pixels_independent` describes whether the likelihood
 factors over output pixels given the rates. `rate_footprint` gives the

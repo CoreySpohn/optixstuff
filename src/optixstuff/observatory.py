@@ -489,7 +489,6 @@ class SelectedInstrument(eqx.Module):
         (dy, dx) from the kernel center contributes charge from (y - dy, x - dx)
         to output (y, x). An interior impulse therefore produces the kernel
         in its stored orientation. Charge beyond the frame edges is lost.
-        Electronic offsets are available separately through ``detector_offset``.
 
         Args:
             electron_rates: Band-integrated Rates in electron/s.
@@ -592,48 +591,6 @@ class SelectedInstrument(eqx.Module):
             status = merge_status(status, word)
         result = eqx.tree_at(lambda rates: rates.status, result, status)
         return _in_frame(result, "detector")
-
-    def detector_offset(
-        self,
-        *,
-        conditions: Mapping[str, ArrayLike] | None = None,
-        live_time_s: ArrayLike | None = None,
-    ) -> Array | None:
-        """Sum the installed electronic offset maps on detector pixels.
-
-        Pass ``live_time_s`` for detector scores, which take offsets in electrons.
-
-        Args:
-            conditions: Exposure coordinates accepted by detector_frame, which
-                handles the domain status for the same trial.
-            live_time_s: Exposure live time in seconds (frame time times frame
-                count), scalar or shape (W,) with one value per band. None
-                returns the offset rate.
-
-        Returns:
-            Offset in electrons per pixel when live time is given, or electron/s
-            per pixel otherwise. Shape (W, ny, nx) for per-band times and
-            (ny, nx) otherwise. None when no offsets are installed.
-
-        Raises:
-            ValueError: If an offset record does not fit the detector or the
-                detector uses a count law.
-        """
-        offset = None
-        for record in _pixel_records(self.instrument):
-            if record.kind == "offset":
-                detector = self.detector
-                _check_offset_law(detector)
-                shape = detector.shape
-                _check_pixel_placement(record, shape)
-                local = record.map
-                placed = lax.dynamic_update_slice(
-                    jnp.zeros(shape, dtype=local.dtype), local, record.origin_yx
-                )
-                offset = placed if offset is None else offset + placed
-        if offset is None or live_time_s is None:
-            return offset
-        return offset * jnp.asarray(live_time_s)[..., None, None]
 
     @property
     def pupil_match(self) -> str:

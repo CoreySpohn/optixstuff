@@ -26,7 +26,7 @@ The npz format requires ``format_version`` as the scalar integer ``2``.
 
 import equinox as eqx
 import numpy as np
-from hwoutils.leaves import HostGrid, as_bulk_leaf
+from hwoutils.leaves import HostGrid, as_bulk_leaf, optional
 from hwoutils.numerics import COARSEST, is_uniform
 from jax import Array
 
@@ -78,10 +78,6 @@ def _pack_offsets(offsets):
     return as_bulk_leaf(values if source.dtype.kind in "iu" else source)
 
 
-def _optional_asarray(x):
-    return None if x is None else as_bulk_leaf(x)
-
-
 class PsfletPack(eqx.Module):
     """Tabulated pixel-integrated PSFlet templates (see the module docstring).
 
@@ -106,7 +102,7 @@ class PsfletPack(eqx.Module):
     wavelengths_nm: HostGrid = eqx.field(static=True, converter=_pack_grid)
     field_xy: Array = eqx.field(converter=as_bulk_leaf)
     template_origin: str = eqx.field(static=True)
-    centroids: Array | None = eqx.field(converter=_optional_asarray, default=None)
+    centroids: Array | None = eqx.field(converter=optional(as_bulk_leaf), default=None)
     meta_json: str = eqx.field(static=True, default="")
 
     def spectral_breaks_nm(self) -> np.ndarray:

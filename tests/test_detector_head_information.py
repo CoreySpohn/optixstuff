@@ -1,5 +1,7 @@
 """Expected information and whitened residuals of the bound scoring law."""
 
+from types import SimpleNamespace
+
 import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
@@ -258,9 +260,13 @@ def test_masked_bright_neighbour_reaches_scored_pixel():
         detector.pixel_log_prob(obs, diagonal), detector.pixel_log_prob(obs, trial)
     )
 
-    # A bright input outside the score must not relax the scored rate floor.
+    # The hidden star sets the floor to -100, even though it is unscored.
     negative = rates(image.at[neighbour].set(-1.0))
-    assert detector.status(obs, negative) == ox.INFEASIBLE_RATE
+    assert detector.status(obs, negative) == 0
+    assert (
+        detector.status(obs, rates(image.at[neighbour].set(-101.0)))
+        == ox.INFEASIBLE_RATE
+    )
 
 
 @vv.regression
@@ -288,3 +294,37 @@ def test_information_declares_its_status_word():
     assert _BareInformation(status=ox.INFEASIBLE_RATE).status == ox.INFEASIBLE_RATE
     with pytest.raises(ValueError, match="scalar"):
         _BareInformation(status=jnp.zeros(2, dtype=jnp.int32))
+
+
+@vv.case("detector-readout", "code-verification")
+def test_hidden_neighbour(monkeypatch):
+    """A forward tap two columns right reads two columns left, with no wrap.
+
+    Dyadic taps give exact input masks, floor decisions and affected outputs.
+    """
+    kernel = jnp.array([[0.0, 0.0, 0.75, 0.0, 0.25]])
+    monkeypatch.setattr(
+        testing.CoupledGaussianDetector, "ipc", SimpleNamespace(kernel=kernel)
+    )
+    detector = make_detector(testing.CoupledGaussianDetector, (1, 7))
+    valid = jnp.array([[[True, False, False, True, False, False, False]]])
+    required = detector.input_support(valid)
+    np.testing.assert_array_equal(required, [[[1, 1, 0, 1, 0, 0, 0]]])
+    base = jnp.array([[[1.0, 40000.0, 0.0, -3.0, 0.0, jnp.nan, 0.0]]])
+    obs = bound(detector, jnp.ones_like(base), ox.FramePlan(1.0, 1), valid=valid)
+    clean = rates(base)
+    prepared = ox.prepare_rates(clean, scored=valid, input_support=required)
+    np.testing.assert_array_equal(prepared.scale, [[[40000.0]]])
+    np.testing.assert_array_equal(
+        prepared.total, [[[1.0, 40000.0, 0.0, 0.0, 0.0, 0.0, 0.0]]]
+    )
+    assert detector.status(obs, clean) == 0
+    for trial in (rates(base.at[0, 0, 1].set(jnp.nan)), rates(base, supported=valid)):
+        result = detector.residual(obs, trial)
+        np.testing.assert_array_equal(
+            result.status, [[[0, 0, 0, ox.INFEASIBLE_RATE, 0, 0, 0]]]
+        )
+        assert detector.score(obs, trial) == (-jnp.inf, ox.INFEASIBLE_RATE)
+    # An unrelated extreme cannot rescue a rate below the floor.
+    rejected = rates(base.at[0, 0, 3].set(-5.0).at[0, 0, 5].set(1e9))
+    assert detector.status(obs, rejected) == ox.INFEASIBLE_RATE

@@ -15,7 +15,7 @@ from hwoutils.leaves import (
     optional,
     require_range,
 )
-from hwoutils.precision import PrecisionError, require_float64
+from hwoutils.precision import PrecisionError, promoted_dtype, require_float64
 
 from optixstuff.grids import SkyOrientation
 from optixstuff.optical_elements import check_name
@@ -30,18 +30,6 @@ def _band_shape(first, second):
             f"got shapes {first} and {second}"
         )
     return first or second
-
-
-def _timing_dtype(*values):
-    """Select the floating arithmetic dtype without promoting on counts."""
-    return jnp.result_type(
-        *(
-            value
-            for value in values
-            if jnp.issubdtype(jnp.result_type(value), jnp.floating)
-        ),
-        1.0,
-    )
 
 
 def _timing_arraylike(value):
@@ -127,16 +115,16 @@ class FramePlan(_Plan):
         frame_time_s, n_frames = (
             _timing_arraylike(x) for x in (frame_time_s, n_frames)
         )
-        dtype = _timing_dtype(frame_time_s, n_frames)
-        self.frame_time_s = jnp.asarray(
-            frame_time_s, dtype=None if jnp.iscomplexobj(frame_time_s) else dtype
-        )
+        if jnp.iscomplexobj(frame_time_s):
+            raise ValueError("frame_time_s must be real")
+        if jnp.iscomplexobj(n_frames):
+            raise ValueError("n_frames must be real")
+        dtype = promoted_dtype(frame_time_s, n_frames)
+        self.frame_time_s = jnp.asarray(frame_time_s, dtype=dtype)
         self.n_frames = (
             as_leaf(n_frames)
             if jnp.issubdtype(jnp.result_type(n_frames), jnp.integer)
-            else jnp.asarray(
-                n_frames, dtype=None if jnp.iscomplexobj(n_frames) else dtype
-            )
+            else jnp.asarray(n_frames, dtype=dtype)
         )
 
     def __check_init__(self):
@@ -154,7 +142,7 @@ class FramePlan(_Plan):
     def _for_bands(self, rate_bands, ndim, *operands):
         """Return live time and frame counts aligned to the rates' band axis."""
         bands = _band_shape(self.frame_time_s.shape, self.n_frames.shape)
-        dtype = _timing_dtype(self.frame_time_s, self.n_frames, *operands)
+        dtype = promoted_dtype(self.frame_time_s, self.n_frames, *operands)
         counts = self.n_frames.astype(dtype)
         live_time = counts * self.frame_time_s.astype(dtype)
         if not bands:
@@ -174,7 +162,7 @@ class FramePlan(_Plan):
         Returns:
             Seconds of collection, including the entire final frame.
         """
-        dtype = _timing_dtype(self.frame_time_s, self.n_frames)
+        dtype = promoted_dtype(self.frame_time_s, self.n_frames)
         return self.n_frames.astype(dtype) * self.frame_time_s
 
     def occupied_time_s(self, detector) -> jnp.ndarray:
@@ -189,7 +177,7 @@ class FramePlan(_Plan):
             reads cannot overlap collection.
         """
         read_time_s = 0.0 if detector.overlaps_read else detector.read_time_s
-        dtype = _timing_dtype(self.frame_time_s, self.n_frames, read_time_s)
+        dtype = promoted_dtype(self.frame_time_s, self.n_frames, read_time_s)
         return self.n_frames.astype(dtype) * (self.frame_time_s + read_time_s)
 
     def collection_span_s(self, *, read_time_s, overlaps_read: bool) -> jnp.ndarray:
@@ -209,7 +197,7 @@ class FramePlan(_Plan):
             Span in seconds, scalar or shape (W,). NaN for zero frames or a NaN
             count, which have no collection.
         """
-        dtype = _timing_dtype(self.frame_time_s, self.n_frames, read_time_s)
+        dtype = promoted_dtype(self.frame_time_s, self.n_frames, read_time_s)
         counts = self.n_frames.astype(dtype)
         frame = self.frame_time_s.astype(dtype)
         stride = frame if overlaps_read else frame + jnp.asarray(read_time_s, dtype)

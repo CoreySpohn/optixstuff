@@ -22,7 +22,6 @@ from optixstuff.data import ExposureData
 from optixstuff.detector import (
     AbstractDetector,
     AbstractGaussianDetector,
-    EMCCDDetector,
 )
 from optixstuff.information import AbstractInformation
 from optixstuff.observation import Observation, stack_observations
@@ -324,9 +323,16 @@ def check_detector_contract(
             f"{name} shape {shape} differs from {observation.observed.shape}",
         )
         _require(np.all(np.isfinite(value)), f"{name} must be finite")
-    score, status = eqx.filter_jit(
-        lambda det, obs, rate: (det.log_prob(obs, rate), det.status(obs, rate))
-    )(detector, observation, rates)
+    support = detector.input_support(observation.valid)
+    _require(
+        support.dtype == np.bool_ and support.shape == observation.valid.shape,
+        "input support must be a boolean detector image",
+    )
+    if detector.rate_footprint is None:
+        np.testing.assert_array_equal(support, observation.valid)
+    score, status = eqx.filter_jit(lambda det, obs, rate: det.score(obs, rate))(
+        detector, observation, rates
+    )
     _require(
         getattr(score, "shape", None) == getattr(status, "shape", None) == (),
         "score and status must be scalar arrays",
@@ -389,7 +395,7 @@ def check_residual_matches_scoring_law(
     )
     mean, variance = np.asarray(mean)[valid], np.asarray(variance)[valid]
     expected = (data - mean) / np.sqrt(variance)
-    if isinstance(detector, EMCCDDetector):
+    if detector.observable == "counted frame":
         frames = np.asarray(plan.n_frames).item()
         score = binom.logpmf(data, frames, mean / frames).sum()
         np.testing.assert_array_max_ulp(variance, mean * (1 - mean / frames), maxulp=8)
@@ -421,8 +427,13 @@ def check_residual_matches_scoring_law(
         atol=float(ulps(32, abs(expected).max())),
         err_msg=f"{name} residual differs from the scoring law",
     )
+    joint, status = detector.score(observation, rates, offset=offset)
+    _require(status == 0, f"{name} unexpected score failure")
+    np.testing.assert_array_equal(
+        joint, detector.log_prob(observation, rates, offset=offset)
+    )
     np.testing.assert_allclose(
-        detector.log_prob(observation, rates, offset=offset),
+        joint,
         score,
         rtol=0,
         atol=float(ulps(32, score)),
