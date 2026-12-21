@@ -776,8 +776,8 @@ def _refined(commanded, n=3):
 def _hand_sampling(bands):
     """A hand-built sampling over ``bands`` (any layout, zero width included)."""
     centers = jnp.asarray([[band.center_nm] for band in bands])
-    widths = jnp.asarray([[band.width_nm] for band in bands])
-    return ox.SpectralSampling(ox.Quadrature(bands, centers, widths))
+    weights = jnp.asarray([[band.width_nm or 1.0] for band in bands])
+    return ox.SpectralSampling(ox.Quadrature(bands, centers, weights))
 
 
 def test_check_event_accepts_sampling_bands_that_tile_the_commanded_bands():

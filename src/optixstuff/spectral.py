@@ -9,10 +9,10 @@ import functools
 import hashlib
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from itertools import pairwise
 from operator import index
-from typing import Protocol, Self, runtime_checkable
+from typing import NamedTuple, Protocol, Self, runtime_checkable
 
 import equinox as eqx
 import jax
@@ -24,22 +24,22 @@ from hwoutils.numerics import COARSEST, same, same_tolerance
 from hwoutils.precision import host_build
 from numpy.polynomial.legendre import leggauss
 
-from optixstuff.grids import Image
-
 __all__ = [
     "Band",
     "Knots",
     "ProductEdges",
+    "ProductKey",
     "Quadrature",
     "Reduction",
     "Resolution",
     "SpectralBreaks",
+    "SpectralRow",
     "SpectralTable",
     "Transmission",
     "as_knots",
     "digest_knots",
+    "gauss_legendre_cells",
     "merge_tolerance_nm",
-    "rebin_bands",
     "same_wavelength",
     "spectral_breaks",
     "trapezoid_weights",
@@ -205,7 +205,7 @@ class ProductEdges(HostGrid):
     For a table whose edges are the raw union of its component tables' knots,
     such as a planet spectrum times its star: edges closer than the wavelength
     tolerance are allowed, so each cell of the product is integrated exactly.
-    Built only by product tables; every other grid is :class:`Knots`. The
+    Used for exact integration cells and product tables. The
     edges must be finite, positive and strictly increasing, at least two.
     """
 
@@ -335,62 +335,6 @@ class Band:
             raise ValueError("spacing must be 'linear' or 'log'")
         edges[0], edges[-1] = self.low_nm, self.high_nm
         return tuple(Band(lo, hi) for lo, hi in pairwise(edges))
-
-
-def _overlap_fractions(src_lo, src_hi, dst_lo, dst_hi):
-    """Fraction of each source interval inside each destination interval.
-
-    All bounds are 1D arrays in a common unit, with nonnegative source widths.
-    The result has shape (n_dst, n_src); disjoint or empty intervals give zero.
-    """
-    src_lo, src_hi, dst_lo, dst_hi = map(np.asarray, (src_lo, src_hi, dst_lo, dst_hi))
-    lo = np.maximum(dst_lo[:, None], src_lo[None])
-    hi = np.minimum(dst_hi[:, None], src_hi[None])
-    widths = src_hi - src_lo
-    return np.maximum(hi - lo, 0) / np.where(widths > 0, widths, 1)[None]
-
-
-def rebin_bands(values, src_bands, dst_bands, axis=0):
-    """Rebin band integrals using exact Band overlaps, preserving units.
-
-    Assumes constant spectral density within each source Band. Full destination
-    coverage preserves the total integral to floating-point precision. Source
-    and destination bands must have positive widths. An Image
-    retains its spatial grid, measure, quantity and reconstruction; axis must
-    name a leading (non-spatial) dimension in that case.
-
-    Args:
-        values: Band integrals, an array or an Image, with a band axis.
-        src_bands: Bands of the input values.
-        dst_bands: Bands of the output.
-        axis: Band axis of ``values``; must be a leading axis for an Image.
-
-    Returns:
-        Band integrals over ``dst_bands``, in the same units and type as the input.
-    """
-    image = values if isinstance(values, Image) else None
-    data = image.data if image is not None else jnp.asarray(values)
-    axis = axis % data.ndim
-    if image is not None and axis >= data.ndim - 2:
-        raise ValueError("spectral axis must be a leading Image axis")
-    if data.shape[axis] != len(src_bands):
-        raise ValueError("source bands must match the spectral axis")
-    if any(b.width_nm == 0 for b in (*src_bands, *dst_bands)):
-        raise ValueError("overlap rebinning requires positive-width bands")
-    dtype = jnp.result_type(data.real, 1.0)
-    frac = jnp.asarray(
-        _overlap_fractions(
-            [b.low_nm for b in src_bands],
-            [b.high_nm for b in src_bands],
-            [b.low_nm for b in dst_bands],
-            [b.high_nm for b in dst_bands],
-        ),
-        dtype=dtype,
-    )
-    out = jnp.moveaxis(
-        jnp.tensordot(frac, jnp.moveaxis(data, axis, 0), axes=1), 0, axis
-    )
-    return replace(image, data=out) if image is not None else out
 
 
 def trapezoid_weights(x):
@@ -663,6 +607,118 @@ def _merge_breaks(declared, extra):
     return np.asarray(kept, dtype=float)
 
 
+_legendre_rule = functools.lru_cache(maxsize=32)(leggauss)
+
+
+def gauss_legendre_cells(edges_nm, order: int) -> tuple[np.ndarray, np.ndarray]:
+    """Build a fixed-order host rule without merging any wavelength intervals.
+
+    Args:
+        edges_nm: At least two strictly increasing positive cell edges in nm.
+        order: Positive integer number of nodes per cell.
+
+    Returns:
+        Flat float64 arrays of wavelengths and integration weights in nm,
+        ordered by cell and then by increasing wavelength within the cell.
+    """
+    order = index(order)
+    if order < 1:
+        raise ValueError("order must be a positive integer")
+    edges = ProductEdges(edges_nm).values
+    x, w = _legendre_rule(order)
+    length = np.diff(edges)[:, None]
+    points = edges[:-1, None] + length * ((x + 1) / 2)
+    return points.ravel(), (length * w / 2).ravel()
+
+
+def _check_spectral_values(bands, nodes_nm, weights_nm):
+    """Validate concrete rows without reading device tracers."""
+    for name, table in (("nodes_nm", nodes_nm), ("weights_nm", weights_nm)):
+        if is_traced(table):
+            continue
+        values = np.asarray(table)
+        if values.dtype.kind not in "iuf":
+            raise ValueError(f"{name} must contain real numbers")
+        if not np.all(np.isfinite(values)):
+            at = tuple(int(i) for i in np.argwhere(~np.isfinite(values))[0])
+            raise ValueError(
+                f"{name} must be finite; {name}{list(at)} is {values[at].item()!r}"
+            )
+        nodes = name == "nodes_nm"
+        invalid = values <= 0 if nodes else values < 0
+        if np.any(invalid):
+            at = tuple(int(i) for i in np.argwhere(invalid)[0])
+            constraint = (
+                "nodes_nm must be positive" if nodes else "weights must be nonnegative"
+            )
+            raise ValueError(f"{constraint}; {name}{list(at)} is {values[at].item()!r}")
+        if not nodes:
+            totals = values.sum(axis=1, dtype=np.float64)
+            bad = np.flatnonzero(~np.isfinite(totals) | (totals <= 0))
+            if bad.size:
+                row = bad[0]
+                raise ValueError(
+                    "weights_nm must have a positive sum; "
+                    f"the sum is {float(totals[row])!r} in row {row}"
+                )
+        for i, band in enumerate(bands):
+            if band.width_nm:
+                continue
+            valid = (
+                same_wavelength(values[i, 0], band.low_nm)
+                if nodes
+                else values[i, 0] == 1
+            )
+            if values.shape[1] != 1 or not valid:
+                raise ValueError(
+                    "a monochromatic band needs one node at its wavelength "
+                    "with unit weight"
+                )
+
+
+@dataclass(frozen=True)
+class SpectralRow:
+    """Concrete wavelength rule for one band in the supplied node order.
+
+    Attributes:
+        band: Wavelength interval, or a line for an already integrated rate.
+        wavelengths_nm: Real node wavelengths in nm, excluding padding.
+        weights_nm: Integration weights in nm, or (1.0,) for a line.
+        layout_digest: Layout identity of the one-band rule, None if handmade.
+    """
+
+    band: Band
+    wavelengths_nm: tuple[float, ...]
+    weights_nm: tuple[float, ...]
+    layout_digest: str | None = None
+
+    def __post_init__(self):
+        """Freeze concrete host values and check the paired samples."""
+        nodes = tuple(map(float, self.wavelengths_nm))
+        weights = tuple(map(float, self.weights_nm))
+        if not nodes or len(nodes) != len(weights):
+            raise ValueError(
+                "a spectral row needs equally many nonempty nodes and weights"
+            )
+        _check_spectral_values((self.band,), [nodes], [weights])
+        object.__setattr__(self, "wavelengths_nm", nodes)
+        object.__setattr__(self, "weights_nm", weights)
+
+    @property
+    def relative_weights(self) -> tuple[float, ...]:
+        """Unit-sum fractions for averaging before applying source color."""
+        total = sum(self.weights_nm)
+        return tuple(weight / total for weight in self.weights_nm)
+
+
+def _layout_digest(bands, pieces):
+    """Identify exactly the selected bands and their static piece orders."""
+    if pieces is None:
+        return None
+    edges = tuple((band.low_nm, band.high_nm) for band in bands)
+    return hashlib.sha256(repr((edges, pieces)).encode()).hexdigest()
+
+
 class Quadrature(eqx.Module):
     """Shared wavelength nodes of shape (W, Q) with one row of plain weights.
 
@@ -711,7 +767,7 @@ class Quadrature(eqx.Module):
         Raises:
             ValueError: If the tables are not rectangular, a concrete node or
                 weight is not finite, a node is not positive, a weight is
-                negative, the weights do not sum to a positive value, or the
+                negative, a row lacks positive weight, or the
                 pieces do not span their bands. The message names the first
                 offending entry.
         """
@@ -730,43 +786,18 @@ class Quadrature(eqx.Module):
     def __check_init__(self):
         """Validate the rectangular tables, the weight signs and the layout."""
         shape = self.nodes_nm.shape
-        if self.nodes_nm.ndim != 2 or shape[0] != len(self.bands) or not shape[1]:
+        if (
+            not self.bands
+            or self.nodes_nm.ndim != 2
+            or shape[0] != len(self.bands)
+            or not shape[1]
+        ):
             raise ValueError(
                 "each band must have a nonempty row of nodes, shape (W, Q)"
             )
         if self.weights_nm.shape != shape:
             raise ValueError("weights_nm must match nodes_nm, shape (W, Q)")
-        for name, table in (
-            ("nodes_nm", self.nodes_nm),
-            ("weights_nm", self.weights_nm),
-        ):
-            if is_traced(table):
-                continue
-            values = np.asarray(table)
-            if not np.all(np.isfinite(values)):
-                at = tuple(int(i) for i in np.argwhere(~np.isfinite(values))[0])
-                raise ValueError(
-                    f"{name} must be finite; {name}{list(at)} is {values[at].item()!r}"
-                )
-        if not is_traced(self.nodes_nm) and bool(jnp.any(self.nodes_nm <= 0)):
-            nodes = np.asarray(self.nodes_nm)
-            at = tuple(int(i) for i in np.argwhere(nodes <= 0)[0])
-            raise ValueError(
-                f"nodes_nm must be positive; nodes_nm{list(at)} is {nodes[at].item()!r}"
-            )
-        if not is_traced(self.weights_nm) and bool(jnp.any(self.weights_nm < 0)):
-            weights = np.asarray(self.weights_nm)
-            at = tuple(int(i) for i in np.argwhere(weights < 0)[0])
-            raise ValueError(
-                f"weights must be nonnegative; weights_nm{list(at)} is "
-                f"{weights[at].item()!r}"
-            )
-        if not is_traced(self.weights_nm):
-            total = float(np.asarray(self.weights_nm).sum())
-            if not total > 0:
-                raise ValueError(
-                    f"weights_nm must have a positive sum; the sum is {total!r}"
-                )
+        _check_spectral_values(self.bands, self.nodes_nm, self.weights_nm)
         if self.pieces is not None and len(self.pieces) != len(self.bands):
             raise ValueError("pieces must hold one row per band")
         # A rule constructed by hand has no layout to check.
@@ -857,7 +888,6 @@ class Quadrature(eqx.Module):
                 check_bands(bands, allow_wide_bands=allow_wide_bands)
         breaks = _merge_breaks(spectral_breaks(*models), _break_array(breaks_nm))
         radii = _field_radii(bands, models, field_lod)
-        legendre = {}
         pieces, rows = [], []
         for band, radius in zip(bands, radii, strict=True):
             inside = breaks[
@@ -871,11 +901,7 @@ class Quadrature(eqx.Module):
             for lo, hi in pairwise(edges):
                 cycles = radius * band.center_nm * (1 / lo - 1 / hi)
                 n = _piece_order(order, cycles)
-                if n not in legendre:
-                    legendre[n] = leggauss(n)
-                nodes, unit = legendre[n]
-                length = hi - lo
-                piece_nodes = lo + length * ((nodes + 1) / 2)
+                piece_nodes, piece_weights = gauss_legendre_cells((lo, hi), n)
                 if np.any(np.diff(piece_nodes.astype(np.float32)) <= 0):
                     raise ValueError(
                         f"band {band.low_nm:g} to {band.high_nm:g} nm: the "
@@ -885,7 +911,7 @@ class Quadrature(eqx.Module):
                         "differ by rounding, widen the band, or lower the order."
                     )
                 waves.append(piece_nodes)
-                weights.append(length * unit / 2)
+                weights.append(piece_weights)
                 layout.append((lo, hi, n))
             pieces.append(tuple(layout))
             rows.append((np.concatenate(waves), np.concatenate(weights)))
@@ -916,6 +942,44 @@ class Quadrature(eqx.Module):
         band = Band(wavelength_nm, wavelength_nm)
         return cls((band,), [[band.low_nm]], [[1.0]])
 
+    @property
+    def is_monochromatic(self) -> bool:
+        """Whether this rule selects one already integrated spectral line."""
+        return len(self.bands) == 1 and self.bands[0].width_nm == 0
+
+    @property
+    def real_counts(self) -> tuple[int, ...]:
+        """Real prefix lengths, including inactive nodes with zero weight."""
+        if self.pieces is None:
+            return (self.nodes_nm.shape[1],) * len(self.bands)
+        return tuple(sum(n for _, _, n in row) for row in self.pieces)
+
+    def row(self, band_index: int) -> SpectralRow:
+        """Read one concrete band for an optical path, without padding.
+
+        Args:
+            band_index: Index in bands.
+
+        Returns:
+            Frozen host values in the same order as the corresponding planes.
+
+        Raises:
+            TypeError: If nodes or weights are traced.
+        """
+        if not is_concrete(self.nodes_nm, self.weights_nm):
+            raise TypeError(
+                "Quadrature.row requires concrete nodes and weights on the host"
+            )
+        count = self.real_counts[band_index]
+        band = self.bands[band_index]
+        pieces = None if self.pieces is None else (self.pieces[band_index],)
+        return SpectralRow(
+            band,
+            tuple(np.asarray(self.nodes_nm)[band_index, :count]),
+            tuple(np.asarray(self.weights_nm)[band_index, :count]),
+            _layout_digest((band,), pieces),
+        )
+
     def weights(self) -> jax.Array:
         """Return the (W, Q) weights in nm.
 
@@ -926,7 +990,7 @@ class Quadrature(eqx.Module):
 
     @property
     def active(self) -> jax.Array:
-        """Boolean (W, Q) mask of real nodes; False marks zero-weight padding."""
+        """Boolean (W, Q) mask of nonzero weights, excluding padding."""
         return self.weights_nm != 0
 
     @property
@@ -966,10 +1030,7 @@ class Quadrature(eqx.Module):
         available inside a traced program. It is the layout identity (see
         ``digest`` for the value identity) and is stamped as ``layout``.
         """
-        if self.pieces is None:
-            return None
-        bands = tuple((band.low_nm, band.high_nm) for band in self.bands)
-        return hashlib.sha256(repr((bands, self.pieces)).encode()).hexdigest()
+        return _layout_digest(self.bands, self.pieces)
 
     def integrate(self, values: jax.Array) -> jax.Array:
         """Sum values of shape (W, Q, ...) with the weights into (W, ...).
@@ -1092,14 +1153,6 @@ def _lagrange(nodes, points):
         for other in np.delete(nodes, i):
             basis[i] *= (points - other) / (node - other)
     return basis
-
-
-def _cells_rule(edges, n):
-    """Gauss-Legendre points and weights with n points on every cell of edges."""
-    x, w = leggauss(n)
-    length = np.diff(edges)[:, None]
-    points = edges[:-1, None] + length * (x + 1) / 2
-    return points.ravel(), (length * w / 2).ravel()
 
 
 def _compose(interpolant, size, moments, points):
@@ -1279,11 +1332,16 @@ class Reduction(eqx.Module):
         if knot_digest is None:
             knot_digest = digest_knots(grid, f"degree {degree}")
         all_nodes = np.asarray(quadrature.nodes_nm, dtype=float)
+        all_weights = np.asarray(quadrature.weights_nm)
         for w, (band, row) in enumerate(
             zip(quadrature.bands, quadrature.pieces, strict=True)
         ):
             first = 0
             for lo, hi, n in row:
+                if np.any(all_weights[w, first : first + n] <= 0):
+                    raise ValueError(
+                        "a reduction needs positive weights on every real node"
+                    )
                 piece_nodes = all_nodes[w, first : first + n]
                 first += n
                 # Quadrature.build makes no such piece; a hand-made rule can.
@@ -1430,7 +1488,7 @@ def _build_arrays(quadrature, grid, degree, interpolant):
                 (w, start, nodes[w, start:stop], weights[w, start:stop], edges)
             )
             start = stop
-    counts = [sum(n for *_, n in row) for row in quadrature.pieces]
+    counts = quadrature.real_counts
     if identity:
         slots = [
             [w * n_nodes + (j if j < counts[w] else 0) for j in range(n_nodes)]
@@ -1441,7 +1499,7 @@ def _build_arrays(quadrature, grid, degree, interpolant):
     moments, points = [], []
     for _, _, piece_nodes, piece_weights, edges in pieces:
         n = piece_nodes.size
-        x, wx = _cells_rule(edges, math.ceil((n + degree) / 2))
+        x, wx = gauss_legendre_cells(edges, math.ceil((n + degree) / 2))
         moments.append(_lagrange(piece_nodes, x) * wx / piece_weights[:, None])
         points.append(x)
     m_max = max(x.size for x in points)
@@ -1486,6 +1544,20 @@ def _tuple(rows):
     return tuple(tuple(int(x) for x in row) for row in rows)
 
 
+class ProductKey(NamedTuple):
+    """Static identity of a product of spectral factors.
+
+    Attributes:
+        model_digest: Full knot digest of the tabulated model.
+        star_digest: Full stellar knot digest, or "smooth".
+        degree: Combined polynomial degree between merged knots.
+    """
+
+    model_digest: str
+    star_digest: str
+    degree: int
+
+
 class Resolution(eqx.Module):
     """The ``Reduction`` of every tabulated source an exposure or term reads.
 
@@ -1503,11 +1575,15 @@ class Resolution(eqx.Module):
         quadratures: The quadratures the rules were built for.
         keys: Static ``(layout_digest, knot_digest)`` of each rule.
         rules: The Reductions, in the order of ``keys``.
+        product_slots: Static (layout, product key, rule index) links.
     """
 
     quadratures: tuple[Quadrature, ...] = ()
     keys: tuple[tuple[str, str], ...] = eqx.field(static=True, default=())
     rules: tuple[Reduction, ...] = ()
+    product_slots: tuple[tuple[str, ProductKey, int], ...] = eqx.field(
+        static=True, default=()
+    )
 
     def __check_init__(self):
         """Require one rule per key, and keys that name their rule."""
@@ -1516,6 +1592,63 @@ class Resolution(eqx.Module):
         for (layout, knots), rule in zip(self.keys, self.rules, strict=True):
             if (rule.layout_digest, rule.knot_digest) != (layout, knots):
                 raise ValueError("each key must be the digests of its rule")
+
+        seen = {}
+        for quadrature in self.quadratures:
+            layout = quadrature.layout_digest
+            if layout is None or not is_concrete(
+                quadrature.nodes_nm, quadrature.weights_nm
+            ):
+                continue
+            digest = quadrature.digest
+            if seen.setdefault(layout, digest) != digest:
+                raise ValueError(
+                    "two quadratures share a layout but differ in nodes or "
+                    "weights; a rule is found by the layout, so build one "
+                    "Resolution for each"
+                )
+        links = {}
+        for layout, product, slot in self.product_slots:
+            if not isinstance(product, ProductKey):
+                raise TypeError("product_key must be a ProductKey")
+            if not 0 <= slot < len(self.rules) or self.keys[slot][0] != layout:
+                raise ValueError("a product slot must point to a rule on its layout")
+            if links.setdefault((layout, product), slot) != slot:
+                raise ValueError("conflicting rules for one spectral product")
+
+    @classmethod
+    def merge(cls, *resolutions: "Resolution") -> Self:
+        """Combine independently built rules without extending table domains.
+
+        Args:
+            *resolutions: Host resolutions in read order.
+
+        Returns:
+            All quadratures in order and the first rule for each distinct key.
+            Product slots refer to the corresponding merged rules.
+
+        Raises:
+            ValueError: If one layout has conflicting quadrature values or
+                one product key names different rules on the same layout.
+        """
+        quadratures = []
+        slots = {}
+        rules = []
+        products = []
+        for resolution in resolutions:
+            quadratures.extend(resolution.quadratures)
+            for key, rule in zip(resolution.keys, resolution.rules, strict=True):
+                if key not in slots:
+                    slots[key] = len(rules)
+                    rules.append(rule)
+            for layout, product, slot in resolution.product_slots:
+                products.append((layout, product, slots[resolution.keys[slot]]))
+        return cls(
+            tuple(quadratures),
+            tuple(slots),
+            tuple(rules),
+            tuple(dict.fromkeys(products)),
+        )
 
     @classmethod
     def build(
@@ -1530,7 +1663,9 @@ class Resolution(eqx.Module):
         Args:
             quadratures: The exposure's quadrature, or a sequence of quadratures
                 (the exposure's first, then any auxiliary one).
-            *tables: Tabulated sources implementing ``SpectralTable``.
+            *tables: Tabulated sources implementing ``SpectralTable``. A
+                product may also declare a static ``product_key`` (ProductKey)
+                alongside its full merged-grid knot digest.
 
         Returns:
             The Resolution holding every rule.
@@ -1538,33 +1673,30 @@ class Resolution(eqx.Module):
         if isinstance(quadratures, Quadrature):
             quadratures = (quadratures,)
         quadratures = tuple(quadratures)
-        seen = {}
-        for quadrature in quadratures:
-            layout = quadrature.layout_digest
-            if layout is None or not is_concrete(
-                quadrature.nodes_nm, quadrature.weights_nm
-            ):
-                continue
-            if seen.setdefault(layout, quadrature.digest) != quadrature.digest:
-                raise ValueError(
-                    "two quadratures share a layout but differ in nodes or "
-                    "weights; a rule is found by the layout, so build one "
-                    "Resolution for each"
-                )
-        rules = {}
+        slots = {}
+        rules = []
+        products = []
         for table in tables:
             name = type(table).__name__
             if not isinstance(table, SpectralTable):
                 raise TypeError(f"{name} does not implement SpectralTable")
             knots, digest = _table_grid(table, name)
+            product = getattr(table, "product_key", None)
+            if product is not None and not isinstance(product, ProductKey):
+                raise TypeError("product_key must be a ProductKey")
+            if product is not None and product.degree != table.spectral_degree:
+                raise ValueError("product degree must match the table degree")
             get = getattr(table, "spectral_interpolant", None)
             interpolant = get() if callable(get) else None
             for quadrature in quadratures:
                 key = (quadrature.layout_digest, digest)
-                if key in rules:
+                slot = slots.setdefault(key, len(rules))
+                if product is not None:
+                    products.append((key[0], product, slot))
+                if slot < len(rules):
                     continue
                 try:
-                    rules[key] = Reduction.build(
+                    rule = Reduction.build(
                         quadrature,
                         knots,
                         degree=table.spectral_degree,
@@ -1573,7 +1705,10 @@ class Resolution(eqx.Module):
                     )
                 except ValueError as error:
                     raise ValueError(f"{name}: {error}") from None
-        return cls(quadratures, tuple(rules), tuple(rules.values()))
+                rules.append(rule)
+        return cls(
+            quadratures, tuple(slots), tuple(rules), tuple(dict.fromkeys(products))
+        )
 
     def _check_nodes(self, quadrature, layout):
         """Refuse a concrete quadrature that is not the one the rule was built for."""
@@ -1590,6 +1725,30 @@ class Resolution(eqx.Module):
                     "built for but other nodes or weights; build the "
                     "Resolution again over it"
                 )
+
+    def product_rule(
+        self, quadrature: Quadrature, product_key: ProductKey
+    ) -> Reduction:
+        """Read the precomputed rule of two factors without rebuilding edges.
+
+        Args:
+            quadrature: The full quadrature checked on the host before tracing.
+            product_key: Both live factor identities and their combined degree.
+
+        Returns:
+            The rule on this layout for exactly this product.
+
+        Raises:
+            LookupError: If the product was not built on these nodes and weights.
+        """
+        if not isinstance(product_key, ProductKey):
+            raise TypeError("product_key must be a ProductKey")
+        layout = quadrature.layout_digest
+        for built_layout, key, slot in self.product_slots:
+            if built_layout == layout and key == product_key:
+                self._check_nodes(quadrature, layout)
+                return self.rules[slot]
+        raise LookupError("no rule for this product on this quadrature")
 
     def rule(self, quadrature: Quadrature, table: SpectralTable) -> Reduction:
         """Return the rule of a table on a quadrature, found by static digests.

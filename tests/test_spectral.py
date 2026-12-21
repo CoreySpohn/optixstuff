@@ -2,6 +2,7 @@
 
 from itertools import pairwise
 
+import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -10,14 +11,12 @@ from hwoutils.testing import ulps
 from hypothesis import given
 from hypothesis import strategies as st
 
-from optixstuff.grids import Image, Measure, PixelGrid
 from optixstuff.spectral import (
     Band,
     Quadrature,
     SpectralBreaks,
+    SpectralRow,
     Transmission,
-    _overlap_fractions,
-    rebin_bands,
     spectral_breaks,
 )
 
@@ -171,8 +170,6 @@ def test_monochromatic_selects_an_integrated_rate():
         rule.mean(rates)
     with pytest.raises(ValueError, match="monochromatic"):
         Quadrature.build(rule.bands)
-    with pytest.raises(ValueError, match="positive-width"):
-        rebin_bands(rule.integrate(rates), rule.bands, rule.bands)
 
 
 def test_polynomial_exactness_with_declared_breaks():
@@ -227,106 +224,78 @@ def test_spectral_breaks_require_declarations_and_split_one_node_rule_at_kink():
     assert abs(float(unsplit.integrate(spectrum(unsplit.nodes_nm))[0]) - exact) > 1
 
 
-def test_rebin_conserves_total_flux():
-    """Fails if overlap weights lose flux.
+def test_log_bands_integrate_quadratic_density():
+    """Fails if logarithmic subdivisions lose integrated flux.
 
     Floating-point basis. Allow 16 operations for wavelength squaring,
-    quadrature, overlap fractions and wavelength reductions.
+    quadrature and wavelength reductions.
     """
     src_edges = Band(600.0, 700.0).split(24, "log")
-    dst_edges = Band(600.0, 700.0).split(8, "log")
     q = Quadrature.build(src_edges, order=3)
     values = q.integrate(q.nodes_nm**2)
     exact = (700.0**3 - 600.0**3) / 3
     np.testing.assert_allclose(values.sum(), exact, rtol=float(ulps(16, 1.0)), atol=0)
-    out = rebin_bands(values, src_edges, dst_edges)
-    assert out.shape == (8,)
-    np.testing.assert_allclose(
-        out.sum(), values.sum(), rtol=float(ulps(16, 1.0)), atol=0
-    )
 
 
-def test_rebin_nested_grid_equals_reshape_sum():
-    """On an exactly nested grid the overlap rebin reduces to reshape-sum.
+@vv.case("optical-throughput", "code-verification")
+def test_constant_density_unequal_bands():
+    """Fails if a flux fraction is integrated as a density or counts padding.
 
-    Floating-point basis. Allow eight operations for the two sums over four
-    weighted source cells and the overlap scaling.
+    Binary-exact midpoint weights give 2 and 7 nm of support.
     """
-    edges = Band(600.0, 700.0).split(8, "log")
-    n = len(edges)
-    edges_hi = tuple(sub for band in edges for sub in band.split(4, "log"))
-    vals = (jnp.arange(n * 4, dtype=float) + 1.0) ** 1.3
-    out = rebin_bands(vals, edges_hi, edges)
-    np.testing.assert_allclose(
-        out, vals.reshape(n, 4).sum(axis=1), rtol=float(ulps(8, 1.0)), atol=0
-    )
+    q = Quadrature.build((Band(500, 502), Band(600, 607)), order=1, breaks_nm=[602])
+    assert q.real_counts == (1, 2)
+    np.testing.assert_array_equal(q.integrate(jnp.full((2, 2), 3.0)), [6, 21])
+    for i, expected in enumerate(((2.0,), (2.0, 5.0))):
+        row = q.row(i)
+        assert row.band == q.bands[i]
+        assert row.layout_digest == q.band(i).layout_digest
+        assert row.weights_nm == expected
+        assert sum(row.relative_weights) == 1
+        assert np.dot(row.relative_weights, [0.5] * len(expected)) == 0.5
+    assert q.row(0).wavelengths_nm == (501,)
+    with pytest.raises(TypeError, match="concrete"):
+        jax.jit(lambda rule: rule.row(0))(q)
 
 
-def test_rebin_along_cube_axis():
-    """Rebinning applies along the chosen axis of a (n_wav, ny, nx) cube.
+@vv.case("optical-throughput", "code-verification")
+def test_nonflat_colour_changes_band_image():
+    """Fails if an inactive real node is dropped or color is normalized away.
 
-    Floating-point basis. Allow 12 operations for overlap fractions and the
-    two reductions over the source and target wavelength axes.
+    Test-only copy of the original polychromatic path scale per plane.
+    All inputs and products are binary fractions.
     """
-    src_edges = Band(600.0, 700.0).split(12, "log")
-    dst_edges = Band(600.0, 700.0).split(4, "log")
-    cube = jax.random.uniform(jax.random.PRNGKey(0), (12, 3, 2))
-    out = rebin_bands(cube, src_edges, dst_edges, axis=0)
-    assert out.shape == (4, 3, 2)
-    np.testing.assert_allclose(
-        out.sum(axis=0), cube.sum(axis=0), rtol=float(ulps(12, 1.0)), atol=0
-    )
+    q = Quadrature((Band(500, 504),), [[503, 502, 501]], [[3, 0, 1]])
+    row = q.row(0)
+    assert row.layout_digest is None
+    assert row.wavelengths_nm == (503, 502, 501)
+    color = np.array([2, 3, 0.5])
+    images = np.array([[1, 0], [1, 1], [0, 1]])
+    weights = (3, 0, 1)
+    old = sum((w / sum(weights)) * color[k] * images[k] for k, w in enumerate(weights))
+    result = (row.relative_weights * color) @ images
+    np.testing.assert_array_equal(result, old)
+    np.testing.assert_array_equal(result, [1.5, 0.125])
 
 
-def test_rebin_partial_overlap_takes_fraction():
-    """A destination bin covering half a source bin takes half its flux."""
-    out = rebin_bands(jnp.array([2.0]), (Band(1.0, 2.0),), (Band(1.0, 1.5),))
-    assert jnp.allclose(out, jnp.array([1.0]))
-
-
-def test_overlap_fractions_irregular_intervals():
-    """Fails if widths or empty cells are mishandled; exact binary fractions.
-
-    Zero-width source intervals carry no flux.
-    """
-    fractions = _overlap_fractions(
-        jnp.array([0.0, 2.0, 6.0]),
-        jnp.array([2.0, 6.0, 6.0]),
-        jnp.array([-1.0, 1.0, 6.0]),
-        jnp.array([1.0, 4.0, 8.0]),
-    )
-    np.testing.assert_array_equal(
-        fractions, [[0.5, 0.0, 0.0], [0.5, 0.5, 0.0], [0.0, 0.0, 0.0]]
-    )
-
-
-def test_rebin_image_metadata_and_axes():
-    """Fails if rebin changes metadata or spatial axes; exact sums of integers."""
-    src = (Band(1.0, 2.0), Band(2.0, 3.0))
-    dst = (Band(1.0, 3.0),)
-    data = jnp.arange(24.0).reshape(3, 2, 2, 2)
-    image = Image(
-        data,
-        PixelGrid.pupil(2),
-        leading_axes=("sample", "band"),
-        measure=Measure.integral(),
-        quantity="photon",
-        reconstruction="nearest",
-    )
-    out = rebin_bands(image, src, dst, axis=-3)
-    np.testing.assert_array_equal(out.data, np.asarray(data).sum(axis=1, keepdims=True))
-    assert out.grid == image.grid
-    assert out.leading_axes == image.leading_axes
-    assert (out.measure, out.quantity, out.reconstruction) == (
-        image.measure,
-        image.quantity,
-        image.reconstruction,
-    )
-    np.testing.assert_array_equal(
-        rebin_bands(data, src, dst, axis=1),
-        out.data,
-    )
-    with pytest.raises(ValueError, match="leading Image axis"):
-        rebin_bands(image, src, dst, axis=-1)
-    with pytest.raises(ValueError, match="source bands"):
-        rebin_bands(data, src, dst, axis=0)
+@vv.case("optical-throughput", "code-verification")
+def test_line_measure():
+    """Fails if a unit-width continuum is mistaken for a line of unit mass."""
+    line = Quadrature.monochromatic(501.1)
+    continuum = Quadrature.build((Band(501, 502),), order=1)
+    assert line.is_monochromatic and not continuum.is_monochromatic
+    assert line.row(0).relative_weights == continuum.row(0).relative_weights == (1,)
+    for nodes, weights in (((501,), (2,)), ((500,), (1,)), ((501, 501), (1, 0))):
+        with pytest.raises(ValueError, match="monochromatic"):
+            Quadrature((Band(501, 501),), [nodes], [weights])
+    for nodes, weights in (
+        ((), ()),
+        ((500,), (1, 2)),
+        ((0,), (1,)),
+        ((np.nan,), (1,)),
+        ((500,), (np.inf,)),
+        ((500,), (0,)),
+        ((500,), (-1,)),
+    ):
+        with pytest.raises(ValueError):
+            SpectralRow(Band(499, 501), nodes, weights)

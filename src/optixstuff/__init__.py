@@ -67,9 +67,11 @@ from optixstuff.epoch_state import (
 from optixstuff.exposure import Exposure, FramePlan, Pointing, RampPlan, frames_for_time
 from optixstuff.grids import (
     PLANE_QUANTITIES,
+    GridRelation,
     Image,
     Measure,
     PixelGrid,
+    can_reconstruct,
     plane_power,
     plane_unit,
     require_band_limit,
@@ -138,7 +140,15 @@ from optixstuff.speckle import (
     LinearSpeckleField,
     SpeckleRealization,
 )
-from optixstuff.spectral import Band, Quadrature, Reduction, Resolution
+from optixstuff.spectral import (
+    Band,
+    ProductKey,
+    Quadrature,
+    Reduction,
+    Resolution,
+    SpectralRow,
+    gauss_legendre_cells,
+)
 from optixstuff.status import (
     HEAD_ACCURACY,
     INFEASIBLE_RATE,
@@ -208,6 +218,7 @@ __all__ = [  # noqa: RUF022
     "HostRecords",
     "INFEASIBLE_RATE",
     "IdealDetector",
+    "GridRelation",
     "Image",
     "IndexBasis",
     "Instrument",
@@ -230,6 +241,7 @@ __all__ = [  # noqa: RUF022
     "PixelDiscrepancy",
     "PixelGrid",
     "Placement",
+    "can_reconstruct",
     "plane_power",
     "plane_unit",
     "Pointing",
@@ -238,6 +250,7 @@ __all__ = [  # noqa: RUF022
     "ProductGrids",
     "PsfletPack",
     "TEMPLATE_ORIGIN",
+    "ProductKey",
     "Quadrature",
     "RampPlan",
     "Rates",
@@ -252,6 +265,7 @@ __all__ = [  # noqa: RUF022
     "SimplePupil",
     "SourcePSFs",
     "SpeckleRealization",
+    "SpectralRow",
     "SpectralSampling",
     "Telescope",
     "TelescopeEpoch",
@@ -278,6 +292,7 @@ __all__ = [  # noqa: RUF022
     "exposure_time",
     "frames_for_time",
     "gain_stamps",
+    "gauss_legendre_cells",
     "hardware_facts",
     "is_refined_with_margin",
     "l2_norm",

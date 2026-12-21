@@ -3,6 +3,7 @@
 from dataclasses import FrozenInstanceError, replace
 
 import equinox as eqx
+import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -16,6 +17,7 @@ from hwoutils.testing import precision_pair, ulps
 from optixstuff.grids import (
     Frame,
     GridArray,
+    GridRelation,
     Image,
     Measure,
     PixelGrid,
@@ -145,8 +147,6 @@ def test_frame_conversion_and_native_geometry(frame):
     np.testing.assert_allclose(
         restored.basis, offaxis.basis, rtol=6 * eps(np.float64), atol=0
     )
-    assert grid.is_native(550) and not grid.is_native(600)
-    assert not angular.is_native(550)
     with pytest.raises(ValueError, match="convention"):
         Frame(550, 7.2, "unknown")
     with pytest.raises(ValueError, match="positive"):
@@ -994,7 +994,7 @@ def test_coverage_requires_whole_footprint_and_margin_matches_resample():
     Floating-point basis. Allow 32 operations at unit scale for the affine
     map, cubic weights in both axes and accumulation. Coverage is exact.
     """
-    from optixstuff.grids import coverage, reconstruction_margin
+    from optixstuff.grids import coverage
 
     source = PixelGrid.regular((16, 16), 1.0, "arcsec")
     ones = Image(jnp.ones(source.shape), source, (), Measure.intensive(), "1")
@@ -1012,7 +1012,7 @@ def test_coverage_requires_whole_footprint_and_margin_matches_resample():
     refined = PixelGrid.regular((32, 32), 0.5, "arcsec")
     for target in (shifted, refined):
         for name in ("nearest", "linear", "cubic", "cubic_spline", "band_limited"):
-            mask = coverage(source, target, reconstruction_margin(name))
+            mask = coverage(source, target, reconstruction=name, measure=ones.measure)
             assert mask.any()
             actual = resample(ones, target, reconstruction=name).data
             if name == "band_limited":
@@ -1021,12 +1021,8 @@ def test_coverage_requires_whole_footprint_and_margin_matches_resample():
             np.testing.assert_allclose(
                 actual[mask], 1.0, rtol=0, atol=float(ulps(32, 1.0))
             )
-    assert [
-        reconstruction_margin(n)
-        for n in ("nearest", "linear", "cubic", "cubic_spline", "band_limited")
-    ] == [0.0, 0.5, 2.0, 2.0, 2.0]
     with pytest.raises(ValueError):
-        reconstruction_margin("sinc")
+        coverage(source, shifted, reconstruction="sinc", measure=ones.measure)
 
 
 # The read margin of `coverage`: a product cropped to a centred window must read
@@ -1148,10 +1144,10 @@ def test_coverage_read_margin_aligned_pixels(width, rec, shift):
 @pytest.mark.parametrize("rec", ["linear", "cubic"])
 def test_coverage_read_margin_sampling_branch_equals_reconstruction_margin(rec):
     """Fails if a read that samples gets any margin but the reconstruction's."""
-    from optixstuff.grids import coverage, reconstruction_margin
+    from optixstuff.grids import coverage
 
     _, _, covered, _, _, crop_grid, detector = _read_case(rec, (0.25, 0.25))
-    expected = coverage(crop_grid, detector, reconstruction_margin(rec))
+    expected = coverage(crop_grid, detector, _SAMPLING_MARGIN[rec])
     assert np.array_equal(covered, expected)
 
 
@@ -1215,12 +1211,12 @@ def test_coverage_read_margin_density_is_the_sampling_margin(width, rec):
     A density is always sampled at pixel centers, so a coarse pixel keeps the
     reconstruction margin and is not shrunk by the deposit reach.
     """
-    from optixstuff.grids import coverage, reconstruction_margin
+    from optixstuff.grids import coverage
 
     full, cut, covered, _, _, crop_grid, detector = _read_case(
         rec, (width, width), shift=0.13, kind="density"
     )
-    sampling = coverage(crop_grid, detector, reconstruction_margin(rec))
+    sampling = coverage(crop_grid, detector, _SAMPLING_MARGIN[rec])
     assert np.array_equal(covered, sampling)
     assert np.abs(cut - full)[covered].max() <= ulps(64, np.abs(full).max())
 
@@ -1448,3 +1444,76 @@ def test_padded_refinement_keeps_every_native_footprint_on_a_sheared_crop():
     for bad in ((0, 0), (1, -1), (1.5, 0)):
         with pytest.raises((ValueError, TypeError)):
             native.refined(*bad)
+
+
+@vv.case("coronagraph-table-contract", "code-verification")
+def test_relation_to_recovers_refined_grid():
+    """Fails if a native center is read half a cell early on even refinements.
+
+    Exact algebra on binary centers. Compare with the old first-index
+    expression on rectangular grids of both parities.
+    """
+    for shape in ((3, 6), (4, 5)):
+        coarse = PixelGrid.regular(shape, 0.3, "arcsec")
+        for q in range(1, 6):
+            for margin in range(4):
+                fine = coarse.refined(q, margin)
+                relation = fine.relation_to(coarse)
+                # Test-only copy of the original phased decimator coordinates.
+                first = np.array([fine.center_x, fine.center_y]) - q * np.array(
+                    [coarse.center_x, coarse.center_y]
+                )
+                assert relation.factor_xy == (q, q)
+                assert relation.start_xy == tuple(np.floor(first))
+                assert relation.phase_xy == tuple(first % 1)
+                assert relation.phase_xy == ((q - 1) % 2 / 2,) * 2
+                assert fine.is_refinement_of(coarse, margin=margin)
+                assert not fine.is_refinement_of(coarse, margin=margin + 1)
+    shifted = replace(fine, center_x=fine.center_x + 0.5)
+    assert shifted.relation_to(coarse).phase_xy == (0.5, 0)
+    assert not shifted.is_refinement_of(coarse, margin=3)
+
+
+@vv.case("coronagraph-table-contract", "code-verification")
+def test_grid_relation():
+    """Fails on an axis swap, lost reflection or out-of-bounds final center."""
+    fine = PixelGrid((9, 8), 3.25, 5.5, ((-1, 0.5), (0, 1)), "pixel")
+    coarse = PixelGrid((2, 4), 1.5, 1, ((-2, 1.5), (0, 3)), "pixel")
+    assert fine.relation_to(coarse) == GridRelation((2, 3), (0, 2), (0.25, 0.5))
+    assert not fine.is_refinement_of(coarse, margin=0)
+    for other in (
+        replace(coarse, unit="meter"),
+        replace(coarse, orientation=SkyOrientation(0)),
+        replace(coarse, basis=((2, 1.5), (0, 3))),
+        replace(coarse, basis=((-2.1, 1.5), (0, 3))),
+        replace(coarse, shape=(3, 4)),
+        replace(coarse, center_x=2),
+    ):
+        with pytest.raises(ValueError):
+            fine.relation_to(other)
+    with pytest.raises(ValueError):
+        coarse.relation_to(fine)
+    with pytest.raises(ValueError):
+        fine.is_refinement_of(coarse, margin=-1)
+
+
+@vv.case("coronagraph-table-contract", "code-verification")
+def test_registration_tolerance_at_zero_centre(frame):
+    """Fails if pixel slack scales to zero or basis slack has a unit floor."""
+    grid = PixelGrid.regular((3, 6), 1e-12, "arcsec", center=(0, 2))
+    close = replace(grid, center_x=1e-12, center_y=2 + 1.5e-9)
+    assert grid.same_registration(close) and close.same_registration(grid)
+    assert not grid.same_registration(replace(grid, center_x=1.1e-9))
+    # Test-only old additive tolerance admitted this 2.5e-9 pixel shift.
+    assert np.allclose(2 + 2.5e-9, 2, rtol=1e-9, atol=1e-9)
+    assert not grid.same_registration(replace(grid, center_y=2 + 2.5e-9))
+    assert grid.same_registration(replace(grid, basis=((1e-12, 1e-22), (0, 1e-12))))
+    for other in (
+        replace(grid, shape=(6, 3)),
+        replace(grid, basis=((0, -1e-12), (1e-12, 0))),
+        replace(grid, basis=((1e-12, 1e-19), (0, 1e-12))),
+        replace(grid, frame=frame),
+        replace(grid, orientation=SkyOrientation(0)),
+        replace(grid, unit="meter"),
+    ):
+        assert not grid.same_registration(other)

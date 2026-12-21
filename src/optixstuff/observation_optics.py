@@ -25,8 +25,6 @@ __all__ = [
     "is_refined_with_margin",
 ]
 
-GRID_RTOL = 1e-9  # tol: algorithm, grids built from exact integer ratios
-
 
 class AbstractObservationOptics(eqx.Module):
     """The builder protocol of one instrument's optics.
@@ -181,40 +179,18 @@ class AbstractObservationOptics(eqx.Module):
         """
 
 
-def _same_grid(a: PixelGrid, b: PixelGrid) -> bool:
-    """Whether two host grids agree to the grid-ratio tolerance."""
-    return (
-        a.shape == b.shape
-        and (a.unit, a.frame, a.orientation) == (b.unit, b.frame, b.orientation)
-        and np.allclose(a.basis, b.basis, rtol=GRID_RTOL, atol=0)
-        and np.allclose(
-            (a.center_x, a.center_y),
-            (b.center_x, b.center_y),
-            rtol=GRID_RTOL,
-            atol=GRID_RTOL,
-        )
-    )
-
-
 def is_refined_with_margin(fine: PixelGrid, grid: PixelGrid, margin_px: int) -> bool:
-    """Whether ``fine`` is ``grid.refined(q, margin_px)`` for an integer ``q >= 1``.
-
-    The one test of the margin and refinement contract of ``node_fractions``,
-    shared by ``check_node_images`` and the detectors that integrate the images.
+    """Use fine.is_refinement_of(grid, margin=margin_px).
 
     Args:
-        fine: Grid of the fine image.
-        grid: Native target grid.
-        margin_px: Native pixels of real field beyond the crop on every side.
+        fine: Candidate fine grid.
+        grid: Native detector grid.
+        margin_px: Padding on each side in native pixels.
 
     Returns:
-        True when ``fine`` is the native grid padded by ``margin_px`` and
-        refined by an integer.
+        Whether the padded grid matches the fine grid after subdivision.
     """
-    factor, rest = divmod(fine.shape[0], grid.shape[0] + 2 * margin_px)
-    return (
-        rest == 0 and factor >= 1 and _same_grid(fine, grid.refined(factor, margin_px))
-    )
+    return fine.is_refinement_of(grid, margin=margin_px)
 
 
 def check_node_images(
@@ -254,7 +230,7 @@ def check_node_images(
             f"node_fractions returned {images.data.shape[:2]} source and node "
             f"images for {(n_sources, n_nodes)}"
         )
-    if not is_refined_with_margin(images.grid, grid, margin_px):
+    if not images.grid.is_refinement_of(grid, margin=margin_px):
         raise ValueError(
             f"the node images are on a grid of shape {images.grid.shape} that is "
             f"not the native grid {grid.shape} padded by margin_px={margin_px} and "

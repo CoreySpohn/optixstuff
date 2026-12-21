@@ -47,7 +47,7 @@ def contrast(wavelength_nm):
 
 
 def legendre_row(pieces):
-    """Nodes and weights of Gauss-Legendre rules on (low, high, order) pieces."""
+    """Test-only copy of the original per-piece Gauss-Legendre expressions."""
     waves, weights = [], []
     for lo, hi, n in pieces:
         x, w = leggauss(n)
@@ -557,10 +557,10 @@ def test_all_zero_weights_are_refused_naming_the_sum():
         Quadrature((BAND, BAND), [[450.0, 550.0]] * 2, np.zeros((2, 2)))
 
 
-def test_a_zero_weight_band_among_positive_ones_is_accepted():
-    """Fails if the sum check turns per band (a zero-width band weighs zero)."""
-    rule = Quadrature((BAND, BAND), [[450.0], [550.0]], [[1.0], [0.0]])
-    assert float(rule.weights_nm.sum()) == 1.0
+def test_a_zero_weight_band_among_positive_ones_is_refused():
+    """Fails if a second row hides an undefined relative weight vector."""
+    with pytest.raises(ValueError, match=r"positive sum.*row 1"):
+        Quadrature((BAND, BAND), [[450.0], [550.0]], [[1.0], [0.0]])
 
 
 def test_a_traced_weight_sum_is_not_checked():

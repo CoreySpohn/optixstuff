@@ -11,10 +11,12 @@ by 256 cells of 0.25 lambda/D, the density at each cell center.
 
 import itertools
 
+import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils import kernels
 from hwoutils.constants import arcsec2rad
 from hwoutils.testing import ulps
 from scipy import special
@@ -922,3 +924,36 @@ def test_traced_orientation_that_differs_raises():
     np.testing.assert_allclose(
         jax.jit(scaled)(0.7), scaled(0.7), rtol=float(ulps(128, 1.0)), atol=0
     )
+
+
+@vv.regression
+def test_reconstruction_kernel_parity(precision):
+    """Fails if moving the cardinal bases changes their normalization.
+
+    Test-only original polynomials on each positive half, reflected for the
+    negative half. Allow 32 ulps of unit mass for cancellation in the old
+    quartic tails. The independent polynomial image tests check the reads.
+    """
+    t = np.arange(-16, 17, dtype=precision) / 8
+    d = abs(t)
+    hat = np.where(d < 1, 1 - (1 - d) ** 2 / 2, 1)
+    keys = np.where(
+        d < 1,
+        0.5 + d - 5 * d**3 / 6 + 3 * d**4 / 8,
+        1 / 3 + 2 * d - 2 * d**2 + 5 * d**3 / 6 - d**4 / 8,
+    )
+    spline = np.where(
+        d < 1,
+        0.5 + 2 * d / 3 - d**3 / 3 + d**4 / 8,
+        1 - (2 - d) ** 4 / 24,
+    )
+    mass = np.where(d < 1, 2 / 3 - d**2 + d**3 / 2, (2 - d) ** 3 / 6)
+    tol = ulps(32, precision.type(1))
+    np.testing.assert_allclose(kernels.cardinal_cubic(t, xp=np), mass, rtol=0, atol=tol)
+    for primitive, old in (
+        (kernels.hat_primitive, hat),
+        (kernels.keys_primitive, keys),
+        (kernels.cardinal_cubic_primitive, spline),
+    ):
+        expected = np.where(t < 0, 1 - old, old)
+        np.testing.assert_allclose(primitive(t, xp=np), expected, rtol=0, atol=tol)

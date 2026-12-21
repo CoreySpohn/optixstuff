@@ -13,6 +13,7 @@ import re
 from itertools import pairwise
 
 import equinox as eqx
+import ineedvalidation as vv
 import interpax
 import jax
 import jax.numpy as jnp
@@ -30,6 +31,7 @@ from optixstuff.spectral import (
     Band,
     Knots,
     ProductEdges,
+    ProductKey,
     Quadrature,
     Reduction,
     Resolution,
@@ -37,6 +39,7 @@ from optixstuff.spectral import (
     _build_arrays,
     as_knots,
     digest_knots,
+    gauss_legendre_cells,
 )
 
 
@@ -46,6 +49,7 @@ class Tabulated(eqx.Module):
     knots: Knots = eqx.field(static=True, converter=as_knots)
     values: jax.Array = eqx.field(converter=as_float_leaf)
     method: str = eqx.field(static=True, default="linear")
+    product_key: ProductKey | None = eqx.field(static=True, default=None)
 
     @property
     def knot_digest(self):
@@ -730,3 +734,87 @@ def test_resolution_refuses_a_quadrature_with_the_layout_and_other_weights(phoen
         resolution.rule(other, table)
     with pytest.raises(ValueError, match="share a layout"):
         Resolution.build((base, other), table)
+
+
+@vv.case("optical-throughput", "code-verification")
+def test_piece_quadrature():
+    """Fails if cells merge, weights lose units or an edge is counted twice.
+
+    A cubic integrates exactly at order two. Allow 32 host ulps for evaluation
+    of the polynomial and quadrature in the shifted coordinate.
+    """
+    edges = np.array([500, 501, 501.00001, 503])
+    x, w = gauss_legendre_cells(edges, 2)
+    # gauss_cells is the test-only copy of the original reduction rule.
+    old_x, old_w = gauss_cells(edges, 2)
+    np.testing.assert_array_equal(x, old_x)
+    np.testing.assert_array_equal(w, old_w)
+    np.testing.assert_array_max_ulp(np.dot(w, (x - 500) ** 3), 81 / 4, maxulp=32)
+    for bad in ([0, 1], [500], [1, 1], [2, 1], [1, np.inf]):
+        with pytest.raises(ValueError):
+            gauss_legendre_cells(bad, 2)
+    with pytest.raises(ValueError, match="positive"):
+        gauss_legendre_cells(edges, 0)
+
+
+def test_parity_scene_resolution():
+    """Fails if merge synthesizes a cross-product or replaces the first rule.
+
+    Compare keys, order and rule identity with the old two-builder loop.
+    """
+    science = Quadrature.build((Band(510, 530),))
+    calibration = Quadrature.build((Band(600, 620),))
+    star = Tabulated([500, 630], [1, 2])
+    planet = Tabulated([510, 530], [0, 1])
+    extra = Resolution.build(calibration, star)
+    for groups in (
+        (Resolution.build(science, planet),),
+        (Resolution.build(science, planet, star), extra, extra),
+    ):
+        # Test-only copy of the original science and calibration merge.
+        keys, rules, quadratures = [], [], []
+        for group in groups:
+            quadratures.extend(group.quadratures)
+            for key, rule in zip(group.keys, group.rules, strict=True):
+                if key not in keys:
+                    keys.append(key)
+                    rules.append(rule)
+        merged = Resolution.merge(*groups)
+        assert merged.keys == tuple(keys)
+        assert merged.quadratures == tuple(quadratures)
+        assert all(a is b for a, b in zip(merged.rules, rules, strict=True))
+        with pytest.raises(LookupError):
+            merged.rule(calibration, planet)
+    assert Resolution.merge().keys == ()
+
+
+def test_product_rule_under_jit():
+    """Fails if a link is stale after merging or matches only a digest prefix."""
+    q = Quadrature.build((Band(510, 530),), order=2)
+    key = ProductKey("model:abc", "smooth", 1)
+    product = Tabulated([510, 520, 530], [1, 2, 1], product_key=key)
+    extra = Resolution.build(q, product)
+    first = Resolution.build(q, Tabulated([510, 530], [1, 2]))
+    merged = Resolution.merge(first, extra)
+    assert merged.product_rule(q, key) is extra.rule(q, product)
+    read = eqx.filter_jit(lambda res, rule: res.product_rule(rule, key).blocks)
+    np.testing.assert_array_equal(read(merged, q), extra.rules[0].blocks)
+    for wrong in (
+        key._replace(model_digest="model:ab"),
+        key._replace(star_digest="star"),
+        key._replace(degree=2),
+    ):
+        with pytest.raises(LookupError):
+            merged.product_rule(q, wrong)
+    altered = eqx.tree_at(lambda r: r.weights_nm, q, q.weights_nm.at[0, 0].multiply(2))
+    with pytest.raises(LookupError, match="other nodes or weights"):
+        merged.product_rule(altered, key)
+    with pytest.raises(ValueError, match="share a layout"):
+        Resolution.merge(merged, Resolution.build(altered))
+    moved = Tabulated([510, 521, 530], [1, 2, 1], product_key=key)
+    with pytest.raises(ValueError, match="conflicting"):
+        Resolution.merge(merged, Resolution.build(q, moved))
+    inactive = eqx.tree_at(lambda r: r.weights_nm, q, q.weights_nm.at[0, 0].set(0))
+    assert inactive.row(0).relative_weights == (0, 1)
+    with pytest.raises(ValueError, match="positive weights"):
+        Resolution.build(inactive, product)

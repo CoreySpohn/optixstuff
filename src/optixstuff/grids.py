@@ -16,6 +16,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils import kernels
 from hwoutils.constants import arcsec2rad, two_pi
 from hwoutils.conversions import lambda_d_to_arcsec
 from hwoutils.leaves import as_leaf, canonical, holds_tracer, is_traced
@@ -23,6 +24,29 @@ from hwoutils.map_coordinates import map_coordinates
 from hwoutils.numerics import COARSEST, eps
 from hwoutils.precision import float_dtype, like, precision_of
 from hwoutils.radial import get_center
+
+_GRID_RTOL = 1e-9  # tol: algorithm, relative basis and pixel registration
+
+
+class GridRelation(NamedTuple):
+    """Coarse pixel centers expressed as fine indices, in (x, y) order.
+
+    Attributes:
+        factor_xy: Positive integer steps between successive centers.
+        start_xy: Integer parts of the first center's fine indices.
+        phase_xy: Fractional parts in [0, 1), added to the start.
+    """
+
+    factor_xy: tuple[int, int]
+    start_xy: tuple[int, int]
+    phase_xy: tuple[float, float]
+
+
+def _same_basis(first, second):
+    """Compare each physical axis relative to the larger column length."""
+    a, b = np.asarray(first), np.asarray(second)
+    scale = np.maximum(np.hypot(*a), np.hypot(*b))
+    return bool(np.all(np.hypot(*(a - b)) <= _GRID_RTOL * scale))
 
 
 class _XY(NamedTuple):
@@ -381,6 +405,99 @@ class PixelGrid:
             self.orientation,
         )
 
+    def same_registration(self, other: "PixelGrid") -> bool:
+        """Compare host grids for registration, allowing construction roundoff.
+
+        Args:
+            other: Grid expressed in the same physical coordinates.
+
+        Returns:
+            Whether shape, unit, frame and orientation agree exactly, basis
+            columns to 1e-9 relative and centers to 1e-9 times the larger
+            coordinate magnitude or one pixel, whichever is greater.
+        """
+        return (
+            self.shape == other.shape
+            and (self.unit, self.frame, self.orientation)
+            == (other.unit, other.frame, other.orientation)
+            and _same_basis(self.basis, other.basis)
+            and math.isclose(
+                self.center_x, other.center_x, rel_tol=_GRID_RTOL, abs_tol=_GRID_RTOL
+            )
+            and math.isclose(
+                self.center_y, other.center_y, rel_tol=_GRID_RTOL, abs_tol=_GRID_RTOL
+            )
+        )
+
+    def is_refinement_of(self, coarse: "PixelGrid", *, margin: int) -> bool:
+        """Check a symmetric, cell-preserving refinement on the host.
+
+        Args:
+            coarse: Grid before padding and subdivision.
+            margin: Nonnegative padding on each side in coarse pixels.
+
+        Returns:
+            Whether one integer factor reproduces both axes and their centers.
+        """
+        margin = index(margin)
+        if margin < 0:
+            raise ValueError("margin must be nonnegative")
+        factor, rest = divmod(self.shape[0], coarse.shape[0] + 2 * margin)
+        return (
+            rest == 0
+            and factor >= 1
+            and self.same_registration(coarse.refined(factor, margin))
+        )
+
+    def relation_to(self, coarse: "PixelGrid") -> GridRelation:
+        """Locate the coarse centers in this fine grid on the host.
+
+        Args:
+            coarse: Grid in the same unit, frame and orientation.
+
+        Returns:
+            Along either axis, center k is at start + phase + factor * k.
+            Even cell-preserving refinements have a half-sample phase.
+
+        Raises:
+            ValueError: If the axes are incompatible, a step is not a positive
+                integer multiple, or a center lies outside the fine array.
+        """
+        if (self.unit, self.frame, self.orientation) != (
+            coarse.unit,
+            coarse.frame,
+            coarse.orientation,
+        ):
+            raise ValueError("grids must share unit, frame and orientation")
+        fine = np.asarray(self.basis)
+        ratios = np.hypot(*coarse.basis) / np.hypot(*fine)
+        factors = tuple(map(round, ratios))
+        if min(factors) < 1 or not _same_basis(fine * factors, coarse.basis):
+            raise ValueError(
+                "coarse basis must be positive integer multiples of the fine axes"
+            )
+
+        starts, phases = [], []
+        for axis, (q, fine_c, coarse_c) in enumerate(
+            zip(
+                factors,
+                (self.center_x, self.center_y),
+                (coarse.center_x, coarse.center_y),
+                strict=True,
+            )
+        ):
+            first = fine_c - q * coarse_c
+            nearest = round(first)
+            if math.isclose(first, nearest, rel_tol=_GRID_RTOL, abs_tol=_GRID_RTOL):
+                first = float(nearest)
+            last = first + q * (coarse.shape[1 - axis] - 1)
+            if first < 0 or last > self.shape[1 - axis] - 1 + _GRID_RTOL:
+                raise ValueError("fine grid must contain every coarse pixel center")
+            start = math.floor(first)
+            starts.append(start)
+            phases.append(first - start)
+        return GridRelation(factors, tuple(starts), tuple(phases))
+
     def padded(self, margin: int) -> "PixelGrid":
         """Return this grid with ``margin`` native pixels added on every side.
 
@@ -601,20 +718,6 @@ class PixelGrid:
             "lod",
             frame,
             self.orientation,
-        )
-
-    def is_native(self, wavelength_nm):
-        """Whether this is a lod grid at its frame's reference wavelength.
-
-        Args:
-            wavelength_nm: Wavelength in nm.
-
-        Returns:
-            True for a lod grid whose frame reference wavelength equals the
-            wavelength.
-        """
-        return (
-            self.unit == "lod" and wavelength_nm == self.frame.reference_wavelength_nm
         )
 
 
@@ -905,6 +1008,24 @@ class Image(GridArray):
         return Image.tree_unflatten(metadata, (data,))
 
 
+def can_reconstruct(cutoff_cycles_per_sample: tuple[float, float]) -> bool:
+    """Test a frequency box against the reconstruction limit on the host.
+
+    Args:
+        cutoff_cycles_per_sample: The (x, y) cutoff after mapping to the
+            output grid, in cycles per output sample.
+
+    Returns:
+        Whether both components fit within Nyquist, allowing 32 float64
+        epsilons of relative roundoff in the grid map. Collection with a
+        Fourier response requires the stricter limit in require_band_limit.
+    """
+    limit = 0.5 * (1 + 32 * np.finfo(float).eps)
+    return len(cutoff_cycles_per_sample) == 2 and all(
+        0 <= value <= limit for value in cutoff_cycles_per_sample
+    )
+
+
 def require_band_limit(image: Image) -> tuple[float, float]:
     """Return the declared cutoff of a band-limited image, strictly sub-Nyquist.
 
@@ -1056,100 +1177,10 @@ def _box_antiderivative(t, xp):
     )
 
 
-def _hat_antiderivative(t, xp):
-    """Integral of the linear kernel from -inf to t, piecewise in t."""
-    return xp.where(
-        t < -1.0,
-        t.dtype.type(0),
-        xp.where(
-            t < 0.0,
-            0.5 * (t + 1.0) ** 2,
-            xp.where(t < 1.0, 1.0 - 0.5 * (1.0 - t) ** 2, t.dtype.type(1)),
-        ),
-    )
-
-
-def _keys_antiderivative(t, xp):
-    """Integral of the Keys cubic (a = -1/2) from -inf to t, piecewise in t."""
-    t2 = t * t
-    t3 = t2 * t
-    t4 = t2 * t2
-    return xp.where(
-        t < -2.0,
-        t.dtype.type(0),
-        xp.where(
-            t < -1.0,
-            t4 / 8 + 5 * t3 / 6 + 2 * t2 + 2 * t + 2 / 3,
-            xp.where(
-                t < 0.0,
-                0.5 + t - 5 * t3 / 6 - 3 * t4 / 8,
-                xp.where(
-                    t < 1.0,
-                    0.5 + t - 5 * t3 / 6 + 3 * t4 / 8,
-                    xp.where(
-                        t < 2.0,
-                        1 / 3 + 2 * t - 2 * t2 + 5 * t3 / 6 - t4 / 8,
-                        t.dtype.type(1),
-                    ),
-                ),
-            ),
-        ),
-    )
-
-
-def _bspline(t, xp):
-    """Cubic B-spline kernel, piecewise in t."""
-    t2 = t * t
-    t3 = t2 * t
-    return xp.where(
-        t < -2.0,
-        t.dtype.type(0),
-        xp.where(
-            t < -1.0,
-            (2.0 + t) ** 3 / 6,
-            xp.where(
-                t < 0.0,
-                2 / 3 - t2 - t3 / 2,
-                xp.where(
-                    t < 1.0,
-                    2 / 3 - t2 + t3 / 2,
-                    xp.where(t < 2.0, (2.0 - t) ** 3 / 6, t.dtype.type(0)),
-                ),
-            ),
-        ),
-    )
-
-
-def _bspline_antiderivative(t, xp):
-    """Integral of the cubic B-spline from -inf to t, piecewise in t."""
-    t3 = t * t * t
-    t4 = t3 * t
-    return xp.where(
-        t < -2.0,
-        t.dtype.type(0),
-        xp.where(
-            t < -1.0,
-            (2.0 + t) ** 4 / 24,
-            xp.where(
-                t < 0.0,
-                0.5 + 2 * t / 3 - t3 / 3 - t4 / 8,
-                xp.where(
-                    t < 1.0,
-                    0.5 + 2 * t / 3 - t3 / 3 + t4 / 8,
-                    xp.where(t < 2.0, 1.0 - (2.0 - t) ** 4 / 24, t.dtype.type(1)),
-                ),
-            ),
-        ),
-    )
-
-
-# The antiderivatives are polynomials in t on each piece, with no sign or
-# absolute value, so their derivative at a knot (a pixel edge on a sample) is
-# the kernel value there.
 _LOCAL_ANTIDERIVATIVE = {
     "nearest": _box_antiderivative,
-    "linear": _hat_antiderivative,
-    "cubic": _keys_antiderivative,
+    "linear": kernels.hat_primitive,
+    "cubic": kernels.keys_primitive,
 }
 
 
@@ -1200,14 +1231,14 @@ def _cubic_spline_matrix(n_source, positions, width, dtype, integrate):
         left, right = positions.dtype.type(-0.5), positions.dtype.type(n_source - 0.5)
         low = xp.clip(positions - width / 2, left, right)
         high = xp.clip(positions + width / 2, left, right)
-        basis = _bspline_antiderivative(
-            high[:, None] - knots, xp
-        ) - _bspline_antiderivative(low[:, None] - knots, xp)
+        basis = kernels.cardinal_cubic_primitive(
+            high[:, None] - knots, xp=xp
+        ) - kernels.cardinal_cubic_primitive(low[:, None] - knots, xp=xp)
     else:
         inside = (positions >= -0.5) & (positions <= n_source - 0.5)
         basis = xp.where(
             inside[:, None],
-            _bspline(positions[:, None] - knots, xp),
+            kernels.cardinal_cubic(positions[:, None] - knots, xp=xp),
             positions.dtype.type(0),
         )
     prefilter = _not_a_knot_prefilter(n_source)
@@ -1232,7 +1263,7 @@ def _footprint_matrix(n_source, positions, width, reconstruction, dtype):
     samples = np.arange(n_source, dtype=positions.dtype)
     high = positions[:, None] + width / 2 - samples
     low = positions[:, None] - width / 2 - samples
-    matrix = antiderivative(high, xp) - antiderivative(low, xp)
+    matrix = antiderivative(high, xp=xp) - antiderivative(low, xp=xp)
     return matrix.astype(dtype)
 
 
@@ -1405,44 +1436,6 @@ def _footprint_integral(image, source_grid, target_grid, shift=None):
     return Image.tree_unflatten(metadata, ((wy @ data @ wx.T) * area,))
 
 
-def _overlap_integral(image, source_grid, target_grid, shift):
-    """Cell integrals of a piecewise-constant image collected on shifted pixels.
-
-    The traced counterpart of ``integrate_footprints`` for an axis-aligned
-    map: each target pixel, displaced by ``shift`` target pixels, receives the
-    covered fraction of every source cell. Piecewise linear in the shift.
-    """
-    mapping = _pixel_map(source_grid, target_grid)
-    _require_axis_aligned("nearest", source_grid, target_grid, mapping)
-    data = jnp.asarray(image.data, dtype=jnp.result_type(image.data, 1.0))
-    weights = []
-    for n, positions, width in _axis_positions(
-        source_grid, target_grid, mapping, shift, data
-    ):
-        positions = jnp.asarray(positions)
-        left, right = positions - width / 2, positions + width / 2
-        cells = jnp.arange(n, dtype=positions.dtype)
-        overlap = jnp.minimum(right[:, None], cells + 0.5) - jnp.maximum(
-            left[:, None], cells - 0.5
-        )
-        weights.append(jnp.maximum(overlap, 0).astype(data.dtype))
-    wx, wy = weights
-    data = wy @ data @ wx.T
-    area = image._integration_area()
-    if area is not None:
-        data = data * area
-    metadata = (
-        target_grid,
-        image.leading_axes,
-        Measure.integral(),
-        image.quantity,
-        "nearest",
-        None,
-        None,
-    )
-    return Image.tree_unflatten(metadata, (data,))
-
-
 _RECONSTRUCTION_MARGIN = {
     "nearest": 0.0,
     "linear": 0.5,
@@ -1450,36 +1443,6 @@ _RECONSTRUCTION_MARGIN = {
     "cubic_spline": 2.0,
     "band_limited": 2.0,
 }
-
-
-def reconstruction_margin(name: str) -> float:
-    """Reach of a reconstruction at an edge, in source pixels.
-
-    Within this distance of the source footprint the reconstruction mixes in
-    the zero beyond the data: 0 for nearest, 0.5 for linear, 2 for the Keys
-    cubic, the cubic spline and band-limited interpolation. For the first three
-    it is the kernel's support, so a reconstruction outside it is exact. The
-    cubic spline and the band-limited kernel have no finite support, so for
-    them the margin marks the support boundary, not an accuracy bound: a
-    band-limited edge rings with an algebraic tail (resampling a constant field
-    is off by about 1e-2 eight pixels in), and the coefficients of a cubic
-    spline depend on samples at every distance with a weight that falls by
-    about 0.268 per cell (its end condition moves a pixel by up to about 13
-    percent 2 to 3 cells from the table edge and under 0.1 percent beyond 8).
-
-    This is the reach when the product is sampled at target centers. A read
-    that may deposit instead (a cell integral onto pixels at least as large as
-    the cells) reaches further: pass ``reconstruction`` and ``measure`` to
-    ``coverage`` for the margin of the read that ``resample`` performs.
-
-    Args:
-        name: Reconstruction name.
-
-    Returns:
-        The margin in source pixels.
-    """
-    _validate_reconstruction(name)
-    return _RECONSTRUCTION_MARGIN[name]
 
 
 # Kernel half-support in target pixels, for the deposit form of a read.
@@ -1568,8 +1531,8 @@ def coverage(
     host grids and a traced array when a basis is traced.
 
     The margin is either given or derived from the read. Pass ``margin``
-    (for example ``reconstruction_margin(name)``) to exclude the pixels whose
-    sampled value depends on the zero beyond the data. Pass ``reconstruction``
+    in source cells to exclude pixels whose sampled value depends on the
+    zero beyond the data. Pass ``reconstruction``
     and ``measure`` together for the margin of the read ``resample`` performs
     on these grids: the reconstruction margin when the read samples, and the
     larger reach of the deposit form when a cell integral lands on pixels at
@@ -1578,9 +1541,9 @@ def coverage(
     The deposit margin is ``max(m, (k - 1/2) g - 1/2)`` cells for a pixel of g
     cells and kernel half-support k in pixels (1/2 nearest, 1 linear, 2
     cubic). The cubic spline and band-limited reconstructions have no finite
-    reach, so their margin marks the support boundary as in
-    ``reconstruction_margin``; they never deposit, so their margin is the
-    sampling margin for every measure. ``on_grid`` reads every density by the
+    reach. Their two-cell margin marks the support boundary. They never
+    deposit, so their margin is the sampling margin for every measure.
+    ``on_grid`` reads every density by the
     footprint integral of its reconstruction, over the whole pixel (a
     band-limited one through the box integral of ``resample``), so pass the
     native density measure for that read: its margin is the sampling margin
@@ -1857,16 +1820,12 @@ def _resample(image, target_grid, reconstruction, pad_factor, shift):
     # A traced scale cannot pick the output reconstruction on the host; the
     # source reconstruction is kept.
     if output_reconstruction == "band_limited" and not traced:
-        if image.cutoff_cycles_per_sample is None:
-            undersampled = np.any(
-                np.sum(np.abs(mapping), axis=0) > 1 + 32 * np.finfo(float).eps
-            )
-        else:
-            cutoff = np.abs(mapping).T @ np.asarray(image.cutoff_cycles_per_sample)
-            undersampled = np.any(cutoff > 0.5 * (1 + 32 * np.finfo(float).eps))
-            cutoff = None if undersampled else tuple(float(c) for c in cutoff)
-        if undersampled:
+        source_cutoff = image.cutoff_cycles_per_sample
+        mapped = np.abs(mapping).T @ (source_cutoff or (0.5, 0.5))
+        if not can_reconstruct(mapped):
             output_reconstruction = "linear"
+        elif source_cutoff is not None:
+            cutoff = tuple(map(float, mapped))
     metadata = (
         target_grid,
         image.leading_axes,
@@ -2163,6 +2122,7 @@ def footprint_overlap(
     cells: Sequence[PixelGrid] | PixelGrid,
     *,
     dtype=None,
+    shift_xy_px=None,
     center_shift=None,
 ) -> CellOverlap:
     """Compute pixel overlaps for grids in a common frame.
@@ -2176,7 +2136,7 @@ def footprint_overlap(
     JAX arrays of the requested dtype. An overlap built in float32 keeps its
     float32 weight accuracy when used with a float64 image.
 
-    ``center_shift`` moves the target center by ``(dy, dx)`` target pixels and
+    ``shift_xy_px`` moves content toward increasing target indices and
     keeps the nominal grid on the result. A concrete shift moves the center
     before building the weights.
 
@@ -2192,8 +2152,9 @@ def footprint_overlap(
         source: Source grid.
         cells: Target grid, or a sequence of grids whose cells are concatenated.
         dtype: Dtype for the stored weights. Defaults to construction precision.
-        center_shift: Optional ``(dy, dx)`` displacement of the target center, in
-            target pixels, concrete or traced.
+        shift_xy_px: Optional (dx, dy) displacement in target pixels, concrete
+            or traced. Positive x moves content toward larger columns.
+        center_shift: Legacy (dy, dx) spelling of shift_xy_px=(dx, dy).
 
     Returns:
         The reusable overlap operator.
@@ -2205,27 +2166,31 @@ def footprint_overlap(
     dtype = float_dtype() if dtype is None else dtype
     nominal = cells
     traced_shift = None
-    if center_shift is not None:
-        if holds_tracer(center_shift):
-            traced_shift = jnp.asarray(center_shift)
-            if traced_shift.shape != (2,) or not (
-                jnp.issubdtype(traced_shift.dtype, jnp.floating)
-                or jnp.issubdtype(traced_shift.dtype, jnp.integer)
-            ):
-                raise ValueError("center_shift must be a pair (dy, dx) of real numbers")
-            if not isinstance(cells, PixelGrid) and len(tuple(cells)) != 1:
-                raise ValueError(
-                    "a traced center_shift needs one target grid, not a sequence"
-                )
+    if center_shift is not None and shift_xy_px is not None:
+        raise ValueError("supply only shift_xy_px or center_shift")
+    shift = shift_xy_px if center_shift is None else center_shift
+    if shift is not None:
+        traced = holds_tracer(shift)
+        shift = jnp.asarray(shift) if traced else np.asarray(shift)
+        if (
+            shift.shape != (2,)
+            or not (
+                jnp.issubdtype(shift.dtype, jnp.floating)
+                or jnp.issubdtype(shift.dtype, jnp.integer)
+            )
+            or (not traced and not np.all(np.isfinite(shift)))
+        ):
+            raise ValueError(
+                "shift_xy_px or center_shift must be a pair of finite real numbers"
+            )
+        if center_shift is not None:
+            shift = shift[::-1]
+        if traced:
+            traced_shift = shift
+            if not isinstance(cells, PixelGrid) and len(cells) != 1:
+                raise ValueError("a traced shift needs one target grid, not a sequence")
         else:
-            shift = np.asarray(center_shift)
-            if (
-                shift.shape != (2,)
-                or shift.dtype.kind not in "iuf"
-                or not np.all(np.isfinite(shift))
-            ):
-                raise ValueError("center_shift must be a pair of finite real numbers")
-            dy, dx = map(float, shift)
+            dx, dy = map(float, shift)
             if isinstance(cells, PixelGrid):
                 cells = replace(
                     cells, center_x=cells.center_x + dx, center_y=cells.center_y + dy
@@ -2247,7 +2212,7 @@ def footprint_overlap(
         dtype = canonical(np.zeros(()), precision=dtype).dtype
         grid = targets[0]
         sx, sy = _traced_footprint_steps(source, grid, traced_geometry, dtype)
-        dy, dx = (0, 0) if traced_shift is None else traced_shift
+        dx, dy = (0, 0) if traced_shift is None else traced_shift
         wy = _axis_overlaps_traced(
             source.shape[0],
             grid.shape[0],

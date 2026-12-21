@@ -39,7 +39,7 @@ from optixstuff.performance import (
 )
 from optixstuff.radial import radial_profile
 from optixstuff.rates import floor_rate, rate_below_floor
-from optixstuff.spectral import Knots, Transmission, rebin_bands, trapezoid_weights
+from optixstuff.spectral import Knots, Transmission, trapezoid_weights
 
 pytestmark = pytest.mark.float64_only(
     reason="Traces float32 forwards with x64 enabled."
@@ -78,11 +78,6 @@ def _spectral_cases():
     values = jnp.array([[0.75, 1.0, 1.25]])
     return {
         "band": (band.contains_wavelength, (wave,), 0),
-        "rebin": (
-            lambda x: rebin_bands(x, (band,), band.split(2)),
-            (values[:, 0],),
-            4,
-        ),
         "trapezoid": (trapezoid_weights, (wave,), 3),
         "transmission": (Transmission.__call__, (table, wave), 8),
         "transmission_mean": (lambda t: t.mean_nm, (table,), 24),
@@ -628,7 +623,6 @@ def _optics_case(entry):
             ("spectral", name)
             for name in (
                 "band",
-                "rebin",
                 "trapezoid",
                 "transmission",
                 "transmission_mean",

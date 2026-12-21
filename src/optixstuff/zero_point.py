@@ -464,8 +464,6 @@ def check_zero_point(
     quadrature: Quadrature,
     response: ArrayLike,
     path: str | Digest,
-    *,
-    path_weights: ArrayLike | None = None,
 ) -> tuple[str, ...]:
     """Check that the band, nodes, relative response and path share a calibration.
 
@@ -474,14 +472,13 @@ def check_zero_point(
         quadrature: Current plain quadrature containing the calibrated band.
         response: Relative response of the current band at its nodes, shape (Q,).
         path: Current optical path identifier or digest. Empty means unknown.
-        path_weights: Optional weights currently used by the path, shape (Q,).
 
     Returns:
         Build stamp labels that could not be verified.
 
     Raises:
         ValueError: If the calibrated band is absent from the quadrature.
-        StampMismatchError: If a known stamp, relative response or path weight differs.
+        StampMismatchError: If a known stamp or weighted relative response differs.
     """
     band = zero_point.band
     if band not in quadrature.bands:
@@ -513,13 +510,4 @@ def check_zero_point(
         or not np.allclose(current / total, stored / stored.sum(), rtol=rtol, atol=0)
     ):
         raise StampMismatchError("relative response does not match the zero point")
-    if path_weights is not None:
-        path_weights = np.asarray(path_weights)
-        if path_weights.shape != weights.shape or not np.allclose(
-            path_weights, weights, rtol=rtol, atol=0
-        ):
-            raise StampMismatchError(
-                "path weights differ from the plain quadrature weights; path weights "
-                "that hold a source spectrum would count the colour twice"
-            )
     return unverified

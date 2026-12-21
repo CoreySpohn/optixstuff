@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 
+import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -53,7 +54,7 @@ def test_default_collect_is_the_exact_area_overlap(precision):
     )
 
 
-def test_collect_refusals():
+def test_collect_refuses_collected_image():
     """Fails if an intensive image, or a box image on another grid, is collected."""
     detector = ox.IdealDetector(pixel_scale_arcsec=1.0, shape=(2, 3))
     target = PixelGrid.regular((2, 3), 1.0, "arcsec")
@@ -281,3 +282,60 @@ def test_resample_keeps_a_critically_sampled_band_and_converts_with_the_transpos
     out = resample(low, sheared, reconstruction="linear")
     assert out.reconstruction == "band_limited"
     np.testing.assert_allclose(out.cutoff_cycles_per_sample, (0.1, 0.3), rtol=1e-12)
+
+
+@vv.case("detector-readout", "code-verification")
+def test_collected_flux_is_conserved(precision):
+    """Fails if a displaced impulse changes flux or moves to the wrong pixel.
+
+    Unit-area block sums and binary shifts are exact for these integers.
+    """
+    grid = PixelGrid.regular((2, 3), 1, "arcsec")
+    fine = grid.refined(2)
+    data = np.zeros(fine.shape, dtype=precision)
+    data[2, 1] = 7
+    image = Image(jnp.asarray(data), fine, (), Measure.integral(), "photon")
+    detector = ox.IdealDetector(pixel_scale_arcsec=1, shape=grid.shape)
+    np.testing.assert_array_equal(
+        detector.collect(image, grid).data, [[0, 0, 0], [7, 0, 0]]
+    )
+    for overlap in (
+        footprint_overlap(fine, grid, shift_xy_px=(2, -1)),
+        footprint_overlap(fine, grid, center_shift=(-1, 2)),
+    ):
+        moved = integrate_footprints(image, overlap)
+        assert moved.grid == grid
+        np.testing.assert_array_equal(moved.data, [[0, 0, 7], [0, 0, 0]])
+    # Test-only old shifted cell integral, evaluated along each fine axis.
+    weights = []
+    for size, shift in ((4, -0.25), (6, 0.5)):
+        positions = 2 * (np.arange(size // 2) - shift) + 0.5
+        cells = np.arange(size)
+        right = np.minimum(positions[:, None] + 1, cells + 0.5)
+        left = np.maximum(positions[:, None] - 1, cells - 0.5)
+        weights.append(np.maximum(right - left, 0))
+    wy, wx = weights
+    shifted = footprint_overlap(fine, grid, shift_xy_px=(0.5, -0.25))
+    np.testing.assert_array_equal(
+        integrate_footprints(image, shifted).data, wy @ data @ wx.T
+    )
+    with pytest.raises(ValueError, match="only"):
+        footprint_overlap(fine, grid, center_shift=(0, 0), shift_xy_px=(0, 0))
+
+
+@vv.case("detector-readout", "code-verification")
+def test_critical_sampling_is_representable_not_collectable():
+    """Fails if reconstruction slack leaks into the strict collection gate."""
+    for value in (np.nextafter(0.5, 0), 0.5, np.nextafter(0.5, 1), 0.501):
+        cutoff = (0.25, value)
+        # Test-only copy of the original resample cutoff gate.
+        expected = not np.any(np.asarray(cutoff) > 0.5 * (1 + 32 * np.finfo(float).eps))
+        assert ox.can_reconstruct(cutoff) == expected
+        image = _fine(jnp.float32, cutoff_cycles_per_sample=cutoff)
+        if value < 0.5:
+            assert ox.require_band_limit(image) == cutoff
+        else:
+            with pytest.raises(ValueError, match="strictly"):
+                ox.require_band_limit(image)
+    for invalid in ((np.nan, 0.2), (-0.1, 0.2), (0.3, np.inf)):
+        assert not ox.can_reconstruct(invalid)

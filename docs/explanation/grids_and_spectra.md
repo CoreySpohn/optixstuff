@@ -184,6 +184,20 @@ The footprint integral conserves the flux to rounding, and the center sample tot
 by an amount that depends on where the pixel edges fall, which is why every density is read
 by the integral.
 
+For registered grids, `source.relation_to(target)` locates the first target
+center on the source array. In this example its index is (1.5, 1.5), so
+`start_xy` is (1, 1) and `phase_xy` is (0.5, 0.5). Each target pixel advances
+four source samples. Use `source.is_refinement_of(target, margin=0)` to
+check the whole footprint and `same_registration` to compare grids at the
+same sampling. A positive `shift_xy_px=(dx, dy)` in `footprint_overlap`
+moves content toward larger columns and rows on the nominal target.
+
+`can_reconstruct((fx, fy))` admits a frequency box up to 0.5 cycles per
+sample, including roundoff in the grid transform. A Fourier detector calls
+`require_band_limit(image)` for a known cutoff strictly below 0.5 on both
+axes. An image already collected through a box can pass through
+`Detector.collect` unchanged only on its own grid.
+
 ## Reference
 
 The rest of this page is the contract that the examples above rely on, in the order the code
@@ -214,6 +228,19 @@ Smooth models return an empty array. Each band is split at all interior
 breaks before applying Gauss-Legendre integration. The first two axes of
 the samples index bands and nodes. Integration preserves all trailing axes.
 `rule.band(i)` selects a single band while retaining the band axis.
+For a concrete host view, `rule.row(i)` returns a frozen `SpectralRow`.
+Its `wavelengths_nm` and `weights_nm` omit padding and keep zero-weight
+nodes in their original positions. Use `relative_weights` for a flux fraction
+and apply source color once. A monochromatic rule selects an already
+integrated rate with unit weight. A one-nm continuum has the same total
+weight, so use `rule.is_monochromatic` to distinguish them.
+
+`gauss_legendre_cells(edges_nm, order)` keeps every interval supplied by
+the caller. It returns flat wavelength and weight arrays in nm.
+`Resolution.merge(*resolutions)` keeps the first rule per layout and table
+digest, allowing calibration and science tables to have different domains.
+Product tables can declare a `ProductKey` in `product_key` for lookup by
+`resolution.product_rule(rule, key)` under JIT.
 
 Every node carries one plain weight, and the rule never depends on a source
 spectrum. A rough tabulated spectrum, such as a stellar atmosphere model, is
@@ -509,8 +536,7 @@ final cell axis in grid order, with each grid flattened in row-major order.
 ### Reconstructions and the pixel read
 
 An `Image` names the reconstruction that fills the space between its sample
-centers. The table lists each name, its margin in source cells (the value of
-`reconstruction_margin`), whether its reach is finite, and how `on_grid` reads a
+centers. The table lists each name, its sampling margin in source cells, whether its reach is finite, and how `on_grid` reads a
 density image that declares it.
 
 | Name | Kernel | Margin | Finite reach | `on_grid` read of a density |

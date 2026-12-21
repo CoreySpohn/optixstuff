@@ -545,9 +545,7 @@ def test_check_zero_point_distinguishes_stamp_and_weight_changes(precision):
     rows = jnp.stack((nodes + 500.0, nodes))
     weight_rows = jnp.stack((2 * weights, weights))
     quad = Quadrature(bands, rows, weight_rows)
-    assert (
-        check_zero_point(record, quad, 7.3 * response, path, path_weights=weights) == ()
-    )
+    assert check_zero_point(record, quad, 7.3 * response, path) == ()
     with pytest.raises(StampMismatchError):
         check_zero_point(record, quad, response.at[1].multiply(0.5), path)
     reversed_nodes = Quadrature(bands, rows.at[1].set(nodes[::-1]), weight_rows)
@@ -556,10 +554,9 @@ def test_check_zero_point_distinguishes_stamp_and_weight_changes(precision):
         check_zero_point(record, reversed_nodes, response * nodes[::-1] / nodes, path)
     with pytest.raises(StampMismatchError):
         check_zero_point(record, quad, response, "other-optics")
-    with pytest.raises(StampMismatchError, match=r"(?i)source spectrum"):
-        check_zero_point(
-            record, quad, response, path, path_weights=weights.at[1].multiply(2)
-        )
+    changed = Quadrature(bands, rows, weight_rows.at[1, 1].multiply(2))
+    with pytest.raises(StampMismatchError, match="relative response"):
+        check_zero_point(record, changed, response, path)
     absent = Quadrature((other,), rows[:1], weight_rows[:1])
     with pytest.raises(ValueError, match=r"400.*800"):
         check_zero_point(record, absent, response, path)

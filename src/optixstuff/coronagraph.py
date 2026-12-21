@@ -20,7 +20,6 @@ from optixstuff.grids import (
     PixelGrid,
     _check_shift,
     _footprint_integral,
-    _overlap_integral,
     _reads_footprint,
     _resample,
     _traced_geometry,
@@ -113,13 +112,14 @@ def on_grid(image: Image, grid: PixelGrid, *, shift_pix=None) -> Image:
     if footprint:
         return replace(_footprint_integral(image, source, target, shift), grid=grid)
     native = replace(image, grid=source)
-    if measured_cells and shift is not None:
-        sampled = _overlap_integral(native, source, target, shift)
-    elif measured_cells:
+    if measured_cells:
         sampled = integrate_footprints(
             native,
             footprint_overlap(
-                source, target, dtype=jnp.result_type(native.data.real, 1.0)
+                source,
+                target,
+                dtype=jnp.result_type(native.data.real, 1.0),
+                shift_xy_px=shift,
             ),
         )
     else:
