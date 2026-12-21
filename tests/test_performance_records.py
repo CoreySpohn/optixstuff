@@ -1149,35 +1149,53 @@ def test_aperture_weights_follow_the_image_dtype(
         )
 
 
-def test_aperture_window_origin_uses_host_binary64(
-    monkeypatch, precision, displaced_gaussian_source
-):
-    """Fails if the window origin follows the image dtype instead of the host.
+def test_aperture_weights_across_a_window_tie(precision, displaced_gaussian_source):
+    """Fails if crossing a half-pixel tie shifts the physical disk.
 
-    The nominal row sits 1e-9 pixel above a tie: float64 rounds it up to row
-    31, while float32 holds the tie exactly and rounds to even, row 30. The
-    window starts half_width (10 pixels for a 0.7 lambda/D disk at 0.2 per
-    pixel) before the rounded row, whatever the image dtype.
+    Compare the full grid with a test-only copy of the old 10 by 10
+    subdivision, including its host binary64 window choice. Differencing
+    four primitives at radius 35 costs up to 35**2 roundings before
+    aggregation. Native coverage no longer needs a window.
     """
     source, _ = displaced_gaussian_source(0.2)
     psf = source(0.375)
     row = 30.5 + 1e-9
-    y_lod = (row - psf.grid.center_y) * psf.grid.step
-    position = (0.375, y_lod)
-    nominal_row = performance._host_source_pixel(psf.grid, position)[0]
-    assert abs(nominal_row - row) < 1e-12
-    assert np.float32(nominal_row) == np.float32(30.5)
-    starts = []
-    original = performance._source_disk_weights
+    position = (0.375, (row - psf.grid.center_y) * psf.grid.step)
+    nominal = performance._host_source_pixel(psf.grid, position)
+    assert abs(nominal[0] - row) < 1e-12
+    assert np.float32(nominal[0]) == np.float32(30.5)
+    sy, sx = (int(np.rint(axis)) - 10 for axis in nominal)
+    assert sy == 21
 
-    def record(nominal, start, radius, **static):
-        starts.append(tuple(int(i) for i in start))
-        return original(nominal, start, radius, **static)
+    @jax.jit
+    def old_coverage(center, start, radius):
+        axis = (jnp.arange(210, dtype=precision) + 0.5) / 10
+        rows = (start[0] + axis[:, None] - 0.5 - center[0]) * 10
+        cols = (start[1] + axis[None, :] - 0.5 - center[1]) * 10
+        return performance._native_coverage(
+            performance._circle_square_weights(rows, cols, radius),
+            10,
+            psf.grid.shape,
+            start[0],
+            start[1],
+            precision,
+        )
 
-    monkeypatch.setattr(performance, "_source_disk_weights", record)
-    Circular(0.7).weights(psf, position)
-    assert psf.data.dtype == precision
-    assert starts[0][0] == int(np.rint(np.float64(nominal_row))) - 10 == 21
+    old = old_coverage(
+        np.asarray(nominal, dtype=precision),
+        np.asarray((sy, sx), np.int32),
+        np.asarray(35.0, dtype=precision),
+    )
+    new = Circular(0.7).weights(psf, position)
+    assert new.dtype == psf.data.dtype == precision
+    np.testing.assert_allclose(new, old, rtol=0, atol=ulps(1280, new.max()))
+    for w in (old, new):
+        print(
+            "area, squared weights, Gaussian flux",
+            float(w.sum()),
+            float((w * w).sum()),
+            float((w * psf.data).sum()),
+        )
 
 
 def test_ring_symmetrized_returns_working_precision(precision):

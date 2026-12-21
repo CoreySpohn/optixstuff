@@ -17,30 +17,19 @@ import numpy as np
 from equinox import AbstractVar
 from hwoutils.epoch import Epoch, elapsed_seconds
 from hwoutils.leaves import as_complex_leaf, as_float_leaf, require_range
-from hwoutils.numerics import ulp
 from hwoutils.precision import like
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
 from optixstuff.grids import Image, Measure, PixelGrid
 from optixstuff.linear_remainder import LinearRemainder
-from optixstuff.spectral import MERGE_TOLERANCE_ULPS, Quadrature
+from optixstuff.spectral import Quadrature, same_wavelength, within_band
 from optixstuff.status import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 
 
 def _optional_float_leaf(value):
     """Convert an optional physical quantity to a float leaf, keeping None."""
     return None if value is None else as_float_leaf(value)
-
-
-def _wavelengths_match(a, b):
-    """Compare wavelengths in their promoted precision with the merge tolerance."""
-    dtype = jnp.result_type(a, b)
-    a, b = jnp.asarray(a, dtype=dtype), jnp.asarray(b, dtype=dtype)
-    magnitude = jnp.maximum(jnp.abs(a), jnp.abs(b))
-    spacing = ulp(magnitude, dtype=jnp.float32).astype(dtype)
-    tolerance = jnp.maximum(MERGE_TOLERANCE_ULPS * spacing, 1e-9)
-    return (a == b) | (jnp.abs(a - b) < tolerance)
 
 
 def _dtype_probe(value):
@@ -212,7 +201,8 @@ class FocalResponse(eqx.Module):
         A NaN sampled wavelength matches nothing. Nodes, samples, and domain
         endpoints match at separations below the spectral merge tolerance
         (four float32 ULPs at the larger magnitude, floored at 1e-9 nm).
-        Comparisons use the promoted precision of the two operands. An OPD
+        Domain edges use float32 coordinates. Nodes and slices retain the
+        promoted precision of the two operands. An OPD
         law also requires its reference wavelength to lie inside the domain.
 
         Args:
@@ -231,20 +221,18 @@ class FocalResponse(eqx.Module):
         ):
             return jnp.where(finite, jnp.int32(NO_LINEAR_BOUND), jnp.int32(NONFINITE))
         low, high = self.remainder.wavelength_domain_nm
-        inside = ((low <= wavelength) | _wavelengths_match(wavelength, low)) & (
-            (wavelength <= high) | _wavelengths_match(wavelength, high)
-        )
+        inside = within_band(wavelength, low, high, xp=jnp)
         if self.wavelength_nodes_nm is not None:
             inside &= jnp.any(
-                _wavelengths_match(wavelength[..., None], self.wavelength_nodes_nm),
+                same_wavelength(
+                    wavelength[..., None], self.wavelength_nodes_nm, xp=jnp
+                ),
                 axis=-1,
             )
         if self.wavelength_law == "opd":
-            inside &= (low <= self.reference_wavelength_nm) & (
-                self.reference_wavelength_nm <= high
-            )
+            inside &= within_band(self.reference_wavelength_nm, low, high, xp=jnp)
         if self.sampled_wavelength_nm is not None:
-            inside &= _wavelengths_match(wavelength, self.sampled_wavelength_nm)
+            inside &= same_wavelength(wavelength, self.sampled_wavelength_nm, xp=jnp)
         word = jnp.where(inside, jnp.int32(0), jnp.int32(OUT_OF_LINEAR_RANGE))
         return jnp.where(finite, word, jnp.int32(NONFINITE))
 
@@ -705,7 +693,7 @@ class LinearSpeckleField(AbstractSpeckleField):
         angular detector, resample EACH node using its wavelength first,
         then integrate with the stellar spectrum and throughput at the nodes.
         This helper neither applies a spectrum nor produces Rates. The word of
-        a band is the bitwise or of the words of its nodes.
+        a band is the bitwise or of the words of its active nodes.
 
         Args:
             quadrature: Wavelength nodes and weights of the bands.
@@ -722,4 +710,8 @@ class LinearSpeckleField(AbstractSpeckleField):
             data=quadrature.mean(image.data),
             leading_axes=("band", *image.leading_axes[2:]),
         )
-        return SpeckleRealization(mean, jnp.bitwise_or.reduce(nodes.status, axis=1))
+        active = quadrature.active.reshape(
+            quadrature.nodes_nm.shape + (1,) * (nodes.status.ndim - 2)
+        )
+        words = jnp.where(active, nodes.status, 0)
+        return SpeckleRealization(mean, jnp.bitwise_or.reduce(words, axis=1))

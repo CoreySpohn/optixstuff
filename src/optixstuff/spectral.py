@@ -20,7 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.interpolation import interp_linear
 from hwoutils.leaves import HostGrid, as_float_leaf, is_concrete, is_traced
-from hwoutils.numerics import COARSEST, same, same_tolerance
+from hwoutils.numerics import COARSEST, same, same_tolerance, ulp
 from hwoutils.precision import host_build
 from numpy.polynomial.legendre import leggauss
 
@@ -43,6 +43,7 @@ __all__ = [
     "same_wavelength",
     "spectral_breaks",
     "trapezoid_weights",
+    "within_band",
 ]
 
 
@@ -113,8 +114,8 @@ def merge_tolerance_nm(wavelength_nm):
     )
 
 
-def same_wavelength(a, b):
-    """Whether two host wavelengths [nm] are closer than the merge tolerance.
+def same_wavelength(a, b, *, xp=np):
+    """Whether two wavelengths [nm] are closer than the merge tolerance.
 
     The one comparison of two wavelengths from different sources: a table
     knot against a band edge, a break against another break, a header
@@ -125,11 +126,51 @@ def same_wavelength(a, b):
     Args:
         a: Wavelength [nm], scalar or array.
         b: Wavelength [nm], scalar or array, broadcast against ``a``.
+        xp: NumPy for host geometry or jax.numpy for traced reads.
 
     Returns:
-        A NumPy bool, or bool array of the broadcast shape.
+        Boolean scalar or array of the broadcast shape.
     """
-    return np.bool_(same(a, b, ulps=MERGE_TOLERANCE_ULPS, floor=_TOLERANCE_FLOOR_NM))
+    if xp is np:
+        return np.bool_(
+            same(a, b, ulps=MERGE_TOLERANCE_ULPS, floor=_TOLERANCE_FLOOR_NM)
+        )
+    dtype = jnp.result_type(a, b, 1.0)
+    a, b = jnp.asarray(a, dtype), jnp.asarray(b, dtype)
+    magnitude = jnp.maximum(jnp.abs(a), jnp.abs(b))
+    spacing = ulp(jax.lax.stop_gradient(magnitude), dtype=COARSEST).astype(dtype)
+    tolerance = jnp.maximum(MERGE_TOLERANCE_ULPS * spacing, _TOLERANCE_FLOOR_NM)
+    return (a == b) | (jnp.abs(a - b) < tolerance)
+
+
+def within_band(wavelength_nm, low_nm, high_nm, *, xp=np):
+    """Test inclusive band membership after rounding all coordinates to float32.
+
+    Args:
+        wavelength_nm: Query wavelengths in nm, broadcast against the edges.
+        low_nm: Lower edge in nm.
+        high_nm: Upper edge in nm.
+        xp: NumPy on the host or jax.numpy under transformations.
+
+    Returns:
+        Boolean mask. Nonpositive or nonfinite wavelengths miss. Outside an
+        edge the distance must be strictly below the registration tolerance.
+    """
+    return _band_membership(wavelength_nm, low_nm, high_nm, xp=xp, register=True)
+
+
+def _band_membership(wavelength_nm, low_nm, high_nm, *, xp, register):
+    """Use exact rounded limits for calibrated masks and slack for dispatch."""
+    wave, low, high = (
+        xp.asarray(x, dtype=COARSEST) for x in (wavelength_nm, low_nm, high_nm)
+    )
+    valid = xp.isfinite(wave) & (wave > 0)
+    above, below = low <= wave, wave <= high
+    if register:
+        wave = xp.where(valid, wave, 0)
+        above = above | same_wavelength(wave, low, xp=xp)
+        below = below | same_wavelength(wave, high, xp=xp)
+    return valid & above & below
 
 
 class Knots(HostGrid):
@@ -298,20 +339,16 @@ class Band:
         return self.high_nm - self.low_nm
 
     def contains_wavelength(self, wavelength_nm):
-        """Test membership of a calibrated interval on the float32 grid.
-
-        Use the original wavelength separately for physical scaling and
-        interpolation.
+        """Test exact float32 limits. Use within_band for registered edges.
 
         Args:
-            wavelength_nm: Wavelength in nm, scalar or array.
+            wavelength_nm: Scalar or array of wavelengths in nm.
 
         Returns:
-            Boolean array matching the input shape, with both edges inclusive.
+            Inclusive membership mask at the common dispatch precision.
         """
-        wavelength = jnp.asarray(wavelength_nm, dtype=COARSEST)
-        return (wavelength >= COARSEST(self.low_nm)) & (
-            wavelength <= COARSEST(self.high_nm)
+        return _band_membership(
+            wavelength_nm, self.low_nm, self.high_nm, xp=jnp, register=False
         )
 
     def split(self, n: int, spacing: str = "linear") -> tuple["Band", ...]:
@@ -801,15 +838,21 @@ class Quadrature(eqx.Module):
         if self.pieces is not None and len(self.pieces) != len(self.bands):
             raise ValueError("pieces must hold one row per band")
         # A rule constructed by hand has no layout to check.
-        for band, row in zip(self.bands, self.pieces or (), strict=False):
+        for i, (band, row) in enumerate(
+            zip(self.bands, self.pieces or (), strict=False)
+        ):
             edges = [lo for lo, _, _ in row] + [row[-1][1]] if row else []
             joined = all(a[1] == b[0] for a, b in pairwise(row))
             if not edges or (edges[0], edges[-1]) != (band.low_nm, band.high_nm):
                 raise ValueError("the pieces of a band must span it")
             if not joined or any(n < 1 for *_, n in row):
                 raise ValueError("pieces must be contiguous with positive orders")
-            if sum(n for *_, n in row) > shape[1]:
+            count = sum(n for *_, n in row)
+            if count > shape[1]:
                 raise ValueError("the pieces of a band hold more nodes than Q")
+            if count < shape[1] and not is_traced(self.weights_nm):
+                if np.any(np.asarray(self.weights_nm)[i, count:] != 0):
+                    raise ValueError("padding must have zero weight")
 
     @classmethod
     def build(
@@ -953,6 +996,16 @@ class Quadrature(eqx.Module):
         if self.pieces is None:
             return (self.nodes_nm.shape[1],) * len(self.bands)
         return tuple(sum(n for _, _, n in row) for row in self.pieces)
+
+    def slots(self) -> np.ndarray:
+        """Return row-local gather indices for real nodes and padding.
+
+        Returns:
+            Host int32 array (B, Q). Every real node keeps its index, even
+            with zero weight. Padding repeats the first node of its own row.
+        """
+        columns = np.arange(self.nodes_nm.shape[1], dtype=np.int32)
+        return np.where(columns < np.asarray(self.real_counts)[:, None], columns, 0)
 
     def row(self, band_index: int) -> SpectralRow:
         """Read one concrete band for an optical path, without padding.
@@ -1488,12 +1541,9 @@ def _build_arrays(quadrature, grid, degree, interpolant):
                 (w, start, nodes[w, start:stop], weights[w, start:stop], edges)
             )
             start = stop
-    counts = quadrature.real_counts
+    local = quadrature.slots()
     if identity:
-        slots = [
-            [w * n_nodes + (j if j < counts[w] else 0) for j in range(n_nodes)]
-            for w in range(n_bands)
-        ]
+        slots = np.arange(n_bands)[:, None] * n_nodes + local
         return "identity", _tuple(slots), {}
     q_max = max(p[2].size for p in pieces)
     moments, points = [], []
@@ -1513,10 +1563,7 @@ def _build_arrays(quadrature, grid, degree, interpolant):
     for p, (w, start, piece_nodes, *_) in enumerate(pieces):
         for r in range(piece_nodes.size):
             piece_of[w, start + r] = p * q_max + r
-    slots = [
-        [piece_of[w, j if j < counts[w] else 0] for j in range(n_nodes)]
-        for w in range(n_bands)
-    ]
+    slots = [[piece_of[w, j] for j in local[w]] for w in range(n_bands)]
     if interpolant is None:
         return "fine", _tuple(slots), {"blocks": blocks, "fine_nm": fine}
     composed = _compose(interpolant, knots.size, blocks, fine)

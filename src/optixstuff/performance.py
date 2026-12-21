@@ -42,7 +42,7 @@ from optixstuff.grids import (
 )
 from optixstuff.radial import radial_profile
 
-from .apertures import ApertureRule, Circular, HalfMaximum
+from .apertures import ApertureRule, Circular, HalfMaximum, _circle_square_weights
 
 # Revision 2 integrates source-centered circular leakage on the throughput lattice.
 RECORD_ALGORITHM_VERSION = 2
@@ -309,54 +309,6 @@ def _refine_peak(psf, center, oversample, nominal_center=None, search_radius_pix
     return point, evaluate(point)[0]
 
 
-def _circle_square_weights(rows, cols, radius):
-    """Exact disk overlap of unit squares centered at rows and cols.
-
-    Integrate sqrt(radius**2 - x**2) analytically in each quadrant,
-    then difference its rectangle primitive at the four square corners.
-    The angle is atan2(z, w) with w = sqrt(radius**2 - z**2) supplied by the
-    caller where it is known exactly: arcsin(z / radius) loses about
-    sqrt(eps) relative near z = radius, where its slope diverges.
-    """
-
-    def primitive(x, y):
-        a = jnp.minimum(jnp.abs(x), radius)
-        b = jnp.minimum(jnp.abs(y), radius)
-        w_a = jnp.sqrt(jnp.maximum(radius**2 - a**2, 0.0))
-        chord = jnp.sqrt(jnp.maximum(radius**2 - b**2, 0.0))
-        clipped = chord < a
-        split = jnp.where(clipped, chord, a)
-        # At split = chord the complementary leg is b exactly.
-        w_split = jnp.where(clipped, b, w_a)
-
-        def integral(z, w):
-            return 0.5 * (z * w + radius**2 * jnp.arctan2(z, w))
-
-        return (
-            jnp.sign(x)
-            * jnp.sign(y)
-            * (b * split + integral(a, w_a) - integral(split, w_split))
-        )
-
-    fraction = (
-        primitive(cols + 0.5, rows + 0.5)
-        - primitive(cols - 0.5, rows + 0.5)
-        - primitive(cols + 0.5, rows - 0.5)
-        + primitive(cols - 0.5, rows - 0.5)
-    )
-    inner = (jnp.abs(rows) + 0.5) ** 2 + (jnp.abs(cols) + 0.5) ** 2 <= radius**2
-    outer = (
-        jnp.maximum(jnp.abs(rows) - 0.5, 0) ** 2
-        + jnp.maximum(jnp.abs(cols) - 0.5, 0) ** 2
-        >= radius**2
-    )
-    return jnp.where(
-        inner,
-        jnp.ones_like(fraction),
-        jnp.where(outer, jnp.zeros_like(fraction), jnp.clip(fraction, 0, 1)),
-    )
-
-
 def _require_host_photometry(*inputs):
     if not is_concrete(inputs):
         raise TypeError(
@@ -435,9 +387,6 @@ def circular_aperture(
         )
     else:
         refined = jnp.asarray(fixed_center)
-        fine, start_y, start_x = _subpixel_window_at(
-            psf, refined, oversample, half_width_pix
-        )
     # The refined peak can lie across the search disk from the native peak.
     # Recenter the integration window so its edge cannot clip an interior disk.
     fine, start_y, start_x = _subpixel_window_at(
@@ -999,21 +948,6 @@ def _host_source_pixel(grid, source_position):
     return (a * y - c * x) / det + grid.center_y, (d * x - b * y) / det + grid.center_x
 
 
-def _source_window(nominal, shape, half_width):
-    """Window of a source-centred disk, decided on host binary64 values.
-
-    Returns:
-        ``(start_y, start_x, n_y, n_x)``: the first pixel and the size of the
-        window, as Python integers.
-    """
-    sizes = tuple(min(2 * half_width + 1, n) for n in shape)
-    starts = tuple(
-        min(max(int(np.rint(centre)) - half_width, 0), n - size)
-        for centre, n, size in zip(nominal, shape, sizes, strict=True)
-    )
-    return (*starts, *sizes)
-
-
 def _nominal_like(nominal, shape, in_image, dtype):
     """Cast the nominal centre without letting rounding change whether it is in."""
     cast = np.asarray(nominal, dtype=dtype)
@@ -1040,10 +974,8 @@ def _native_coverage(weights, factor, shape, start_y, start_x, dtype):
 def _aperture_weights(rule, psf, source_position, oversample):
     """Native exact-coverage weights at the precision of the image.
 
-    Structure (the window, its origin, the half width and whether the nominal
-    centre is in the image) is decided on host binary64 values, so it is the
-    same for every image dtype. The weights are computed at the dtype of the
-    image data on its device and never widen it.
+    The nominal position and peak-search eligibility use host binary64.
+    The weights use the image data precision.
     """
     _require_host_photometry(psf, source_position)
     _validate_photometry_image(psf)
@@ -1055,44 +987,6 @@ def _aperture_weights(rule, psf, source_position, oversample):
     return _aperture_weights_on(
         rule, psf.integrated().data, psf.grid, nominal, oversample
     )
-
-
-@functools.partial(jax.jit, static_argnames=("shape", "window", "oversample", "dtype"))
-def _source_disk_weights(nominal, start, radius, *, shape, window, oversample, dtype):
-    """Native coverage of a disk centred on a source, from one compiled program.
-
-    The window size is static; its origin, the source position and the radius
-    are traced, so every source of a grid shares one program instead of
-    dispatching each operation eagerly.
-
-    Args:
-        nominal: Source (row, column) in native pixels, cast to ``dtype`` on
-            the host from binary64.
-        start: Window origin (row, column) in native pixels.
-        radius: Disk radius in subpixels.
-        shape: Native grid shape.
-        window: Window size (rows, columns) in native pixels.
-        oversample: Subpixel sampling factor per axis.
-        dtype: Dtype of the weights.
-
-    Returns:
-        Coverage on the native grid, shape ``shape``.
-    """
-    n_y, n_x = window
-    rows = (
-        start[0]
-        + (jnp.arange(n_y * oversample, dtype=dtype)[:, None] + 0.5) / oversample
-        - 0.5
-        - jnp.asarray(nominal[0], dtype=dtype)
-    ) * oversample
-    cols = (
-        start[1]
-        + (jnp.arange(n_x * oversample, dtype=dtype)[None, :] + 0.5) / oversample
-        - 0.5
-        - jnp.asarray(nominal[1], dtype=dtype)
-    ) * oversample
-    circle = _circle_square_weights(rows, cols, jnp.asarray(radius, dtype=dtype))
-    return _native_coverage(circle, oversample, shape, start[0], start[1], dtype)
 
 
 def _aperture_weights_on(rule, data, grid, nominal, oversample):
@@ -1116,16 +1010,8 @@ def _aperture_weights_on(rule, data, grid, nominal, oversample):
                 return_samples=True,
             )
         else:
-            sy, sx, n_y, n_x = _source_window(nominal, grid.shape, half_width)
-            return _source_disk_weights(
-                np.asarray(nominal, dtype=dtype),
-                np.asarray((sy, sx), dtype=np.int32),
-                np.asarray(radius_pix * oversample, dtype=dtype),
-                shape=grid.shape,
-                window=(n_y, n_x),
-                oversample=oversample,
-                dtype=np.dtype(dtype),
-            )
+            center = jnp.asarray(nominal[::-1], dtype=dtype)
+            return Circular(rule.radius_lod).weights_on(grid, center).weights
     else:
         half_width = core_window_half_width_pix(grid.step)
         if not in_image:
@@ -2255,7 +2141,6 @@ def _performance_curves(
     frame=None,
     oversample=CORE_OVERSAMPLE,
 ):
-
     if not isinstance(rule, (Circular, HalfMaximum)):
         raise TypeError("rule must be Circular or HalfMaximum")
     if stellar_diameters_lod is None:

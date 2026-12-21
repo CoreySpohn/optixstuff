@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.constants import arcsec2rad
+from hwoutils.constants import Jy, arcsec2rad, c, h, nm2m
 from hwoutils.conversions import jy_to_photons_per_nm_per_m2, mjy_per_sr_to_jy
 from hwoutils.provenance import StampMismatchError, check_stamps
 
@@ -846,3 +846,47 @@ def test_stale_gain_is_refused_at_fixed_electron_yield(precision):
     circular = _header(precision, encircled=0.8)
     with pytest.raises(ValueError, match="infinite-aperture"):
         circular.with_reference_fraction(jnp.asarray(0.5, precision))
+
+
+@vv.case("detector-readout", "code-verification")
+def test_one_jy_budget(precision):
+    """Fails if a common scale overflows or an inactive slot gains weight.
+
+    Independent photon energy and frequency Jacobian. Eight roundings cover
+    the conversions and products, including a suppressed active line.
+    """
+    row = ox.SpectralRow(BAND, (400, 500, 600, 800), (2, 3, 0, 5))
+    response = jnp.array([0.5, 0, jnp.nan, 1], dtype=precision)
+    ref = ox.reference_weights_jy(row, response)
+    np.testing.assert_array_equal(ref.active, [True, True, False, True])
+    wavelength_m = np.array(row.wavelengths_nm) * nm2m
+    energy = h * c / wavelength_m
+    density = Jy * (c * nm2m / wavelength_m**2) / energy
+    widths = np.array([1, 0, 0, 5])
+    _assert_ulps(
+        jnp.ldexp(ref.weighted_response_nm, ref.exponent), widths, precision, n=8
+    )
+    _assert_ulps(
+        jnp.ldexp(ref.node_rates, ref.exponent), density * widths, precision, n=8
+    )
+
+    def absolute(r):
+        result = ox.reference_weights_jy(row, r)
+        return jnp.ldexp(result.node_rates.sum(), result.exponent)
+
+    _assert_ulps(jax.grad(absolute)(response), density * row.weights_nm, precision, n=8)
+    scaled = eqx.filter_jit(ox.reference_weights_jy)
+    for scale in (np.finfo(precision).max / 2, np.finfo(precision).tiny * 4):
+        extreme = scaled(row, response * scale)
+        _assert_ulps(
+            extreme.node_rates / extreme.node_rates.sum(),
+            [2 / 7, 0, 0, 5 / 7],
+            precision,
+            n=8,
+        )
+    with pytest.raises(ValueError, match="positive"):
+        ox.reference_weights_jy(row, jnp.zeros(4))
+    with pytest.raises(ValueError, match="shape"):
+        ox.reference_weights_jy(row, jnp.ones(3))
+    with pytest.raises(ValueError, match="response"):
+        ox.reference_weights_jy(row, -response)

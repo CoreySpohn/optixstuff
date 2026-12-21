@@ -7,6 +7,7 @@ from math import isfinite
 from typing import Literal
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.conversions import jy_to_photons_per_nm_per_m2, mjy_per_sr_to_jy
@@ -24,12 +25,78 @@ from jax.typing import ArrayLike
 from jaxtyping import Array
 
 from optixstuff.grids import Image, Measure, plane_power, plane_unit
-from optixstuff.spectral import Band, Quadrature
+from optixstuff.spectral import Band, Quadrature, SpectralRow
 
 _JY_IN_MJY = 1.0 / mjy_per_sr_to_jy(1.0, 1.0)
 REFERENCE_FRACTION_ULPS = (
     16  # tol: roundoff, a reference fraction summed over many nodes
 )
+
+
+class ReferenceWeights(eqx.Module):
+    """One row of photon weights sharing a recoverable binary scale.
+
+    Attributes:
+        active: Nonzero quadrature weights (Q,).
+        weighted_response_nm: Scaled response times width in nm (Q,).
+        node_rates: Scaled reference photons per second per square meter (Q,).
+        exponent: Restore either vector with jnp.ldexp(vector, exponent).
+    """
+
+    active: Array
+    weighted_response_nm: Array
+    node_rates: Array
+    exponent: Array
+
+
+def reference_weights_jy(
+    row: SpectralRow | Quadrature, response: ArrayLike
+) -> ReferenceWeights:
+    """Weight one spectral row by the photon spectrum of a flat 1 Jy source.
+
+    Args:
+        row: Concrete spectral row or one-band quadrature including padding.
+        response: Nonnegative response (Q,). Inactive entries are ignored.
+
+    Returns:
+        Relative response and photon weights with one binary exponent. Ratios
+        use the scaled terms directly, even when the absolute rate overflows.
+
+    Raises:
+        ValueError: For inconsistent shapes or no positive response.
+    """
+    response = as_float_leaf(response)
+    if isinstance(row, Quadrature):
+        if len(row.bands) != 1:
+            raise ValueError("reference weights require one band")
+        nodes, widths = row.nodes_nm[0], row.weights_nm[0]
+    else:
+        nodes, widths = row.wavelengths_nm, row.weights_nm
+    nodes = jnp.asarray(nodes, dtype=response.dtype)
+    widths = jnp.asarray(widths, dtype=response.dtype)
+    if nodes.shape != response.shape:
+        raise ValueError("response must have shape (Q,) matching the spectral row")
+    active = widths != 0
+    response = jnp.where(active, response, 0)
+    require_range("response", response, 0)
+    if not is_traced(response) and not np.any(np.asarray(response) > 0):
+        raise ValueError("a positive total response is required")
+    photons = jy_to_photons_per_nm_per_m2(1.0, jnp.where(active, nodes, 1))
+    # Split the factors before either product. Scaling a completed product
+    # would lose the relative weights on overflow or underflow.
+    response_exp = jnp.frexp(jax.lax.stop_gradient(response))[1]
+    width_exp = jnp.frexp(jax.lax.stop_gradient(widths))[1]
+    photon_exp = jnp.frexp(jax.lax.stop_gradient(photons))[1]
+    product_exp = response_exp + width_exp
+    largest = product_exp + jnp.maximum(photon_exp, 0)
+    exponent = jnp.max(jnp.where(response > 0, largest, jnp.iinfo(jnp.int32).min))
+    exponent = jnp.where(jnp.any(response > 0), exponent, 0)
+    product = jnp.ldexp(response, -response_exp) * jnp.ldexp(widths, -width_exp)
+    scaled = jnp.ldexp(product, product_exp - exponent)
+    rates = jnp.ldexp(
+        product * jnp.ldexp(photons, -photon_exp), product_exp + photon_exp - exponent
+    )
+    return ReferenceWeights(active, scaled, rates, exponent)
 
 
 class ReferenceAperture(eqx.Module):
@@ -317,13 +384,10 @@ class ZeroPoint(eqx.Module):
             else jnp.asarray(as_float_leaf(electron_rate_per_jy_infinite), dtype=dtype)
         )
 
-        weighted_response = response * weights
-        node_rates = jy_to_photons_per_nm_per_m2(1.0, nodes) * weighted_response
-        # Sum and divide on rates relative to the largest, so a response near the
-        # top of the range keeps a finite fraction and gain.
-        peak = jnp.max(node_rates)
-        exponent = jnp.where(peak > 0, jnp.frexp(jnp.where(peak > 0, peak, 1))[1], 0)
-        relative = jnp.ldexp(node_rates, -exponent)
+        row = SpectralRow(band, tuple(np.asarray(nodes)), tuple(np.asarray(weights)))
+        reference = reference_weights_jy(row, response)
+        relative = reference.node_rates
+        node_rates = jnp.ldexp(relative, reference.exponent)
         total = jnp.sum(relative)
         in_aperture = jnp.sum(relative * fractions)
         rate = encircled * infinite_rate
@@ -334,7 +398,7 @@ class ZeroPoint(eqx.Module):
             encircled_fraction=encircled,
             reference_node_rates=node_rates,
             reference_fraction=in_aperture / total,
-            node_gain=rate * (jnp.ldexp(weighted_response, -exponent) / in_aperture),
+            node_gain=rate * (reference.weighted_response_nm / in_aperture),
             pixel_solid_angle_sr=area,
             data_unit=None if k is None else data_unit,
             data_per_electron_rate=k,
@@ -485,7 +549,6 @@ def check_zero_point(
         raise ValueError(f"zero point band {band!r} is absent from the quadrature")
     row = quadrature.bands.index(band)
     nodes = quadrature.nodes_nm[row]
-    weights = np.asarray(quadrature.weights_nm[row])
     unverified = check_stamps(
         zero_point.built_at,
         _zero_point_stamps(band, nodes, path),
@@ -499,9 +562,13 @@ def check_zero_point(
         raise StampMismatchError(f"zero point response must have shape {stored.shape}")
     if not np.all(np.isfinite(response) & (response > 0)):
         raise StampMismatchError("zero point response must be positive and finite")
-    current = jy_to_photons_per_nm_per_m2(1.0, np.asarray(nodes, dtype=np.float64)) * (
-        (response / response.max()) * weights
+    reference = reference_weights_jy(
+        quadrature.band(row),
+        jnp.asarray(
+            response / response.max(), dtype=zero_point.reference_node_rates.dtype
+        ),
     )
+    current = np.asarray(reference.node_rates, dtype=np.float64)
     stored = stored / stored.max()
     total = current.sum()
     if (

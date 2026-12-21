@@ -799,7 +799,7 @@ def test_realization_carries_the_linear_range_word(linear_speckle):
     alone. A NaN coefficient, a NaN time a trajectory maps to finite
     coefficients, or a NaN pixel from finite coefficients adds NONFINITE.
     ``realize_average`` combines the words of every sample and ``broadened``
-    the words of every node in a band, whichever sample or node is out of
+    the words of every active node, whichever sample or node is out of
     range. Exact.
     """
     field = linear_speckle
@@ -848,3 +848,17 @@ def test_realization_carries_the_linear_range_word(linear_speckle):
         broad = bounded.broadened(quadrature=band, elapsed_s=0.25)
         np.testing.assert_array_equal(broad.status, [out])
         assert broad.image.leading_axes == ("band",)
+
+    inactive = Quadrature((Band(498, 502),), [[500.0, 501.0]], [[1.0, 0.0]])
+    result = bounded.broadened(quadrature=inactive, elapsed_s=times)
+    np.testing.assert_array_equal(result.status, [[0, out]])
+    np.testing.assert_array_equal(result.image.data[0], inside.image.data[0])
+
+
+def test_response_domain_uses_dispatch_edges(linear_speckle):
+    """Fails if dispatch and linear validity differ at four float32 spacings."""
+    spacing = np.spacing(np.float32(500))
+    wave = jnp.asarray(500 + spacing * np.array([-5, -4, -3, -1, 0, 1, 3, 4, 5]))
+    response = replace(linear_speckle.response, remainder=_bounded_record())
+    inside = eqx.filter_jit(response.wavelength_status)(wave) == 0
+    np.testing.assert_array_equal(inside, ox.within_band(np.asarray(wave), 500, 500))

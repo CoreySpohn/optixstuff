@@ -3,6 +3,7 @@
 from optixstuff._version import __version__
 from optixstuff.apertures import (
     DEFAULT_APERTURE_RULE,
+    ApertureWeights,
     Circular,
     HalfMaximum,
 )
@@ -12,6 +13,7 @@ from optixstuff.coronagraph import (
     AbstractImagingCoronagraph,
     AbstractSceneCoronagraph,
     AbstractTableCoronagraph,
+    BandRoute,
     MultiBandCoronagraph,
     ProductGrids,
     SceneRender,
@@ -148,6 +150,8 @@ from optixstuff.spectral import (
     Resolution,
     SpectralRow,
     gauss_legendre_cells,
+    same_wavelength,
+    within_band,
 )
 from optixstuff.status import (
     HEAD_ACCURACY,
@@ -166,9 +170,11 @@ from optixstuff.status import (
 from optixstuff.surface import AbstractStampedOpdSurface, AbstractSurface, surface_stamp
 from optixstuff.zero_point import (
     ReferenceAperture,
+    ReferenceWeights,
     ZeroPoint,
     check_zero_point,
     gain_stamps,
+    reference_weights_jy,
 )
 
 # Keep the PSFlet origin constant next to the pack class.
@@ -194,7 +200,9 @@ __all__ = [  # noqa: RUF022
     "AbstractSurface",
     "AbstractTableCoronagraph",
     "AbstractUniformElement",
+    "ApertureWeights",
     "Band",
+    "BandRoute",
     "CalibrationDomain",
     "Certificate",
     "Circular",
@@ -256,6 +264,7 @@ __all__ = [  # noqa: RUF022
     "Rates",
     "Reduction",
     "ReferenceAperture",
+    "ReferenceWeights",
     "Resolution",
     "SampledProfile",
     "SceneRender",
@@ -303,11 +312,13 @@ __all__ = [  # noqa: RUF022
     "per_pixel_rate",
     "performance_curves",
     "quadrature_facts",
+    "reference_weights_jy",
     "require_band_limit",
     "require_concrete_offset",
     "require_selected",
     "require_tiling",
     "save_psflet_pack",
+    "same_wavelength",
     "snr",
     "stack_exposure_data",
     "stack_observations",
@@ -315,4 +326,5 @@ __all__ = [  # noqa: RUF022
     "surface_stamp",
     "status_ok",
     "tail_resolved",
+    "within_band",
 ]
