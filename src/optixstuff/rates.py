@@ -118,9 +118,9 @@ class Rates(eqx.Module):
     ``eqx.filter_jvp``, which skip it. ``jax.grad`` over a Rates raises
     because an integer leaf cannot be differentiated.
 
-    A batched record exists only as the output of ``jax.vmap``: the
-    constructor requires a scalar status word, and every method assumes an
-    unbatched record. ``batch_shape`` reads the mapped axes of such an output.
+    A Rates describes one trial. Use :class:`optixstuff.Trials` to map its
+    construction and reads over named hypotheses. Each call receives one
+    scalar status word. Trailing dimensions are intrinsic to that call.
     """
 
     planet: Array
@@ -244,8 +244,6 @@ class Rates(eqx.Module):
                     f"{name} must have one leading entry per band, got {flag.shape}"
                 )
         self._check_flags()
-        if self.status.shape != ():
-            raise ValueError("status must be a scalar trial word")
         other = self.variance
         if other is not None:
             if other.bands != self.bands:
@@ -289,10 +287,10 @@ class Rates(eqx.Module):
 
     @property
     def batch_shape(self) -> tuple[int, ...]:
-        """Axes ``jax.vmap`` mapped over; empty for a constructed record.
+        """Shape of the status array after a direct ``jax.vmap``.
 
-        Read from the status word, so it requires the word to be mapped with
-        the data, as the default ``out_axes`` do.
+        This compatibility view cannot identify the axes of any other
+        leaf. Use ``Trials.layout`` for mapping.
         """
         return self.status.shape
 
@@ -456,6 +454,8 @@ def _component_shape(rates: Rates) -> tuple[int, ...]:
         ValueError: If a nonscalar component omits an axis, differs from the
             leading shape, or has a spatial size other than one or the largest.
     """
+    if rates.status.shape != ():
+        raise ValueError("status must be a scalar trial word; use Trials.map")
     leading = rates._leading_shape
     shapes = {name: jnp.shape(getattr(rates, name)) for name in _COMPONENTS}
     rank = max(len(leading), *(len(shape) for shape in shapes.values()))

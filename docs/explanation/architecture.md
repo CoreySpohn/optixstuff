@@ -398,6 +398,44 @@ Combine sources before drawing so detector noise is counted once.
 See [detector models](detector_models.md) for units, shapes, timing, and the
 explicit excess-noise distribution.
 
+## Named trials
+
+A single `Rates` has one status word, even for a whole image. Use `Trials`
+when a planet, epoch or other hypothesis needs its own result and status.
+Declare which leading axes each input varies over. For example, given a
+table of scale factors shaped `(2, 3)` and a shared photon spectrum on a
+quadrature of any size, including `(2, 3)`, write
+
+```python
+inputs = ox.Trials(
+    (scale, spectrum),
+    axes={"planet": ("b", "c"), "epoch": (8, 3, 6)},
+    layout=(("planet", "epoch"), ()),
+)
+photons = inputs.map(
+    lambda pair: ox.Rates(rule, "photon", planet=pair[0] * pair[1]),
+    shared=("star_leakage", "local_zodi", "exozodi", "thermal", "field_sources"),
+)
+electrons = photons.map(detector.electrons)
+```
+
+`photons.values.planet` has axes (planet, epoch, band, node).
+The empty layout `()` keeps the spectrum shared. The quadrature stays
+shared in both aperture moments, as do the explicitly listed zero sources.
+The detector sees one spectrum at a time. Its result has a band vector
+per trial in `electrons.values.planet` and one word per trial in
+`electrons.values.status`. Use `map` for subsequent scalar operations too.
+
+Axis keys are static identities. Put actual times in an `("epoch",)` leaf.
+`select("epoch", (3, 8))` reorders the values and mask together.
+`zip` requires identical keys in identical order. For padded batches,
+pass a boolean `valid` array covering all trial axes. Check it separately
+from coverage and status. The map replaces padded floating inputs with
+ones and discrete inputs with zeros before evaluation, so the kernel
+must have a finite derivative there. The mapped outputs are zero on
+padding. Use `sum("epoch")` on a mapped array to omit padding and keep
+the other axes.
+
 ## S/N and exposure time
 
 `snr(rates, detector, time_s, frame_time_s=..., post_processing=...)` and

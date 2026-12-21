@@ -187,6 +187,7 @@ from optixstuff.status import (
     status_ok,
 )
 from optixstuff.surface import AbstractStampedOpdSurface, AbstractSurface, surface_stamp
+from optixstuff.trials import Trials
 from optixstuff.zero_point import (
     ReferenceAperture,
     ReferenceWeights,
@@ -305,6 +306,7 @@ __all__ = [  # noqa: RUF022
     "Telescope",
     "TelescopeEpoch",
     "TransmissiveElement",
+    "Trials",
     "UNVERIFIED_BITS",
     "WarmEmission",
     "ZeroPoint",
