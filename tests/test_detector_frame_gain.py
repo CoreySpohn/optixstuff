@@ -34,6 +34,9 @@ def _rates(precision, bands, *, scale=1, **kwargs):
 def test_default_frame(precision, nested):
     """A detector with no response records preserves every base output byte.
 
+    Fails if framing treats a trial axis as a band or passes a batch
+    of status words to the scalar constructor.
+
     Args:
         precision: Active floating-point dtype.
         nested: Whether rates include an independent variance record.
@@ -60,6 +63,16 @@ def test_default_frame(precision, nested):
     ):
         assert output.dtype == original.dtype
     assert actual.status == rates.status
+    trials = ox.Trials(
+        jnp.arange(len(BANDS)), axes={"epoch": range(len(BANDS))}, layout=("epoch",)
+    ).map(lambda _: rates)
+    with pytest.raises(ValueError, match=r"Trials\.map"):
+        view.detector_frame(trials.values)
+    framed = trials.map(view.detector_frame)
+    np.testing.assert_array_equal(
+        framed.values.status, jnp.full(trials.shape, rates.status)
+    )
+    assert framed.values.frame == "detector"
     for output, default, original in zip(
         jax.tree.leaves(actual),
         jax.tree.leaves(expected),

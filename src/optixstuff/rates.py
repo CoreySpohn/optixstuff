@@ -271,6 +271,11 @@ class Rates(eqx.Module):
         if np.any(np.asarray(strict) & ~np.asarray(static)):
             raise ValueError("supported is True where static_supported is False")
 
+    def _check_status(self):
+        """Refuse mapped records before treating any axis as intrinsic."""
+        if self.status.shape != ():
+            raise ValueError("status must be a scalar trial word; use Trials.map")
+
     @staticmethod
     def component_names() -> tuple[str, ...]:
         """Names of additive source terms, in their declared order.
@@ -425,6 +430,7 @@ def _in_frame(rates: Rates, frame: Literal["raw", "detector"]) -> Rates:
     Returns:
         The same values under the new tag.
     """
+    rates._check_status()
     retagged = Rates(
         rates.quadrature if rates.spectral else rates.bands,
         rates.carrier,
@@ -454,8 +460,7 @@ def _component_shape(rates: Rates) -> tuple[int, ...]:
         ValueError: If a nonscalar component omits an axis, differs from the
             leading shape, or has a spatial size other than one or the largest.
     """
-    if rates.status.shape != ():
-        raise ValueError("status must be a scalar trial word; use Trials.map")
+    rates._check_status()
     leading = rates._leading_shape
     shapes = {name: jnp.shape(getattr(rates, name)) for name in _COMPONENTS}
     rank = max(len(leading), *(len(shape) for shape in shapes.values()))
