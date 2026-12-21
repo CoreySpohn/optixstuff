@@ -507,6 +507,75 @@ assert selected.sky_mapping(-1).sky_to_pixel(0.0, 0.125) == (1.0, 2.0)
 assert selected.plane(quantity="electrons").data.shape == (3, 3)
 ```
 
+### Fitting a grid and reading a field
+
+A `Chart` fixes the array shape, coordinate unit, nominal center, sample
+lattice, measure, reconstruction and zero extension. A `Pose` holds the
+calibration as JAX array leaves. Bind them with `chart.grid(pose)` for
+geometry or `chart.image(data, pose, quantity=...)` for samples. The
+image's field convention is available as `image.chart`.
+
+```python notest
+import jax
+import jax.numpy as jnp
+from optixstuff import Chart, Frame, Measure, Pose, cell_average, evaluate
+
+frame = Frame(550, 6, "circumscribed")
+chart = Chart((7, 7), "lod", frame=frame, measure=Measure.density("grid"))
+field = chart.image(jnp.ones(chart.shape), Pose(pitch=0.5), quantity="ph/s")
+detector = Chart((3, 3), "lod", frame=frame)
+
+
+@jax.jit
+def read(image, pose):
+    pixels = detector.grid(pose)
+    points = evaluate(image, pixels)
+    rates = cell_average(image, pixels) * pixels.pixel_area
+    return points, rates
+
+
+points, rates = read(field, Pose(pitch=0.25))
+# Each interior center reads 1 ph/s per (lambda/D)^2.
+# Each detector pixel collects 1/16 ph/s.
+```
+
+Pixel indices are (column, row) in a coordinate pair and [row, column] in
+an array. A positive `shift_xy_px=(1, 0)` on the detector places the
+optical axis one column to the right. Inverse sampling subtracts this
+offset. A positive `rotation_deg` turns the lattice's +x axis toward +y.
+Sky parity and roll act in `SkyOrientation` before registration. A pupil
+`Placement` and a target `Pointing` also add a positive displacement
+along their named axes, in meters and milliarcseconds respectively.
+Apply a given registration once, either in the target pose or as a read
+argument. A pose on the source grid specifies where the original samples
+were taken.
+
+For a fit, pass a `Pose` through the compiled function. To vary rotation,
+supply an angle from the first call, including `0.0` for an aligned start.
+Changing the values of pitch, registration and angle at fixed shape and
+dtype reuses the trace. The default `rotation_deg=None` fixes the axes.
+`PixelGrid.regular` with a Python pitch retains a fixed header calibration
+at host precision. Passing a JAX scalar gives it a live pitch. When mapping
+over a stack with a shared pose, map the sample array and leave the pose
+unmapped.
+
+Both reads return arrays with the original leading axes. Integral samples
+first become densities per squared grid unit. A density per steradian keeps
+that denominator, so multiply its average by `pixels.cell_area("sr")`.
+The average uses the entire target area even where the field runs out.
+For a smooth field the difference from the point value is second order
+in pixel width.
+
+Fixed aligned axes use analytic kernel integrals. The nearest, linear and
+Keys cubic kernels each integrate to one over their support, so a grid
+covering the full reconstruction conserves flux at any pitch. For rotated
+or sheared cells and for fitted angles, these kernels use Gauss-Legendre
+quadrature in target coordinates. A displaced cubic test field at 27 degrees
+and a pitch ratio of 1.37 gave relative flux errors of 0.0157, 0.000253 and
+0.00000564 at orders 2, 4 and 8 per axis in float64. The default is 8.
+Refine `order` for the field of interest, especially for hard edges. Spline
+and Fourier reads require aligned axes.
+
 ### Measures and conservative integration
 
 An `Image` has a numerator unit and a spatial measure. For example, photon

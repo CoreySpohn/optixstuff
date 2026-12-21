@@ -101,12 +101,15 @@ def test_traced_pitch_matches_host(vary_source, precision):
         target = PixelGrid((5, 4), 1.5, 2, ((dst, 0), (0, -1.125 * dst)), "pixel")
         image = Image(pixels, source, (), Measure.integral(), "ph")
         overlap = footprint_overlap(source, target, dtype=precision)
-        return overlap.axes, integrate_footprints(image, overlap).data
+        return image, overlap
 
     pitch = precision.type(1.1 if vary_source else 1.7)
-    axes, result = jax.jit(read)(pitch)
-    expected_axes, expected = read(float(pitch))
-    for weights, reference in zip(axes, expected_axes, strict=True):
+    # Both objects must survive a trace boundary with the same live pitch.
+    image, overlap = jax.jit(read)(pitch)
+    result = jax.jit(integrate_footprints)(image, overlap).data
+    fixed, reference_overlap = read(float(pitch))
+    expected = integrate_footprints(fixed, reference_overlap).data
+    for weights, reference in zip(overlap.axes, reference_overlap.axes, strict=True):
         assert weights.dtype == precision
         np.testing.assert_allclose(
             weights, reference, rtol=0, atol=ulps(16, precision.type(1))

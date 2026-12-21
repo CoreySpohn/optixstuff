@@ -1,8 +1,10 @@
-"""Static image geometry and arrays with explicit sampling metadata.
+"""Image geometry and arrays with explicit sampling metadata.
 
 Arrays are (..., y, x); named coordinates are (x, y). Pixel (row j, column i)
 is centered at (i, j), so the array corner is (-0.5, -0.5). Coordinates obey
-u = B (p - c). No array or device value is stored in a PixelGrid.
+u = B (p - c). A positive (x, y) registration adds to c and moves
+content toward larger columns and rows. Reading a displaced image therefore
+subtracts that displacement from the sampling coordinates.
 """
 
 import functools
@@ -33,6 +35,7 @@ from hwoutils.map_coordinates import map_coordinates
 from hwoutils.numerics import COARSEST, eps
 from hwoutils.precision import float_dtype, like, precision_of
 from hwoutils.radial import get_center
+from hwoutils.transforms import ccw_rotation_matrix
 
 _GRID_RTOL = 1e-9  # tol: algorithm, relative basis and pixel registration
 
@@ -121,6 +124,7 @@ class Frame:
         return lambda_d_to_arcsec(1.0, wavelength_nm, self.diameter_m)
 
 
+@jax.tree_util.register_pytree_node_class
 @dataclass(frozen=True)
 class SkyOrientation:
     """Position angle of detector +y, north through east, and handedness.
@@ -131,9 +135,8 @@ class SkyOrientation:
     x=E*c-N*s; for the inside-sphere parity -1, x=-E*c+N*s. The inverse
     is the transpose since both detector axes are orthonormal.
 
-    pa_y_deg may be a traced value inside a JAX transformation. Such an
-    orientation is only for use within that transformation: it cannot be
-    compared with another traced angle and must not be returned in a grid.
+    Array position angles travel with the grid as leaves. Only concrete
+    angles can be compared on the host.
 
     Attributes:
         pa_y_deg: Position angle of detector +y, north through east, in degrees.
@@ -145,13 +148,41 @@ class SkyOrientation:
 
     def __post_init__(self):
         """Canonicalize host values and reject undefined orientations."""
-        if not is_traced(self.pa_y_deg):
+        if isinstance(self.pa_y_deg, jax.Array):
+            object.__setattr__(self, "pa_y_deg", as_float_leaf(self.pa_y_deg))
+        else:
             object.__setattr__(self, "pa_y_deg", float(self.pa_y_deg))
-            if not math.isfinite(self.pa_y_deg):
-                raise ValueError("orientation needs finite pa_y_deg")
+        if not is_traced(self.pa_y_deg) and not math.isfinite(self.pa_y_deg):
+            raise ValueError("orientation needs finite pa_y_deg")
         object.__setattr__(self, "parity", index(self.parity))
         if self.parity not in (-1, 1):
             raise ValueError("orientation needs parity -1 or +1")
+
+    def tree_flatten(self):
+        """Keep header angles static and fitted angles dynamic.
+
+        Returns:
+            Array children and host orientation metadata.
+        """
+        if isinstance(self.pa_y_deg, float):
+            return (), (self.pa_y_deg, self.parity)
+        return (self.pa_y_deg,), (None, self.parity)
+
+    @classmethod
+    def tree_unflatten(cls, metadata, arrays):
+        """Restore the roll without inspecting JAX placeholders.
+
+        Args:
+            metadata: Fixed angle and parity.
+            arrays: Fitted angle, when present.
+
+        Returns:
+            Reconstructed orientation.
+        """
+        result = object.__new__(cls)
+        object.__setattr__(result, "pa_y_deg", arrays[0] if arrays else metadata[0])
+        object.__setattr__(result, "parity", metadata[1])
+        return result
 
     def sky_to_detector(self, east, north, *, offset_xy=None):
         """Map east/north offsets to named detector (x, y) offsets.
@@ -203,73 +234,350 @@ def _checked_wavelength(wavelength_nm):
 
 @jax.tree_util.register_static
 @dataclass(frozen=True)
-class PixelGrid:
-    """Hashable host geometry, with basis mapping pixel offsets to unit.
-
-    shape is (ny, nx), center_x/center_y are pixel-center coordinates, and
-    basis is a nonsingular 2 by 2 tuple. frame is mandatory for unit='lod'.
-    orientation, when present, relates the unit plane to the east/north sky.
-
-    Inside a JAX transformation, regular accepts a traced pitch and to_lod
-    and to_arcsec accept a traced wavelength. The grid then carries traced
-    basis entries (shape, centers, unit and frame stay host values). Use it
-    within that transformation for resampling or footprint integration.
-    Do not return it or compare it with another grid.
+class Measure:
+    """Spatial meaning of a value and, for a density, its area denominator.
 
     Attributes:
-        shape: Array shape (ny, nx).
-        center_x: Column coordinate of the optical axis, in pixels.
-        center_y: Row coordinate of the optical axis, in pixels.
-        basis: 2 by 2 matrix mapping pixel offsets (dx, dy) to offsets in ``unit``,
-            in ``unit`` per pixel.
-        unit: One of ``"pupil_diameter"``, ``"meter"``, ``"lod"``, ``"arcsec"``,
-            ``"pixel"`` or ``"au"``.
-        frame: Frame defining lambda/D; required when ``unit`` is ``"lod"``.
-        orientation: Relation of the unit plane to the east/north sky, or None.
+        kind: ``"integral"`` (value integrated over the cell), ``"density"`` (point
+            sample per unit area) or ``"intensive"`` (point sample with no area
+            denominator).
+        area: Area denominator of a density, ``"grid"`` or ``"sr"``; None
+            otherwise.
     """
 
-    shape: tuple[int, int]
-    center_x: float
-    center_y: float
-    basis: tuple[tuple[float, float], tuple[float, float]]
-    unit: str
-    frame: Frame | None = None
-    orientation: SkyOrientation | None = None
+    kind: str
+    area: str | None = None
 
     def __post_init__(self):
-        """Canonicalize host geometry and validate units and invertibility."""
+        """Require a denominator exactly when the stored values are densities."""
+        if self.kind == "density":
+            if self.area not in ("grid", "sr"):
+                raise ValueError("density area must be 'grid' or 'sr'")
+        elif self.kind not in ("integral", "intensive") or self.area is not None:
+            raise ValueError("expected an integral, density or intensive measure")
+
+    @classmethod
+    def integral(cls) -> "Measure":
+        """Value integrated over the cell.
+
+        Returns:
+            The integral measure.
+        """
+        return cls("integral")
+
+    @classmethod
+    def density(cls, area: str) -> "Measure":
+        """Point sample of density per grid unit squared or per steradian.
+
+        Args:
+            area: ``"grid"`` for per grid unit squared or ``"sr"`` for per steradian.
+
+        Returns:
+            The density measure.
+        """
+        return cls("density", area)
+
+    @classmethod
+    def intensive(cls) -> "Measure":
+        """Point sample with no area denominator, such as transmission.
+
+        Returns:
+            The intensive measure.
+        """
+        return cls("intensive")
+
+
+@jax.tree_util.register_static
+@dataclass(frozen=True, kw_only=True)
+class Chart:
+    """Fixed sample lattice and field convention, with no fitted coordinates.
+
+    Attributes:
+        shape: Array shape (rows, columns).
+        unit: Coordinate unit, e.g. "arcsec" or "lod".
+        center: Nominal optical axis (column, row), geometric by default.
+        lattice: Fixed matrix taking pixel steps to chart axes at unit pitch.
+        frame: Diffraction frame, required for "lod".
+        measure: Spatial measure of samples on this chart.
+        reconstruction: Interpolation kernel, as for Image.
+        extension: "zero" outside the samples, as defined by Image.
+    """
+
+    shape: tuple[int, int] = field(kw_only=False)
+    unit: str = field(kw_only=False)
+    center: tuple[float, float] | None = None
+    lattice: tuple[tuple[float, float], tuple[float, float]] = ((1.0, 0.0), (0.0, 1.0))
+    frame: Frame | None = None
+    measure: Measure = field(default_factory=Measure.intensive)
+    reconstruction: str = "linear"
+    extension: str = "zero"
+
+    def __post_init__(self):
+        """Freeze concrete geometry and reject unsupported field conventions."""
         shape = tuple(index(n) for n in self.shape)
         if len(shape) != 2 or min(shape) < 1:
             raise ValueError("shape must contain positive (ny, nx)")
-        if holds_tracer(self.basis):
-            if len(self.basis) != 2 or any(len(row) != 2 for row in self.basis):
-                raise ValueError("basis must have shape (2, 2)")
-            basis = tuple(tuple(row) for row in self.basis)
-        else:
-            basis = np.asarray(self.basis, dtype=np.float64)
-            if basis.shape != (2, 2) or not np.all(np.isfinite(basis)):
-                raise ValueError("basis must be finite with shape (2, 2)")
-            determinant = basis[0, 0] * basis[1, 1] - basis[0, 1] * basis[1, 0]
-            if not np.isfinite(determinant) or determinant == 0:
-                raise ValueError("basis must be nonsingular with finite determinant")
-            basis = tuple(tuple(map(float, row)) for row in basis)
+        center = get_center(shape)[::-1] if self.center is None else self.center
+        if holds_tracer((center, self.lattice)):
+            raise ValueError("Chart is static. Put fitted coordinates in Pose")
+        center = tuple(map(float, center))
+        if len(center) != 2 or not all(map(math.isfinite, center)):
+            raise ValueError("centers must be finite")
+        basis = np.asarray(self.lattice, dtype=np.float64)
+        if basis.shape != (2, 2) or not np.all(np.isfinite(basis)):
+            raise ValueError("basis must be finite with shape (2, 2)")
+        determinant = basis[0, 0] * basis[1, 1] - basis[0, 1] * basis[1, 0]
+        if not np.isfinite(determinant) or determinant == 0:
+            raise ValueError("basis must be nonsingular with finite determinant")
         object.__setattr__(self, "shape", shape)
-        object.__setattr__(self, "basis", basis)
-        for name in ("center_x", "center_y"):
-            value = float(getattr(self, name))
-            if not math.isfinite(value):
-                raise ValueError("centers must be finite")
-            object.__setattr__(self, name, value)
+        object.__setattr__(self, "center", center)
+        object.__setattr__(
+            self, "lattice", tuple(tuple(map(float, row)) for row in basis)
+        )
         if self.unit not in ("pupil_diameter", "meter", "lod", "arcsec", "pixel", "au"):
             raise ValueError("unknown grid unit")
         if self.unit == "lod" and self.frame is None:
             raise ValueError("a lod grid requires a frame")
         if self.frame is not None and not isinstance(self.frame, Frame):
             raise TypeError("frame must be a Frame")
-        if self.orientation is not None and not isinstance(
-            self.orientation, SkyOrientation
+        if not isinstance(self.measure, Measure):
+            raise ValueError("measure must be a Measure")
+        _validate_reconstruction(self.reconstruction)
+        if self.extension != "zero":
+            raise ValueError("only zero extension is supported")
+
+    def image(
+        self, data, pose: "Pose", *, quantity: str, leading_axes=(), orientation=None
+    ) -> "Image":
+        """Interpret samples using this chart's field convention.
+
+        Args:
+            data: Samples with trailing (rows, columns) axes.
+            pose: Calibration of the sample lattice.
+            quantity: Numerator unit.
+            leading_axes: Names of nonspatial axes.
+            orientation: Optional relation to east and north.
+
+        Returns:
+            Image carrying the bound geometry and field convention.
+        """
+        return Image(
+            data,
+            self.grid(pose, orientation=orientation),
+            leading_axes,
+            self.measure,
+            quantity,
+            self.reconstruction,
+        )
+
+    def grid(
+        self, pose: "Pose", *, orientation: SkyOrientation | None = None
+    ) -> "PixelGrid":
+        """Bind a live calibration to this lattice.
+
+        Args:
+            pose: Pitch, registration and rotation.
+            orientation: Optional relation to east and north.
+
+        Returns:
+            Grid with this chart and the supplied pose.
+        """
+        return PixelGrid(chart=self, pose=pose, orientation=orientation)
+
+
+class Pose(eqx.Module):
+    """Live calibration of a chart, with the same sign as detector registration.
+
+    Attributes:
+        pitch: Positive spacing in chart units per pixel. Affine calibrations
+            may instead supply two signed spacings or a full 2 by 2 matrix.
+        shift_xy_px: Displacement of the optical axis in (columns, rows).
+        rotation_deg: Rotation of the lattice from +x toward +y, in degrees.
+            None fixes the axes. Supply 0.0 for a fitted angle starting at zero.
+    """
+
+    pitch: jax.Array
+    shift_xy_px: jax.Array
+    rotation_deg: jax.Array | None
+
+    def __init__(self, pitch=1.0, shift_xy_px=(0.0, 0.0), rotation_deg=None):
+        """Use the pitch precision for all three fit coordinates.
+
+        Args:
+            pitch: Spacing or affine calibration in chart units per pixel.
+            shift_xy_px: Active displacement in (columns, rows).
+            rotation_deg: Optional fitted lattice rotation in degrees.
+        """
+        self.pitch = as_float_leaf(pitch)
+        shift = _check_shift(shift_xy_px)
+        if shift is None:
+            raise ValueError("shift_xy_px must be a pair")
+        self.shift_xy_px = like(shift, self.pitch)
+        self.rotation_deg = (
+            None
+            if rotation_deg is None
+            else like(as_float_leaf(rotation_deg), self.pitch)
+        )
+
+    def __check_init__(self):
+        """Require one invertible calibration."""
+        if self.pitch.shape not in ((), (2,), (2, 2)):
+            raise ValueError("pitch must be scalar, a pair or a 2 by 2 matrix")
+        if self.rotation_deg is not None and self.rotation_deg.ndim:
+            raise ValueError("rotation_deg must be scalar")
+        if not holds_tracer((self.pitch, self.rotation_deg)):
+            pitch = np.asarray(self.pitch)
+            if not np.isfinite(pitch).all() or (
+                self.rotation_deg is not None and not np.isfinite(self.rotation_deg)
+            ):
+                raise ValueError("pose must be finite")
+            if pitch.ndim == 0 and pitch <= 0:
+                raise ValueError("step must be positive and finite")
+            if (pitch.ndim == 1 and np.any(pitch == 0)) or (
+                pitch.ndim == 2 and np.linalg.det(pitch) == 0
+            ):
+                raise ValueError("basis must be nonsingular")
+
+    def _basis(self, lattice):
+        if self.pitch.ndim == 2:
+            matrix = self.pitch @ like(lattice, self.pitch)
+        else:
+            # Preserve structural zeros for the separable integration rules.
+            sx, sy = (self.pitch, self.pitch) if self.pitch.ndim == 0 else self.pitch
+            matrix = tuple(
+                (a * sx if a else 0.0, b * sy if b else 0.0) for a, b in lattice
+            )
+        if self.rotation_deg is None:
+            return matrix
+        return ccw_rotation_matrix(self.rotation_deg) @ jnp.asarray(matrix)
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True, init=False)
+class PixelGrid:
+    """A Chart bound to a Pose and an optional sky orientation.
+
+    The positional constructor describes a fixed calibration in host precision.
+    Array pitches and fitted poses are PyTree children, including on Image.
+    Use Chart.grid for fits and the fixed constructor for header geometry.
+
+    Attributes:
+        chart: Static geometry and field convention.
+        pose: Live calibration or None for a fixed lattice.
+        orientation: Relation of the unit plane to the east/north sky.
+    """
+
+    chart: Chart
+    pose: Pose | None
+    orientation: SkyOrientation | None
+
+    def __init__(
+        self,
+        shape=None,
+        center_x=None,
+        center_y=None,
+        basis=None,
+        unit=None,
+        frame=...,
+        orientation=None,
+        *,
+        chart=None,
+        pose=None,
+    ):
+        """Bind a chart, or supply the original pixel geometry.
+
+        Args:
+            shape: Array shape (ny, nx).
+            center_x: Optical axis column in pixels.
+            center_y: Optical axis row in pixels.
+            basis: Pixel offsets to unit offsets, a nonsingular 2 by 2 matrix.
+            unit: Grid unit.
+            frame: Diffraction frame for lambda/D.
+            orientation: Relation of the unit plane to the sky.
+            chart: Static chart in place of individual geometry fields.
+            pose: Optional fitted calibration.
+        """
+        if basis is not None and any(
+            isinstance(v, jax.Array) for v in jax.tree.leaves(basis)
         ):
+            (a, b), (c, d) = basis
+            diagonal = all(not isinstance(v, jax.Array) and v == 0 for v in (b, c))
+            pose = Pose(jnp.asarray((a, d) if diagonal else basis))
+            basis = ((1.0, 0.0), (0.0, 1.0))
+        if chart is None:
+            chart = Chart(
+                shape,
+                unit,
+                center=(center_x, center_y),
+                lattice=basis,
+                frame=None if frame is ... else frame,
+            )
+        elif frame is not ... or any(
+            v is not None for v in (shape, center_x, center_y, basis, unit)
+        ):
+            # dataclasses.replace on the original named geometry fields.
+            chart = replace(
+                chart,
+                shape=chart.shape if shape is None else shape,
+                unit=chart.unit if unit is None else unit,
+                center=(
+                    chart.center[0] if center_x is None else center_x,
+                    chart.center[1] if center_y is None else center_y,
+                ),
+                lattice=chart.lattice if basis is None else basis,
+                frame=chart.frame if frame is ... else frame,
+            )
+        if not isinstance(chart, Chart):
+            raise TypeError("chart must be a Chart")
+        if pose is not None and not isinstance(pose, Pose):
+            raise TypeError("pose must be a Pose")
+        if orientation is not None and not isinstance(orientation, SkyOrientation):
             raise TypeError("orientation must be a SkyOrientation")
+        object.__setattr__(self, "chart", chart)
+        object.__setattr__(self, "pose", pose)
+        object.__setattr__(self, "orientation", orientation)
+
+    @property
+    def shape(self):
+        """Array shape (ny, nx)."""
+        return self.chart.shape
+
+    @property
+    def unit(self):
+        """Coordinate unit."""
+        return self.chart.unit
+
+    @property
+    def frame(self):
+        """Diffraction frame, when present."""
+        return self.chart.frame
+
+    @property
+    def center_x(self):
+        """Registered column of the optical axis."""
+        return (
+            self.chart.center[0]
+            if self.pose is None
+            else self.chart.center[0] + self.pose.shift_xy_px[0]
+        )
+
+    @property
+    def center_y(self):
+        """Registered row of the optical axis."""
+        return (
+            self.chart.center[1]
+            if self.pose is None
+            else self.chart.center[1] + self.pose.shift_xy_px[1]
+        )
+
+    @property
+    def basis(self):
+        """Pixel steps in physical coordinates."""
+        return (
+            self.chart.lattice
+            if self.pose is None
+            else self.pose._basis(self.chart.lattice)
+        )
 
     @classmethod
     def regular(cls, shape, step, unit, *, center=None, frame=None, orientation=None):
@@ -277,8 +585,7 @@ class PixelGrid:
 
         Args:
             shape: Array shape (ny, nx).
-            step: Pixel spacing in ``unit``, positive and finite. A traced step
-                is assumed valid and gives a grid local to the transformation.
+            step: Positive finite spacing in ``unit``. A JAX scalar is a leaf.
             unit: Grid unit, as for the ``unit`` attribute.
             center: Optical axis (x, y) in pixels; the geometric center when None.
             frame: Frame defining lambda/D; required for ``"lod"``.
@@ -290,10 +597,13 @@ class PixelGrid:
         if center is None:
             cy, cx = get_center(shape)
             center = (cx, cy)
-        if not is_traced(step):
-            step = float(step)
-            if not math.isfinite(step) or step <= 0:
-                raise ValueError("step must be positive and finite")
+        if isinstance(step, jax.Array):
+            return Chart(shape, unit, center=center, frame=frame).grid(
+                Pose(step), orientation=orientation
+            )
+        step = float(step)
+        if not math.isfinite(step) or step <= 0:
+            raise ValueError("step must be positive and finite")
         return cls(
             shape,
             center[0],
@@ -407,7 +717,9 @@ class PixelGrid:
         # A geometric center is an integer or half-integer. When the full
         # offset range is exact, generate indices in the compiled program so
         # a reverse scan can rematerialize them without storing node images.
-        if self.is_geometric and max(self.shape) <= 2 ** jnp.finfo(dtype).nmant:
+        if (self.pose is not None or self.is_geometric) and max(
+            self.shape
+        ) <= 2 ** jnp.finfo(dtype).nmant:
             rows, columns = jnp.indices(self.shape, dtype=dtype)
             return self.pixel_to_unit(columns, rows)
         x, y = self.centered_axes()
@@ -439,15 +751,16 @@ class PixelGrid:
         if factor < 1 or margin < 0:
             raise ValueError("factor must be positive and margin nonnegative")
         ny, nx = self.shape
-        return PixelGrid(
-            (factor * (ny + 2 * margin), factor * (nx + 2 * margin)),
-            factor * (self.center_x + margin + 0.5) - 0.5,
-            factor * (self.center_y + margin + 0.5) - 0.5,
-            tuple(tuple(value / factor for value in row) for row in self.basis),
-            self.unit,
-            self.frame,
-            self.orientation,
+        chart = replace(
+            self.chart,
+            shape=(factor * (ny + 2 * margin), factor * (nx + 2 * margin)),
+            center=tuple(factor * (c + margin + 0.5) - 0.5 for c in self.chart.center),
+            lattice=tuple(tuple(v / factor for v in row) for row in self.chart.lattice),
         )
+        pose = self.pose
+        if pose is not None:
+            pose = replace(pose, shift_xy_px=pose.shift_xy_px * factor)
+        return replace(self, chart=chart, pose=pose)
 
     def same_registration(self, other: "PixelGrid") -> bool:
         """Compare host grids for registration, allowing construction roundoff.
@@ -674,10 +987,14 @@ class PixelGrid:
     @property
     def step(self) -> float:
         """Positive scalar spacing; raise for rotated or anisotropic bases."""
-        (a, b), (c, d) = self.basis
+        (a, b), (c, d) = self.chart.lattice
+        if self.pose is not None and (
+            self.pose.rotation_deg is not None or self.pose.pitch.ndim
+        ):
+            raise ValueError("step requires a positive isotropic axis-aligned basis")
         if b != 0 or c != 0 or a != d or a <= 0:
             raise ValueError("step requires a positive isotropic axis-aligned basis")
-        return a
+        return a if self.pose is None else a * self.pose.pitch
 
     @property
     def pixel_area(self) -> float:
@@ -702,23 +1019,27 @@ class PixelGrid:
             raise ValueError("steradian cell area requires an arcsec grid")
         return self.pixel_area * arcsec2rad**2
 
-    def _scaled_basis(self, scale, operation):
-        """Keep known zeros concrete under a traced wavelength conversion."""
-
-        def convert(value):
-            if is_traced(scale) and not is_traced(value) and value == 0:
-                return value
-            return operation(value, scale)
-
-        return tuple(tuple(convert(value) for value in row) for row in self.basis)
+    def _converted(self, unit, frame, scale, operation):
+        chart = replace(self.chart, unit=unit, frame=frame)
+        if self.pose is not None:
+            pose = replace(self.pose, pitch=operation(self.pose.pitch, scale))
+        elif isinstance(scale, jax.Array):
+            pose = Pose(operation(1.0, scale))
+        else:
+            pose = None
+            chart = replace(
+                chart,
+                lattice=tuple(
+                    tuple(operation(v, scale) for v in row) for row in chart.lattice
+                ),
+            )
+        return replace(self, chart=chart, pose=pose)
 
     def to_arcsec(self, wavelength_nm) -> "PixelGrid":
         """Convert a lod grid at a wavelength to arcsec geometry.
 
         The basis scales by lambda/D at wavelength_nm, preserving centers and
-        retaining the frame. A concrete wavelength gives host geometry; a
-        traced one gives a grid with traced basis entries for use inside the
-        transformation (see the class docstring).
+        retaining the frame. A traced wavelength scales the pose pitch.
 
         Args:
             wavelength_nm: Wavelength in nm; may be traced.
@@ -730,21 +1051,12 @@ class PixelGrid:
             raise ValueError("to_arcsec requires a lod grid")
         wavelength_nm = _checked_wavelength(wavelength_nm)
         scale = self.frame.lod_to_arcsec(wavelength_nm)
-        return PixelGrid(
-            self.shape,
-            self.center_x,
-            self.center_y,
-            self._scaled_basis(scale, mul),
-            "arcsec",
-            self.frame,
-            self.orientation,
-        )
+        return self._converted("arcsec", self.frame, scale, mul)
 
     def to_lod(self, wavelength_nm, frame: Frame) -> "PixelGrid":
         """Convert an arcsec grid to lambda/D geometry in the given frame.
 
-        A traced wavelength gives a grid with traced basis entries for use
-        inside the transformation (see the class docstring).
+        A traced wavelength scales the pose pitch.
 
         Args:
             wavelength_nm: Wavelength in nm; may be traced.
@@ -757,21 +1069,13 @@ class PixelGrid:
             raise ValueError("to_lod requires an arcsec grid")
         wavelength_nm = _checked_wavelength(wavelength_nm)
         scale = frame.lod_to_arcsec(wavelength_nm)
-        return PixelGrid(
-            self.shape,
-            self.center_x,
-            self.center_y,
-            self._scaled_basis(scale, truediv),
-            "lod",
-            frame,
-            self.orientation,
-        )
+        return self._converted("lod", frame, scale, truediv)
 
 
 @jax.tree_util.register_pytree_node_class
 @dataclass(frozen=True, eq=False)
 class GridArray:
-    """Array (..., y, x) with a static grid and names for every leading axis.
+    """Array (..., y, x) with a grid and names for every leading axis.
 
     Construction validates shape and names. PyTree reconstruction bypasses
     construction checks, as JAX may insert placeholders or map away an axis.
@@ -799,28 +1103,27 @@ class GridArray:
             raise ValueError("leading_axes must contain nonempty strings")
 
     def tree_flatten(self):
-        """Expose data, retaining all other dataclass fields as static metadata.
+        """Expose data and geometry, retaining axis and field metadata.
 
         Returns:
-            The one-tuple of leaves holding the data, and the static metadata tuple.
+            Data and grid children and the static metadata tuple.
         """
-        metadata = tuple(getattr(self, field.name) for field in fields(self)[1:])
-        return (self.data,), metadata
+        metadata = tuple(getattr(self, field.name) for field in fields(self)[2:])
+        return (self.data, self.grid), metadata
 
     @classmethod
     def tree_unflatten(cls, metadata, arrays):
         """Rebuild transformed containers without converting JAX placeholders.
 
         Args:
-            metadata: Static fields from ``tree_flatten``, in field order after
-                ``data``.
-            arrays: One-tuple holding the data array.
+            metadata: Static fields in declaration order after the grid.
+            arrays: Data and grid children.
 
         Returns:
             The rebuilt container.
         """
         result = object.__new__(cls)
-        for attribute, value in zip(fields(cls), (arrays[0], *metadata), strict=True):
+        for attribute, value in zip(fields(cls), (*arrays, *metadata), strict=True):
             object.__setattr__(result, attribute.name, value)
         return result
 
@@ -867,61 +1170,6 @@ def plane_unit(unit: str, plane: str) -> str:
     """
     plane_power(plane)
     return _PLANE_FORMS[plane][1].format(unit)
-
-
-@jax.tree_util.register_static
-@dataclass(frozen=True)
-class Measure:
-    """Spatial meaning of a value and, for a density, its area denominator.
-
-    Attributes:
-        kind: ``"integral"`` (value integrated over the cell), ``"density"`` (point
-            sample per unit area) or ``"intensive"`` (point sample with no area
-            denominator).
-        area: Area denominator of a density, ``"grid"`` or ``"sr"``; None
-            otherwise.
-    """
-
-    kind: str
-    area: str | None = None
-
-    def __post_init__(self):
-        """Require a denominator exactly when the stored values are densities."""
-        if self.kind == "density":
-            if self.area not in ("grid", "sr"):
-                raise ValueError("density area must be 'grid' or 'sr'")
-        elif self.kind not in ("integral", "intensive") or self.area is not None:
-            raise ValueError("expected an integral, density or intensive measure")
-
-    @classmethod
-    def integral(cls) -> "Measure":
-        """Value integrated over the cell.
-
-        Returns:
-            The integral measure.
-        """
-        return cls("integral")
-
-    @classmethod
-    def density(cls, area: str) -> "Measure":
-        """Point sample of density per grid unit squared or per steradian.
-
-        Args:
-            area: ``"grid"`` for per grid unit squared or ``"sr"`` for per steradian.
-
-        Returns:
-            The density measure.
-        """
-        return cls("density", area)
-
-    @classmethod
-    def intensive(cls) -> "Measure":
-        """Point sample with no area denominator, such as transmission.
-
-        Returns:
-            The intensive measure.
-        """
-        return cls("intensive")
 
 
 @jax.tree_util.register_pytree_node_class
@@ -1001,6 +1249,13 @@ class Image(GridArray):
         if re.search(r"/\s*sr\b|\bsr\s*(?:\^|\*\*)?\{?-1\b", self.quantity):
             raise ValueError("quantity must contain only the numerator unit")
 
+    @property
+    def chart(self) -> Chart:
+        """The lattice with the field convention of these samples."""
+        return replace(
+            self.grid.chart, measure=self.measure, reconstruction=self.reconstruction
+        )
+
     def sky_mapping(self, *, parity=None, roll_deg=None) -> "SkyMapping":
         """Read the sky orientation of a standalone angular image.
 
@@ -1067,7 +1322,6 @@ class Image(GridArray):
     def _with_measure(self, data, measure):
         # vmap can temporarily remove leading dimensions from the data.
         metadata = (
-            self.grid,
             self.leading_axes,
             measure,
             self.quantity,
@@ -1075,7 +1329,7 @@ class Image(GridArray):
             self.footprint if measure.kind == "integral" else None,
             self.cutoff_cycles_per_sample,
         )
-        return Image.tree_unflatten(metadata, (data,))
+        return Image.tree_unflatten(metadata, (data, self.grid))
 
 
 class SkyMapping(eqx.Module):
@@ -1091,7 +1345,7 @@ class SkyMapping(eqx.Module):
         offset_xy_arcsec: Optional detector displacement of the target.
     """
 
-    grid: PixelGrid = eqx.field(static=True)
+    grid: PixelGrid
     roll_deg: jax.Array
     parity: int = eqx.field(static=True)
     offset_xy_arcsec: jax.Array | None = eqx.field(converter=optional(as_float_leaf))
@@ -1302,14 +1556,15 @@ def _pixel_map(source, target):
     orientation angle is traced.
     """
     angles = _map_angles(source, target)
-    traced = holds_tracer((source.basis, target.basis, angles))
+    first, second = source.basis, target.basis
+    traced = holds_tracer((first, second, angles, source.center_x, target.center_x))
     xp = jnp if traced else np
     dtype = (
         jnp.result_type(
-            *source.basis[0],
-            *source.basis[1],
-            *target.basis[0],
-            *target.basis[1],
+            *first[0],
+            *first[1],
+            *second[0],
+            *second[1],
             *angles,
         )
         if traced
@@ -1317,8 +1572,8 @@ def _pixel_map(source, target):
     )
     transform = _orientation_transform(source, target, xp, dtype)
     return xp.linalg.solve(
-        xp.asarray(source.basis, dtype=dtype),
-        transform @ xp.asarray(target.basis, dtype=dtype),
+        xp.asarray(first, dtype=dtype),
+        transform @ xp.asarray(second, dtype=dtype),
     )
 
 
@@ -1449,8 +1704,10 @@ def _footprint_matrix(n_source, positions, width, reconstruction, dtype):
 
 def _traced_geometry(*grids):
     """Whether comparing grid geometry would inspect a traced value."""
+    # A pose captured by a compiled read has concrete leaves but computes
+    # traced centers. A fit may also vary just the displacement.
     return any(
-        holds_tracer(grid.basis)
+        holds_tracer((grid.center_x, grid.basis))
         or (grid.orientation is not None and is_traced(grid.orientation.pa_y_deg))
         for grid in grids
     )
@@ -1463,11 +1720,14 @@ def _unscaled_transform(source, target):
         source.orientation, target.orientation
     ):
         return None
-    # Wavelength conversion preserves concrete zeros in both bases.
+    # An angle leaf may change without a new trace, even at zero.
     for grid in (source, target):
-        for entry in (grid.basis[0][1], grid.basis[1][0]):
-            if is_traced(entry) or entry != 0:
-                return None
+        if grid.pose is not None and (
+            grid.pose.rotation_deg is not None or grid.pose.pitch.ndim == 2
+        ):
+            return None
+        if grid.chart.lattice[0][1] or grid.chart.lattice[1][0]:
+            return None
     return _orientation_transform(source, target, np, None)
 
 
@@ -1493,13 +1753,17 @@ def _require_axis_aligned(name, source_grid, target_grid, mapping):
             )
 
 
-def _shift_xy(shift_xy_px, shift_pix):
-    """Translate legacy shift_pix to shift_xy_px."""
-    if shift_pix is None:
-        return shift_xy_px
-    if shift_xy_px is not None:
-        raise ValueError("supply only shift_xy_px or shift_pix")
-    return shift_pix
+def _shift_xy(shift_xy_px, shift_pix=None, *, center_shift=None):
+    """Normalize legacy spellings once to active (column, row) displacement."""
+    if center_shift is not None:
+        if shift_xy_px is not None or shift_pix is not None:
+            raise ValueError("supply only shift_xy_px or center_shift")
+        return _check_shift(center_shift, name="center_shift")[::-1]
+    if shift_pix is not None:
+        if shift_xy_px is not None:
+            raise ValueError("supply only shift_xy_px or shift_pix")
+        shift_xy_px = shift_pix
+    return _check_shift(shift_xy_px)
 
 
 def _check_shift(shift_xy_px, *, name="shift_xy_px"):
@@ -1594,9 +1858,24 @@ def _footprint_integral(image, source_grid, target_grid, shift=None):
     result is a cell integral that keeps the reconstruction name. The read is
     axis-aligned only: a rotated or sheared map raises NotImplementedError.
     """
-    area = image._integration_area()
     mapping = _pixel_map(source_grid, target_grid)
     _require_axis_aligned(image.reconstruction, source_grid, target_grid, mapping)
+    integral = _integrate_samples(image, source_grid, target_grid, mapping, shift)
+    metadata = (
+        image.leading_axes,
+        Measure.integral(),
+        image.quantity,
+        image.reconstruction,
+        None,
+        None,
+    )
+    return Image.tree_unflatten(
+        metadata, (integral * image._integration_area(), target_grid)
+    )
+
+
+def _integrate_samples(image, source_grid, target_grid, mapping, shift):
+    """Integrate the field in source-pixel coordinates."""
     data = jnp.asarray(image.data, dtype=jnp.result_type(image.data, 1.0))
     wx, wy = (
         jnp.asarray(
@@ -1609,16 +1888,7 @@ def _footprint_integral(image, source_grid, target_grid, shift=None):
             source_grid, target_grid, mapping, shift, data
         )
     )
-    metadata = (
-        target_grid,
-        image.leading_axes,
-        Measure.integral(),
-        image.quantity,
-        image.reconstruction,
-        None,
-        None,
-    )
-    return Image.tree_unflatten(metadata, ((wy @ data @ wx.T) * area,))
+    return wy @ data @ wx.T
 
 
 _RECONSTRUCTION_MARGIN = {
@@ -1795,7 +2065,7 @@ def coverage(
             )
         if tuple(np.shape(valid)) != tuple(source_grid.shape):
             raise ValueError("valid must have the source grid's shape")
-    shift = _check_shift(_shift_xy(shift_xy_px, shift_pix))
+    shift = _shift_xy(shift_xy_px, shift_pix)
     mapping = _pixel_map(source_grid, target_grid)
     if reconstruction is None:
         margin_x = margin_y = margin
@@ -1861,6 +2131,100 @@ def coverage(
     last_y = xp.ceil(ys.max(axis=0) + margin_y - slack_y + 0.5) - 1
     mask_backend = jnp if traced or holds_tracer(valid) else np
     return covered & _all_valid(mask_backend, valid, first_x, last_x, first_y, last_y)
+
+
+def _field_samples(image):
+    """An integral sample represents its mean density in grid units."""
+    return image.density("grid") if image.measure.kind == "integral" else image
+
+
+def evaluate(image: Image, target_grid: PixelGrid, *, shift_xy_px=None) -> jax.Array:
+    """Evaluate a reconstructed field at target pixel centers.
+
+    Args:
+        image: Sampled field. Integral samples are divided by source pixel area.
+        target_grid: Evaluation lattice in the source coordinate system.
+        shift_xy_px: Extra content displacement toward larger (column, row).
+
+    Returns:
+        Point values with the input leading axes and target spatial shape.
+        Density denominators are retained. Spline and Fourier reads require
+        aligned axes.
+    """
+    mapping = _pixel_map(image.grid, target_grid)
+    return _read_samples(
+        _field_samples(image),
+        target_grid,
+        image.reconstruction,
+        2,
+        _check_shift(shift_xy_px),
+        mapping,
+        integral=False,
+    )
+
+
+def cell_average(
+    image: Image, target_grid: PixelGrid, *, shift_xy_px=None, order: int = 8
+) -> jax.Array:
+    """Average the represented field over each full target cell.
+
+    Aligned axes use analytic kernel integrals, conserving the sum of local
+    kernels over a covering grid at any pitch. A rotated or sheared lattice
+    uses tensor Gauss-Legendre quadrature for nearest, linear and cubic.
+    This includes a fitted rotation at zero. Convergence depends on crossings
+    of kernel knots. Refine order to assess flux error for the field in use.
+
+    Args:
+        image: Field as for evaluate, with zero extension.
+        target_grid: Cell lattice in the source coordinate system.
+        shift_xy_px: Extra content displacement toward larger (column, row).
+        order: Positive quadrature order per axis for nonseparable geometry.
+
+    Returns:
+        Integral divided by full cell area, with the same units and shape as
+        evaluate. Multiply by target cell area in the density denominator
+        to collect flux. Cropped support is never renormalized.
+    """
+    order = index(order)
+    if order < 1:
+        raise ValueError("order must be positive")
+    image = _field_samples(image)
+    source = image.grid
+    mapping = _pixel_map(source, target_grid)
+    shift = _check_shift(shift_xy_px)
+    kernel = image.reconstruction
+    if kernel == "band_limited":
+        integrated = _read_samples(
+            image, target_grid, kernel, 2, shift, mapping, integral=True
+        )
+    else:
+        transform = _unscaled_transform(source, target_grid)
+        if transform is None or transform[0, 1] != 0 or transform[1, 0] != 0:
+            if kernel == "cubic_spline":
+                raise NotImplementedError("cubic_spline requires aligned axes")
+            return _quadrature_average(image, target_grid, shift, mapping, order)
+        integrated = _integrate_samples(image, source, target_grid, mapping, shift)
+    return integrated / (target_grid.pixel_area / source.pixel_area)
+
+
+def _quadrature_average(image, target, shift, mapping, order):
+    """Integrate in target pixels so the normalized Jacobian is one."""
+    nodes, weights = np.polynomial.legendre.leggauss(order)
+    x, y = np.meshgrid(nodes / 2, nodes / 2)
+    data = jnp.asarray(image.data, dtype=jnp.result_type(image.data, 1.0))
+    offsets = like(np.stack((x.ravel(), y.ravel()), axis=-1), data)
+    weights = like(np.outer(weights, weights).ravel() / 4, data)
+    centers = _mapped_pixels(target, image.grid, mapping, shift, data, deposit=False)
+    offsets = offsets @ like(mapping, data).T
+
+    def accumulate(total, node):
+        offset, weight = node
+        pixels = _XY(centers.x + offset[0], centers.y + offset[1])
+        value = _local_read(data, pixels, image.reconstruction)
+        return total + weight * value, None
+
+    initial = jnp.zeros((*data.shape[:-2], *target.shape), dtype=data.dtype)
+    return jax.lax.scan(accumulate, initial, (offsets, weights))[0]
 
 
 def resample(
@@ -1997,7 +2361,7 @@ def resample(
         target_grid,
         reconstruction,
         pad_factor,
-        _check_shift(_shift_xy(shift_xy_px, shift_pix)),
+        _shift_xy(shift_xy_px, shift_pix),
     )
 
 
@@ -2020,7 +2384,6 @@ def _resample(image, target_grid, reconstruction, pad_factor, shift):
         elif source_cutoff is not None:
             cutoff = tuple(map(float, mapped))
     metadata = (
-        target_grid,
         image.leading_axes,
         image.measure,
         image.quantity,
@@ -2028,9 +2391,25 @@ def _resample(image, target_grid, reconstruction, pad_factor, shift):
         None,  # the footprint describes the source grid
         cutoff,
     )
-    integral = image.measure.kind == "integral"
+    data = _read_samples(
+        image,
+        target_grid,
+        selected,
+        pad_factor,
+        shift,
+        mapping,
+        integral=image.measure.kind == "integral",
+    )
+    return Image.tree_unflatten(metadata, (data, target_grid))
+
+
+def _read_samples(
+    image, target_grid, selected, pad_factor, shift, mapping, *, integral
+):
+    """Read point values or apply the legacy integral-image convention."""
+    source_grid = image.grid
+    traced = holds_tracer(mapping)
     area_ratio = target_grid.pixel_area / source_grid.pixel_area
-    deposit = _deposits(source_grid, target_grid, image.measure, selected)
     data = jnp.asarray(image.data, dtype=jnp.result_type(image.data, 1.0))
     if selected == "cubic_spline":
         _require_axis_aligned(selected, source_grid, target_grid, mapping)
@@ -2043,7 +2422,7 @@ def _resample(image, target_grid, reconstruction, pad_factor, shift):
                 source_grid, target_grid, mapping, shift, data
             )
         )
-        return Image.tree_unflatten(metadata, (wy @ data @ wx.T,))
+        return wy @ data @ wx.T
     if selected == "band_limited":
         _require_axis_aligned(selected, source_grid, target_grid, mapping)
         pad_factor = float(pad_factor)
@@ -2069,85 +2448,20 @@ def _resample(image, target_grid, reconstruction, pad_factor, shift):
         data = wy @ data @ wx.T
         if integral:
             data = data * area_ratio
-        return Image.tree_unflatten(metadata, (data,))
-    order = {"nearest": 0, "linear": 1, "cubic": 3}[selected]
+        return data
 
     def kernel(deposit_flux):
         scale = area_ratio if integral and not deposit_flux else 1.0
-        # Sampling maps target centers into source pixels; deposition maps
-        # source centers into target pixels and applies the kernel's transpose.
-        from_grid, to_grid = (
+        # Deposition is the transpose of sampling on the reverse grid.
+        start, end = (
             (source_grid, target_grid) if deposit_flux else (target_grid, source_grid)
         )
-        dtype = data.real.dtype
-        if shift is None:
-            delta = None
-        else:
-            # Sampling moves the sampling points opposite to the image;
-            # deposition moves the target pixels with it. A traced shift or
-            # map is cast like the image, whose precision the read keeps.
-            if holds_tracer((mapping, shift)):
-                step, step_map = like(shift, data), like(mapping, data)
-            else:
-                step, step_map = shift, mapping
-            delta = step if deposit_flux else -(step_map @ step)
-        if traced:
-            x, y = from_grid.coordinates(dtype=dtype)
-            if not _same_orientation(from_grid.orientation, to_grid.orientation):
-                east, north = from_grid.orientation.detector_to_sky(x, y)
-                x, y = to_grid.orientation.sky_to_detector(east, north)
-            pixels = to_grid.unit_to_pixel(x, y)
-            if delta is not None:
-                pixels = _XY(pixels.x + delta[0], pixels.y + delta[1])
-        else:
-            transform = _pixel_map(to_grid, from_grid) if deposit_flux else mapping
-            origin = np.array([to_grid.center_x, to_grid.center_y]) - transform @ (
-                from_grid.center_x,
-                from_grid.center_y,
-            )
-            traced_delta = is_traced(delta)
-            if delta is not None:
-                # A traced displacement joins the host origin at the image's
-                # precision, never the x64 flag's.
-                origin = like(origin, data) + delta if traced_delta else origin + delta
-            rows, columns = np.indices(from_grid.shape, sparse=True)
-            pixels = _XY(
-                *(
-                    jnp.asarray(a * columns + b * rows, dtype=dtype) + c
-                    if traced_delta
-                    else jnp.asarray(a * columns + b * rows + c, dtype=dtype)
-                    for (a, b), c in zip(transform, origin, strict=True)
-                )
-            )
-
-        def interpolate(plane):
-            if deposit_flux:
-
-                def sample_target(target):
-                    return map_coordinates(
-                        target,
-                        (pixels.y, pixels.x),
-                        order=order,
-                        cval=target.dtype.type(0),
-                    )
-
-                _, deposit = jax.vjp(
-                    sample_target, jnp.zeros(target_grid.shape, dtype=plane.dtype)
-                )
-                return deposit(plane)[0]
-            return map_coordinates(
-                plane,
-                (pixels.y, pixels.x),
-                order=order,
-                mode="constant",
-                cval=plane.dtype.type(0),
-            )
-
-        for _ in range(data.ndim - 2):
-            interpolate = jax.vmap(interpolate)
-        return interpolate(data) * scale
+        pixels = _mapped_pixels(start, end, mapping, shift, data, deposit=deposit_flux)
+        shape = target_grid.shape if deposit_flux else None
+        return _local_read(data, pixels, selected, shape) * scale
 
     if integral:
+        deposit = _deposits(source_grid, target_grid, image.measure, selected)
         if traced:
             # The host cannot compare traced pixel areas: build both forms and
             # keep the one the areas select.
@@ -2156,7 +2470,76 @@ def _resample(image, target_grid, reconstruction, pad_factor, shift):
             data = kernel(deposit)
     else:
         data = kernel(False)
-    return Image.tree_unflatten(metadata, (data,))
+    return data
+
+
+def _mapped_pixels(from_grid, to_grid, mapping, shift, data, *, deposit):
+    """Transform centers once, before visiting subpixel quadrature nodes."""
+    dtype = data.real.dtype
+    if shift is None:
+        delta = None
+    else:
+        # Sampling moves the sampling points opposite to the image;
+        # deposition moves the target pixels with it. A traced shift or
+        # map is cast like the image, whose precision the read keeps.
+        if holds_tracer((mapping, shift)):
+            step, step_map = like(shift, data), like(mapping, data)
+        else:
+            step, step_map = shift, mapping
+        delta = step if deposit else -(step_map @ step)
+    if holds_tracer(mapping):
+        x, y = from_grid.coordinates(dtype=dtype)
+        if not _same_orientation(from_grid.orientation, to_grid.orientation):
+            east, north = from_grid.orientation.detector_to_sky(x, y)
+            x, y = to_grid.orientation.sky_to_detector(east, north)
+        pixels = to_grid.unit_to_pixel(x, y)
+        if delta is not None:
+            pixels = _XY(pixels.x + delta[0], pixels.y + delta[1])
+    else:
+        transform = _pixel_map(to_grid, from_grid) if deposit else mapping
+        origin = np.array([to_grid.center_x, to_grid.center_y]) - transform @ (
+            from_grid.center_x,
+            from_grid.center_y,
+        )
+        traced_delta = is_traced(delta)
+        if delta is not None:
+            # A traced displacement joins the host origin at the image's
+            # precision, never the x64 flag's.
+            origin = like(origin, data) + delta if traced_delta else origin + delta
+        rows, columns = np.indices(from_grid.shape, sparse=True)
+        pixels = _XY(
+            *(
+                jnp.asarray(a * columns + b * rows, dtype=dtype) + c
+                if traced_delta
+                else jnp.asarray(a * columns + b * rows + c, dtype=dtype)
+                for (a, b), c in zip(transform, origin, strict=True)
+            )
+        )
+
+    return pixels
+
+
+def _local_read(data, pixels, reconstruction, deposit_shape=None):
+    """Sample each plane, or transpose that same interpolation to deposit."""
+    order = {"nearest": 0, "linear": 1, "cubic": 3}[reconstruction]
+
+    def sample(plane):
+        return map_coordinates(
+            plane,
+            (pixels.y, pixels.x),
+            order=order,
+            mode="constant",
+            cval=plane.dtype.type(0),
+        )
+
+    def deposit(plane):
+        _, transpose = jax.vjp(sample, jnp.zeros(deposit_shape, dtype=plane.dtype))
+        return transpose(plane)[0]
+
+    read = sample if deposit_shape is None else deposit
+    for _ in range(data.ndim - 2):
+        read = jax.vmap(read)
+    return read(data)
 
 
 def _clip(polygon, axis, bound, sign):
@@ -2260,12 +2643,17 @@ def _axis_overlaps_traced(
     misalignments so a zero shift sits exactly on the kink. For traced pitches,
     subtract the grid centers before scaling to limit cancellation.
     """
-    offsets = np.arange(n_target + 1) - 0.5 - target_center
-    if is_traced(step):
-        edges = jnp.asarray(offsets, dtype=dtype) * step
-        centers = jnp.asarray(np.arange(n_source) - source_center, dtype=dtype)
+    if holds_tracer((step, source_center, target_center)):
+        offsets = (
+            jnp.arange(n_target + 1, dtype=dtype)
+            - 0.5
+            - jnp.asarray(target_center, dtype)
+        )
+        edges = offsets * step
+        centers = jnp.arange(n_source, dtype=dtype) - jnp.asarray(source_center, dtype)
         relative = edges[:, None] - centers
     else:
+        offsets = np.arange(n_target + 1) - 0.5 - target_center
         edges = offsets * step + source_center
         distance = edges[:, None] - np.arange(n_source)
         aligned = np.round(distance - 0.5) + 0.5
@@ -2282,7 +2670,7 @@ def _axis_overlaps_traced(
 @jax.tree_util.register_dataclass
 @dataclass(frozen=True, eq=False)
 class CellOverlap:
-    """Reusable overlap operator with static geometry and numeric weight leaves.
+    """Reusable overlap operator with grid children and numeric weight leaves.
 
     Construct with footprint_overlap, which stores the weights as strong JAX
     leaves (indices int32, fractions in the active float dtype). The matrix
@@ -2299,8 +2687,8 @@ class CellOverlap:
             None.
     """
 
-    source: PixelGrid = field(metadata={"static": True})
-    target: PixelGrid | None = field(metadata={"static": True})
+    source: PixelGrid
+    target: PixelGrid | None
     shape: tuple[int, int] = field(metadata={"static": True})
     flat_output: bool = field(metadata={"static": True})
     # Aligned tiles use block sums. Other diagonal maps use two 1D matrices.
@@ -2335,8 +2723,8 @@ def footprint_overlap(
 
     Under ``jit`` or ``grad``, a traced pitch on either grid or a traced shift
     builds separable ``axes`` weights in the requested dtype. Use the overlap
-    inside that transformation. Traced bases require a single target grid,
-    concrete zero off-diagonal entries and no relative rotation. A traced
+    with the same source geometry. Fitted pitches require a single target
+    grid, fixed diagonal axes and no relative rotation. A traced
     shift alone also accepts a one-grid sequence and any concrete diagonal map.
     Traced values are assumed finite and bases nonsingular. At a coincident
     pixel edge the weights have a kink and autodiff takes a midpoint slope.
@@ -2357,43 +2745,22 @@ def footprint_overlap(
             sequence of grids with traced geometry.
     """
     dtype = float_dtype() if dtype is None else dtype
-    nominal = cells
-    traced_shift = None
-    if center_shift is not None and shift_xy_px is not None:
-        raise ValueError("supply only shift_xy_px or center_shift")
-    if center_shift is not None:
-        shift = _check_shift(center_shift, name="center_shift")[::-1]
-    else:
-        shift = _check_shift(shift_xy_px)
-    if shift is not None:
-        if is_traced(shift):
-            traced_shift = shift
-            if not isinstance(cells, PixelGrid) and len(cells) != 1:
-                raise ValueError("a traced shift needs one target grid, not a sequence")
-        else:
-            dx, dy = map(float, shift)
-            if isinstance(cells, PixelGrid):
-                cells = replace(
-                    cells, center_x=cells.center_x + dx, center_y=cells.center_y + dy
-                )
-            else:
-                cells = tuple(
-                    replace(c, center_x=c.center_x + dx, center_y=c.center_y + dy)
-                    for c in cells
-                )
+    shift = _shift_xy(shift_xy_px, center_shift=center_shift)
     flat = not isinstance(cells, PixelGrid)
     targets = tuple(cells) if flat else (cells,)
     shape = (sum(math.prod(t.shape) for t in targets), math.prod(source.shape))
-    # The collected image is labeled by the grid as passed, never the shifted one.
-    target = (tuple(nominal) if flat else (nominal,))[0] if len(targets) == 1 else None
+    # The collected image always carries the nominal target geometry.
+    target = targets[0] if len(targets) == 1 else None
     traced_geometry = _traced_geometry(source, *targets)
+    if is_traced(shift) and target is None:
+        raise ValueError("a traced shift needs one target grid, not a sequence")
     if traced_geometry and flat:
         raise ValueError("traced geometry requires a single grid, not a sequence")
-    if traced_geometry or traced_shift is not None:
+    if traced_geometry or is_traced(shift):
         dtype = canonical(np.zeros(()), precision=dtype).dtype
         grid = targets[0]
         sx, sy = _traced_footprint_steps(source, grid, traced_geometry, dtype)
-        dx, dy = (0, 0) if traced_shift is None else traced_shift
+        dx, dy = (0, 0) if shift is None else shift
         wy = _axis_overlaps_traced(
             source.shape[0],
             grid.shape[0],
@@ -2417,6 +2784,10 @@ def footprint_overlap(
     offset = 0
     rows, cols, fractions = [], [], []
     for grid in targets:
+        if shift is not None:
+            cx, cy = grid.chart.center
+            chart = replace(grid.chart, center=(cx + shift[0], cy + shift[1]))
+            grid = replace(grid, chart=chart)
         mapping = _pixel_map(source, grid)
         if target is not None:
             # Compare stored bases directly. Recovering the integer ratio by
@@ -2481,10 +2852,15 @@ def integrate_footprints(image: Image, overlap: CellOverlap) -> Image | jax.Arra
         Integral Image on the target grid, or a plain array with a flat cell axis
         for a sequence of grids.
     """
-    if image.grid != overlap.source:
-        raise ValueError("image grid must match the overlap source grid")
     area = image._integration_area()
     data = jnp.asarray(image.data, dtype=jnp.result_type(image.data, 1.0))
+    if image.grid is not overlap.source:
+        matches = eqx.tree_equal(image.grid, overlap.source)
+        message = "image grid must match the overlap source grid"
+        if is_traced(matches):
+            data = eqx.error_if(data, ~matches, message)
+        elif not matches:
+            raise ValueError(message)
     leading = data.shape[:-2]
     if overlap.blocks is not None:
         by, bx = overlap.blocks
@@ -2505,7 +2881,6 @@ def integrate_footprints(image: Image, overlap: CellOverlap) -> Image | jax.Arra
     if overlap.flat_output:
         return data.reshape(*leading, overlap.shape[0])
     metadata = (
-        overlap.target,
         image.leading_axes,
         Measure.integral(),
         image.quantity,
@@ -2514,5 +2889,5 @@ def integrate_footprints(image: Image, overlap: CellOverlap) -> Image | jax.Arra
         None,
     )
     return Image.tree_unflatten(
-        metadata, (data.reshape(*leading, *overlap.target.shape),)
+        metadata, (data.reshape(*leading, *overlap.target.shape), overlap.target)
     )

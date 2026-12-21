@@ -310,7 +310,9 @@ class Pointing(eqx.Module):
     fitting. Noll tilt with RMS wavefront error `a` gives `4 * a / D` radians,
     where `D` is the pupil diameter in the same length units as `a`. Post-mask
     tip/tilt is a rigid image shift degenerate with the calibrated detector
-    zero point, carried by `PixelGrid.center_x, center_y`.
+    zero point. Express it once, as a positive (column, row) displacement
+    on the detector, using `Pose.shift_xy_px` or the equivalent read
+    argument. The pointing offset acts before the coronagraph.
 
     Attributes:
         roll_deg: Position angle of detector +y in degrees, a traced float leaf.

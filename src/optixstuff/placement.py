@@ -87,10 +87,12 @@ class Placement(eqx.Module):
     ``c``, shift ``t``, and ``S = log_magnification * I + G`` where ``G`` is
     the trace-free symmetric matrix of the two shears. The order is fixed:
     shear and magnification act first, then the clock rotation, then the shift.
-    The clock is positive from +x toward +y in the named frame.
+    The clock is positive from +x toward +y in the named frame. As with
+    image registration, a positive x shift moves the part toward larger
+    columns on a regular grid. Inverse sampling subtracts that shift.
 
     Attributes:
-        shift_m: Shift in meters, shape (2,).
+        shift_m: Active (x, y) displacement in meters, shape (2,).
         clock_rad: Rotation about the pivot in radians.
         log_magnification: Natural log of the isotropic magnification.
         shear: The two entries (xx, xy) of the trace-free symmetric part of S.

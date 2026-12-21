@@ -24,13 +24,17 @@ from scipy.interpolate import make_interp_spline
 
 from optixstuff.coronagraph import on_grid
 from optixstuff.grids import (
+    Chart,
     Frame,
     Image,
     Measure,
     PixelGrid,
+    Pose,
     SkyOrientation,
     _footprint_matrix,
+    cell_average,
     coverage,
+    evaluate,
     resample,
 )
 
@@ -632,6 +636,12 @@ def test_absolute_scale_of_the_read():
     128 lane operations for geometry, spline prefiltering, two footprint
     contractions and converting from surface density to pixel flux.
     """
+    chart = Chart((5, 5), "lod", frame=FRAME, measure=DENSITY)
+    unit = chart.image(jnp.ones(chart.shape), Pose(0.5), quantity="ph")
+    pixel = PixelGrid.focal(1, 0.25, FRAME)
+    np.testing.assert_array_equal(
+        cell_average(unit, pixel) * pixel.pixel_area, [[1 / 16]]
+    )
     source = PixelGrid.regular((40, 40), 0.004, "arcsec")
     target = PixelGrid.regular((23, 23), 0.0061, "arcsec", center=(11.3, 10.8))
     arcsec_in_rad = np.pi / (180 * 3600)
@@ -957,3 +967,67 @@ def test_reconstruction_kernel_parity(precision):
     ):
         expected = np.where(t < 0, 1 - old, old)
         np.testing.assert_allclose(primitive(t, xp=np), expected, rtol=0, atol=tol)
+
+
+@vv.case(
+    "coronagraph-table-contract",
+    "solution-verification",
+    refined_parameter="target-pixel-scale",
+)
+def test_small_cell_limit():
+    """Fails if the cell read is a point read or has the wrong normalization.
+
+    Keys reproduces x^2+y^2 on the interior. The exact difference is h^2/6.
+    Halving h gives second order in the full image norm. Allow 0.05 in the
+    order for cancellation at the finest pitch in float32.
+    """
+    grid = PixelGrid.regular((7, 7), 1.0, "pixel")
+    x, y = grid.coordinates()
+    image = Image(x * x + y * y, grid, (), DENSITY, "ph", "cubic")
+    errors = []
+    for pitch in (0.75, 0.375, 0.1875):
+        target = PixelGrid.regular((2, 2), pitch, "pixel")
+        delta = cell_average(image, target) - evaluate(image, target)
+        np.testing.assert_allclose(
+            delta, pitch**2 / 6, rtol=0, atol=float(ulps(64, 1.0))
+        )
+        errors.append(float(jnp.linalg.norm(delta)))
+    np.testing.assert_allclose(
+        np.log2(np.array(errors[:-1]) / errors[1:]), 2.0, rtol=0, atol=0.05
+    )
+
+
+def test_cell_flux_on_a_covering_grid(precision):
+    """Fails if a noninteger read creates or loses interior flux.
+
+    Each cubic kernel integrates to one. Allow 64 ulps for the primitives
+    and reduction. Rotated cells cross kernel knots, so measure the error
+    separately by refining quadrature on the same off-center field.
+    Spike at 27 degrees and ratio 1.37 gave 1.57e-2, 2.53e-4 and
+    5.64e-6 relative flux error. Allow twice the finest error.
+    """
+    data = (
+        jnp.zeros((7, 7), dtype=precision)
+        .at[2:4, 3:5]
+        .set(jnp.array([[1.0, 2.0], [4.0, 1.0]]))
+    )
+    image = Image(
+        data,
+        PixelGrid.regular(data.shape, 0.5, "pixel"),
+        (),
+        Measure.integral(),
+        "ph",
+        "cubic",
+    )
+    chart = Chart((10, 10), "pixel")
+    for ratio in (2.0, 1.37, 0.8):
+        target = chart.grid(Pose(0.5 * ratio, (0.17, -0.23)))
+        flux = cell_average(image, target).sum() * target.pixel_area
+        np.testing.assert_allclose(flux, 8.0, rtol=0, atol=ulps(64, precision.type(8)))
+    target = chart.grid(Pose(0.685, (0.17, -0.23), 27.0))
+    errors = []
+    for order in (2, 4, 8):
+        flux = cell_average(image, target, order=order).sum() * target.pixel_area
+        errors.append(abs(float(flux) / 8 - 1))
+    assert errors[2] < errors[1] < errors[0]
+    assert errors[2] < 1.2e-5

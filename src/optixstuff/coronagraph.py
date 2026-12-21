@@ -97,7 +97,7 @@ def on_grid(
     """
     source = image.grid
     target = grid
-    shift = _check_shift(_shift_xy(shift_xy_px, shift_pix))
+    shift = _shift_xy(shift_xy_px, shift_pix)
     measured_cells = (
         image.measure == Measure.integral() and image.reconstruction == "nearest"
     )

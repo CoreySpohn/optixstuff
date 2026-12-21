@@ -15,19 +15,31 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.leaves import canonical
 from hwoutils.precision import PrecisionError, float_dtype
-from hwoutils.testing import assert_precision_closed, ulps
+from hwoutils.testing import assert_precision_closed, precision_pair, ulps
+from jax.test_util import check_grads
 
 from optixstuff.coronagraph import on_grid
+from optixstuff.exposure import Pointing
 from optixstuff.grids import (
+    Chart,
     Frame,
     Image,
     Measure,
     PixelGrid,
+    Pose,
+    SkyMapping,
+    SkyOrientation,
+    cell_average,
     coverage,
+    evaluate,
+    footprint_overlap,
+    integrate_footprints,
     require_grid_for_shift,
     resample,
 )
+from optixstuff.placement import Placement
 
 N = 40
 STEP = 0.02  # arcsec per pixel, source and target
@@ -580,3 +592,112 @@ def test_coverage_refuses_a_shift_and_a_map_of_different_traced_precisions():
     for dtype in (jnp.float32, jnp.float64):
         full = support(step.astype(dtype), jnp.zeros(2, dtype=dtype))
         assert int(np.asarray(full).sum()) == 64
+
+
+def test_positive_x_lands_one_column_right():
+    """Fails if a shift negates x or exchanges the column and row.
+
+    The fiducial at (2, 1) moves to (3, 1). Only the index matters.
+    At zero roll a sky source at positive east has the hardware parity.
+    """
+    grid = PixelGrid.regular((3, 5), 1, "arcsec")
+    data = jnp.zeros(grid.shape).at[1, 2].set(1)
+    image = Image(data, grid, (), Measure.integral(), "ph", "nearest")
+    shift = (1.0, 0.0)
+    target = grid.chart.grid(Pose(shift_xy_px=shift))
+    overlap = footprint_overlap(grid, grid, center_shift=(0.0, 1.0))
+    for values in (
+        evaluate(image, target),
+        cell_average(image, target),
+        evaluate(image, grid, shift_xy_px=shift),
+        resample(image, grid, shift_pix=shift).data,
+        on_grid(image, grid, shift_xy_px=shift).data,
+        integrate_footprints(image, overlap).data,
+    ):
+        assert np.unravel_index(np.argmax(values), grid.shape) == (1, 3)
+    pointing = Pointing(0.0, offset_mas=(1000.0, 0.0))
+    for parity in (-1, 1):
+        sky = SkyMapping(grid, SkyOrientation(0.0, parity))
+        assert sky.sky_to_pixel(1.0, 0.0) == (2 + parity, 1)
+        offset = pointing.detector_offsets_arcsec(0.0, 0.0, parity)
+        assert grid.unit_to_pixel(*offset) == (3, 1)
+    placed = Placement(shift_m=shift).apply(jnp.zeros(2))
+    metric = PixelGrid.regular(grid.shape, 1.0, "meter")
+    assert metric.unit_to_pixel(*placed) == (3, 1)
+
+
+def test_fitted_geometry_reuses_one_trace(precision):
+    """Fails if pitch, rotation or registration enters the compilation key.
+
+    Compare eager and compiled reads within 64 peak ulps for the affine map,
+    cubic interpolation and quadrature. A linear ramp pins the signed pose.
+    """
+    source = Chart((7, 7), "pixel", reconstruction="cubic")
+    target = Chart((2, 3), "pixel")
+    assert not jax.tree.leaves(source) and hash(source) == hash(replace(source))
+    rows, cols = jnp.indices(source.shape, dtype=precision)
+    image = source.image(cols + 2 * rows, Pose(), quantity="flux")
+    traces = []
+
+    @jax.jit
+    def read(field, grid):
+        traces.append(None)
+        return evaluate(field, grid), cell_average(field, grid), grid
+
+    for pitch, shift, angle in (
+        (0.7, (0.0, 0.0), 0.0),
+        (0.8, (0.0, 0.0), 0.0),
+        (0.8, (0.2, -0.3), 0.0),
+        (0.8, (0.2, -0.3), 90.0),
+    ):
+        grid = target.grid(Pose(pitch, shift, angle))
+        points, means, returned = read(image, grid)
+        assert returned == grid
+        atol = ulps(64, precision.type(12))
+        np.testing.assert_allclose(points, evaluate(image, grid), rtol=0, atol=atol)
+        np.testing.assert_allclose(means, cell_average(image, grid), rtol=0, atol=atol)
+        dx, dy = 1 - shift[0], 0.5 - shift[1]
+        slope = dx + 2 * dy if angle == 0 else 2 * dx - dy
+        np.testing.assert_allclose(
+            [points[1, 2], means[1, 2]], 9 + pitch * slope, atol=atol, rtol=0
+        )
+    assert len(traces) == 1
+    # A batched pose varies independently of the source samples.
+    poses = [Pose(0.7, rotation_deg=angle) for angle in (13.0, 37.0)]
+    batch = jax.tree.map(lambda *leaves: jnp.stack(leaves), *poses)
+    mapped = jax.vmap(lambda p: cell_average(image, target.grid(p)))(batch)
+    loop = jnp.stack([cell_average(image, target.grid(p)) for p in poses])
+    np.testing.assert_allclose(mapped, loop, rtol=0, atol=atol)
+
+
+@pytest.mark.float64_only(reason="finite differences at eps=1e-4")
+def test_pose_derivatives():
+    """Fails if either read detaches a pose leaf.
+
+    Check the full Jacobian action on a quadratic away from kernel knots.
+    Allow 1e-4 for finite differences, 64 peak ulps for float32 roundoff.
+    """
+    grid = PixelGrid.regular((7, 7), 1.0, "pixel")
+    x, y = grid.coordinates()
+    field = Image(
+        x**2 + x * y + 2 * y, grid, (), Measure.density("grid"), "ph", "cubic"
+    )
+    chart = Chart((2, 3), "pixel")
+
+    def reads(image, pose):
+        target = chart.grid(pose)
+        return evaluate(image, target), cell_average(image, target)
+
+    for angle in (None, 21.0):
+        pose = Pose(0.73, (0.13, -0.21), angle)
+        check_grads(
+            lambda p: reads(field, p),
+            (pose,),
+            order=1,
+            modes=("fwd", "rev"),
+            eps=1e-4,
+            atol=1e-4,
+            rtol=1e-4,
+        )
+        assert_precision_closed(reads, *canonical((field, pose), precision="float32"))
+        precision_pair(reads, (field, pose), bound=float(ulps(64, np.float32(1))))

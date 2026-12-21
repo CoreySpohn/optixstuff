@@ -15,6 +15,7 @@ from hwoutils.precision import complex_of
 from hwoutils.testing import precision_pair, ulps
 
 from optixstuff.grids import (
+    Chart,
     Frame,
     GridArray,
     GridRelation,
@@ -231,6 +232,12 @@ def test_equal_grids_share_trace_and_arrays_transform(frame):
 def test_validation_rejects_inconsistent_shapes_and_geometry(frame):
     """Fails if bad geometry or metadata reaches traced kernels; no tolerance."""
     grid = PixelGrid.focal(4, 0.25, frame)
+    with pytest.raises(ValueError, match="zero extension"):
+        Chart((4, 4), "pixel", extension="wrap")
+    with pytest.raises(ValueError, match="static"):
+        jax.jit(lambda step: Chart((4, 4), "pixel", lattice=((step, 0), (0, step))))(
+            1.0
+        )
     with pytest.raises(ValueError, match="spatial shape"):
         GridArray(jnp.zeros((4, 3)), grid, ())
     with pytest.raises(ValueError, match="leading_axes count"):
