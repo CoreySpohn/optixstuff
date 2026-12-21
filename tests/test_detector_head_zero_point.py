@@ -8,7 +8,8 @@ import numpy as np
 import pytest
 from hwoutils.constants import arcsec2rad
 from hwoutils.epoch import Epoch
-from hwoutils.provenance import StampMismatchError
+from hwoutils.leaves import canonical
+from hwoutils.provenance import StampMismatchError, build_stamps
 from test_detector_head_support import BANDS, make_detector, measurement
 
 import optixstuff as ox
@@ -266,3 +267,84 @@ def test_masked_standard_deviation_has_no_gradient_leak():
 
     gradient = jax.grad(total)(jnp.array([[[2.0, jnp.nan]]]))
     assert np.all(np.isfinite(gradient))
+
+
+@FLOAT64
+def test_stack_keeps_detector_stamp():
+    """Fails if a stack loses the binding class, mask, calibration or event order."""
+    detector = make_detector(ox.DeliveredVarianceDetector)
+    zp = zero_point()
+    data, plan = delivered(detector, [[[6.0]]], [[[8.0]]])
+    a = detector.bind(data, plan, variance_source="delivered", zero_point=zp)
+    later = replace(
+        data,
+        exposure=replace(data.exposure, time_d=2.0),
+        valid=jnp.zeros_like(data.valid),
+    )
+    b = detector.bind(later, plan, variance_source="delivered", zero_point=zp)
+    batch = ox.stack_observations((a, b), axis="event")
+    assert batch.leading_axes == ("event", "band")
+    np.testing.assert_array_equal(batch.valid[:, 0, 0, 0], [True, False])
+    np.testing.assert_array_equal(batch.observed[:, 0, 0, 0], [3, 0])
+    assert dict(batch.built_at)["detector_class"] == dict(a.built_at)["detector_class"]
+    assert batch.child_stamps == (a.built_at, b.built_at)
+    with pytest.raises(StampMismatchError):
+        batch.check_zero_point(zero_point(gain=4.0))
+    old = build_stamps(observations=(a.built_at, b.built_at))
+    with pytest.raises(StampMismatchError, match="detector_class"):
+        replace(batch, built_at=old)
+    with pytest.raises(ValueError, match="exposures"):
+        ox.stack_observations((a, b), axis="draw")
+    both = ox.stack_observations((batch, batch), axis="draw")
+    assert both.leading_axes == ("draw", "event", "band")
+    assert both.observed.shape == (2, 2, 1, 1, 1) and both.valid.shape == (2, 1, 1, 1)
+
+
+@FLOAT64
+def test_parity_draw_binding():
+    """Fails if a draw duplicates the mask or loses its own variance or stamp."""
+    detector = make_detector(ox.DeliveredVarianceDetector)
+    zp = zero_point()
+    bound = []
+    for value in (6.0, 10.0):
+        data, plan = delivered(detector, [[[value]]], [[[value + 2]]])
+        bound.append(
+            detector.bind(data, plan, variance_source="delivered", zero_point=zp)
+        )
+    first, second = bound
+    batch = ox.stack_observations(bound, axis="draw")
+    # Test-only copy of the previous draw binding and provenance expression.
+    expected = replace(
+        first,
+        observed=jnp.stack([o.observed for o in bound]),
+        variance=jnp.stack([o.variance for o in bound]),
+        built_at=tuple(
+            sorted(
+                (
+                    ("detector_class", dict(first.built_at)["detector_class"]),
+                    *build_stamps(observations=tuple(o.built_at for o in bound)),
+                )
+            )
+        ),
+    )
+    assert batch.built_at == expected.built_at
+    for attr in ("observed", "variance", "valid"):
+        np.testing.assert_array_equal(getattr(batch, attr), getattr(expected, attr))
+    with pytest.raises(ValueError, match="masks"):
+        ox.stack_observations(
+            [first, replace(second, valid=~second.valid)], axis="draw"
+        )
+    with pytest.raises(ValueError, match="dtypes"):
+        ox.stack_observations(
+            [first, canonical(second, precision="float32")],
+            axis="event",
+        )
+    with pytest.raises(ValueError, match="grid"):
+        detector.bind(
+            replace(
+                data, image=replace(data.image, grid=replace(detector.grid, center_x=2))
+            ),
+            plan,
+            variance_source="delivered",
+            zero_point=zp,
+        )

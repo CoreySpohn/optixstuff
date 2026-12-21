@@ -98,7 +98,17 @@ def _selected(*records, **kwargs):
 
 
 def _planet(selected, image, flux):
-    return selected.calibrated_electrons({"planet": image}, {"planet": flux}, band=BAND)
+    grid = ox.PixelGrid.regular(image.shape[-2:], 0.1, "arcsec")
+    fractions = ox.Image(
+        image[None], grid, ("source", "node"), ox.Measure.integral(), "fraction"
+    )
+    rate = ox.contract_node_images(
+        fractions,
+        flux[None],
+        selected.zero_point(BAND).node_gain,
+        flux_scale=selected.flux_scale,
+    )
+    return selected.detector_frame(ox.Rates((BAND,), "electron", planet=rate[None]))
 
 
 def _chromatic_case(precision):
@@ -369,9 +379,47 @@ def test_two_source_colors_are_contracted_once(precision):
         precision: Active floating-point dtype.
     """
     selected, images, flux, gain, weights = _chromatic_case(precision)
-    rates = selected.calibrated_electrons(
-        images, flux, band=BAND, thermal_electrons=2.5
+    rates = selected.detector_frame(
+        ox.Rates(
+            (BAND,),
+            "electron",
+            thermal=2.5,
+            **{
+                key: _planet(selected, image, flux[key]).planet
+                for key, image in images.items()
+            },
+        )
     )
+    fractions = ox.Image(
+        jnp.stack(list(images.values())),
+        selected.detector.grid,
+        ("source", "node"),
+        ox.Measure.integral(),
+        "fraction",
+    )
+    combined = ox.contract_node_images(
+        fractions,
+        jnp.stack(list(flux.values())),
+        selected.zero_point(BAND).node_gain,
+        flux_scale=selected.flux_scale,
+    )
+    # Test-only copy of the former calibrated_electrons contraction.
+    old = sum(
+        selected.flux_scale
+        * jnp.tensordot(selected.zero_point(BAND).node_gain * flux[name], image, axes=1)
+        for name, image in images.items()
+    )
+    _assert_ulps(combined, old, precision)
+    for invalid in (
+        replace(fractions, leading_axes=("node", "source")),
+        replace(fractions, measure=ox.Measure.intensive()),
+    ):
+        with pytest.raises(ValueError, match="integral"):
+            ox.contract_node_images(
+                invalid, jnp.stack(list(flux.values())), gain, flux_scale=1
+            )
+    with pytest.raises(ValueError, match="flux"):
+        ox.contract_node_images(fractions, flux["planet"], gain, flux_scale=1)
     assert rates.carrier == "electron"
     assert rates.quadrature is None
     assert rates.bands == (BAND,)
@@ -389,12 +437,13 @@ def test_two_source_colors_are_contracted_once(precision):
     np.testing.assert_array_equal(np.broadcast_to(rates.thermal, (1, 1, 2)), 2.5)
     with pytest.raises(ValueError, match="photon/s/nm"):
         selected.detector.electrons(rates)
-    scalar_total = selected.calibrated_electrons(
-        {}, {}, band=BAND, thermal_electrons=2.5
-    ).total()
-    array_total = selected.calibrated_electrons(
-        {}, {}, band=BAND, thermal_electrons=jnp.array([2.5], dtype=precision)
-    ).total()
+    shape = (1, *selected.detector.shape)
+    scalar_total, array_total = (
+        selected.detector_frame(
+            ox.Rates((BAND,), "electron", thermal=jnp.broadcast_to(value, shape))
+        ).total()
+        for value in (2.5, jnp.array([2.5], dtype=precision))
+    )
     _assert_ulps(array_total, np.full((1, 1, 2), 2.5), precision, n=0)
     _assert_ulps(scalar_total, array_total, precision, n=0)
 
@@ -506,7 +555,12 @@ def test_zero_flux_has_exact_rate_and_finite_jacobian(precision):
         images, planet=jnp.pad(images["planet"][:2], ((0, 2), (0, 0), (0, 0)))
     )
     np.testing.assert_array_equal(rate(selected, padded["planet"], zero), 0)
-    mixed = selected.calibrated_electrons(padded, dict(flux, planet=zero), band=BAND)
+    mixed = ox.Rates(
+        (BAND,),
+        "electron",
+        planet=rate(selected, padded["planet"], zero),
+        star_leakage=rate(selected, padded["star_leakage"], flux["star_leakage"]),
+    )
     np.testing.assert_array_equal(mixed.planet, 0)
     assert np.all(np.asarray(mixed.star_leakage) > 0)
     jacobian = jax.jacfwd(rate, argnums=2)(selected, images["planet"], zero)
@@ -890,3 +944,44 @@ def test_one_jy_budget(precision):
         ox.reference_weights_jy(row, jnp.ones(3))
     with pytest.raises(ValueError, match="response"):
         ox.reference_weights_jy(row, -response)
+
+
+def test_zero_point_live_fraction_matches_build(precision):
+    """Fails if the 1 Jy weights, solid angle or instrument scale are ignored."""
+    zp = _header(precision)
+    fractions = jnp.array([0.5, 0.25, 0.375], precision)
+    live = eqx.filter_jit(ZeroPoint.with_node_fractions)(zp, fractions)
+
+    def original(point, values):
+        # Test-only copy of the original live reference reduction.
+        q = point.reference_node_rates
+        return point.with_reference_fraction(jnp.sum(q * values) / jnp.sum(q))
+
+    old = eqx.filter_jit(original)(zp, fractions)
+    np.testing.assert_array_equal(live.node_gain, old.node_gain)
+    np.testing.assert_array_equal(
+        zp.with_node_fractions(fractions).node_gain, original(zp, fractions).node_gain
+    )
+    _assert_ulps(live.reference_fraction, 0.375, precision, n=2)
+    assert live.same_conversion(zp)
+    derivative = jax.grad(lambda f: zp.with_node_fractions(f).reference_fraction)(
+        fractions
+    )
+    _assert_ulps(derivative, np.full(3, 1.0 / 3), precision, n=4)
+    # The node sum overflows in the original units, but the ratio is 3/8.
+    large = replace(zp, reference_node_rates=jnp.full((3,), np.finfo(precision).max))
+    _assert_ulps(
+        large.with_node_fractions(fractions).reference_fraction, 0.375, precision, n=4
+    )
+    assert not live.same_conversion(_header(precision, gain=4))
+    assert not live.same_conversion(_header(precision, omega=2e-12))
+    assert not live.same_conversion(zp, flux_scale=2)
+    assert live.same_conversion(
+        _header(precision, photmjsr=4 * (1 + 32 * np.finfo(precision).eps))
+    )
+    with pytest.raises(ValueError, match="nodes"):
+        zp.with_node_fractions(fractions[:2])
+    with pytest.raises(ValueError):
+        zp.with_node_fractions(fractions.at[0].set(-0.1))
+    with pytest.raises(ValueError, match="infinite"):
+        _header(precision, encircled=0.8).with_node_fractions(fractions)

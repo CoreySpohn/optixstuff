@@ -660,8 +660,13 @@ reads a scene epoch. Wavelengths
 are nm and exposure durations are seconds.
 
 A `FocalResponse` stores the linear family's nominal amplitude density
-`e_nom` and sensitivity density `G` with shapes `(ny, nx)` and
-`(n_modes, ny, nx)`, as well as the grid and unocculted input energy.
+`e_nom` and sensitivity density `G` with shapes `(L, ny, nx)` and
+`(L, n_modes, ny, nx)`. Each of the L planes has a wavelength in
+`wavelengths_nm` and an unocculted `input_energy`. A single plane keeps
+the leading axis. For a real floating command vector, `response.increment(eps)`
+returns the change in amplitude density. The checked read
+`response.field(eps, wavelength_nm=...)` adds the nominal density and
+reports a status per plane. Omitting the wavelength selects all planes.
 `response.per_pixel()` supplies the amplitudes for the stable excess law
 `[2 Re(conj(e_nom) G eps) + |G eps|^2] / input_energy`.
 
@@ -677,13 +682,18 @@ reproduces the old behavior.
 `realize(wavelength_nm=..., elapsed_s=...)` returns a `SpeckleRealization`
 holding an `Image` on `self.grid`, with `Measure.integral()`,
 `stellar_flux_fraction`, `band_limited`, and `zero` metadata, and an int32
-status word per wavelength and time. The response's optional `remainder`,
-`tolerance`, `wavelength_nodes_nm` and `sampled_wavelength_nm` set the word:
-a plane is valid only where the record covers its wavelength and bounds the
+status word per wavelength and time. A table interpolates complex
+amplitudes and energy before forming intensities. Its `exact_node` flag
+distinguishes an original node from an interpolated sample. Only
+a stored node is certified. For any law a plane is valid only where the
+record covers its wavelength and bounds the
 field error of its displacement within the tolerance. A response with no record
 has no bound and reports `NO_LINEAR_BOUND`; a displacement or wavelength past a
 bound reports `OUT_OF_LINEAR_RANGE`; a nonfinite input or pixel
-reports `NONFINITE`. Wavelength and time arrays form an outer product; wavelength axes
+reports `NONFINITE`. A change of energy or uniform pitch through
+`response.rescaled` rescales the bound, clears the measured probes and
+uses a fresh tolerance (zero by default). Wavelength and time arrays form
+an outer product. Wavelength axes
 lead time axes, followed by `(y, x)`. A `(W, Q)` wavelength array has axes
 `("band", "quadrature")`. Native coordinates describe lambda/D at each node:
 its angular basis is `grid.basis * grid.frame.lod_to_arcsec(node_nm)`.

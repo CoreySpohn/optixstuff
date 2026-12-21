@@ -1095,3 +1095,46 @@ def test_check_pupil_forms_leaves_only_declared_against_digest_unverified(
     else:
         expected = () if outcome == "agrees" else ("coronagraph.pupil_id",)
         assert ox.check_pupil_forms(a, b, what="test") == expected
+
+
+def test_exact_bands_refuses_tiling():
+    """Fails if an image silently takes one sub-band for the whole command."""
+    refined, _ = _refined(BANDS)
+    assert refined.check_event(event()) == ("instrument", "layout")
+    with pytest.raises(ValueError, match="exact ordered"):
+        refined.check_event(event(), exact_bands=True)
+    sampling, _ = _built()
+    assert sampling.check_event(event(), exact_bands=True) == ()
+
+
+def test_plan_matches_across_dtypes():
+    """Fails if a width, a lost count bit or scalar broadcasting decides equality."""
+    a = ox.FramePlan(jnp.float32(1), jnp.int32(3))
+    b = ox.FramePlan(1.0, 3.0)
+    check = eqx.filter_jit(ox.FramePlan.matches)
+    assert a.matches(b) is True and check(a, b)
+    different = (ox.FramePlan([1.0], 3), ox.FramePlan(1.0, 4), ox.RampPlan(1.0, 2, 3))
+    for other in different:
+        assert not a.matches(other) and not check(a, other)
+    assert not ox.RampPlan(1.0, 2, 3).matches(ox.RampPlan(1.0, 3, 3))
+    wide = ox.FramePlan(jnp.nextafter(b.frame_time_s, jnp.inf), 3)
+    assert not a.matches(wide) and not check(a, wide)
+    large = ox.FramePlan(jnp.float32(1), jnp.int32(2**24 + 1))
+    rounded = ox.FramePlan(jnp.float32(1), jnp.float32(2**24))
+    assert not large.matches(rounded) and not check(large, rounded)
+
+
+def test_same_acquisition_differs_by_roll():
+    """Fails if a fitted angle changes layout or an adjacent roll aliases a key."""
+    first = event(pointing=ox.Pointing(180))
+    wrapped = event(pointing=ox.Pointing(-180))
+    near = event(pointing=ox.Pointing(np.nextafter(np.float32(180), np.float32(181))))
+    assert first.layout == near.layout == wrapped.layout
+    assert len({e.acquisition_key() for e in (first, wrapped, near)}) == 2
+    assert first.layout != event(pointing=ox.Pointing(180, [0, 0])).layout
+    assert (
+        event(plan=ox.RampPlan(1, 2, 3)).layout
+        != event(plan=ox.RampPlan(1, 3, 3)).layout
+    )
+    with pytest.raises(ValueError, match="concrete"):
+        eqx.filter_jit(ox.Exposure.acquisition_key)(first)

@@ -24,7 +24,15 @@ from optixstuff import (
     Quadrature,
     stack_exposure_data,
 )
-from optixstuff.grids import SkyOrientation
+from optixstuff.coronagraph import on_grid
+from optixstuff.grids import (
+    SkyMapping,
+    SkyOrientation,
+    coverage,
+    footprint_overlap,
+    integrate_footprints,
+    resample,
+)
 
 FLOAT64 = pytest.mark.float64_only(reason="requires a float64 standard deviation")
 
@@ -174,7 +182,9 @@ def test_absolute_sky_orientation_and_round_trip(measurement):
     x, _ = data.sky_to_pixel(0.0, 0.125, -1)
     assert x > cx + 1
     sky = jnp.asarray([0.125, -0.25], dtype=image.data.dtype)
-    recovered = jnp.stack(data.pixel_to_sky(*data.sky_to_pixel(*sky, -1), -1))
+    recovered = jnp.stack(
+        data.sky_mapping(-1).pixel_to_sky(*data.sky_to_pixel(*sky, -1))
+    )
     assert jnp.all(jnp.abs(recovered - sky) <= ulps(8, sky))
 
 
@@ -253,7 +263,7 @@ def test_stack_events_and_take(events):
     with pytest.raises(ValueError, match="take"):
         stacked.sky_to_pixel(0.0, 0.0, -1)
     with pytest.raises(ValueError, match="take"):
-        stacked.pixel_to_sky(0.0, 0.0, -1)
+        stacked.sky_mapping(-1).pixel_to_sky(0.0, 0.0)
     for index, data in enumerate(events):
         assert eqx.tree_equal(stacked.take(index), data)
     draws = stack_exposure_data((stacked, stacked), axis="draw")
@@ -421,3 +431,108 @@ def test_host_records_are_aligned_and_separate(events):
         "origin_yx",
     }
     assert all(isinstance(leaf, jax.Array) for leaf in jax.tree.leaves(stacked))
+
+
+def test_plane_contract(measurement):
+    """Fails if a band is silently chosen or a crop relabels the acquisition."""
+    image = replace(measurement.image, data=measurement.image.data.at[1].set(7))
+    data = replace(measurement, image=image, origin_yx=(1, 3))
+    assert data.acquisition_key() == (*measurement.exposure.acquisition_key(), (1, 3))
+    with pytest.raises(ValueError, match="band"):
+        data.plane(quantity="electrons")
+    with pytest.raises(ValueError, match="quantity"):
+        data.plane(band=1, quantity="electron/s")
+    stacked = stack_exposure_data([data, data])
+    plane = stacked.plane(band=1, quantity="electrons")
+    assert plane.leading_axes == ("event",)
+    for conflict in (
+        dict(leading_axes=()),
+        dict(measure=Measure.intensive()),
+        dict(grid=replace(image.grid, center_y=0)),
+    ):
+        with pytest.raises(ValueError, match="plane"):
+            stacked.plane(band=1, quantity="electrons", **conflict)
+    np.testing.assert_array_equal(plane.data, 7)
+    assert plane.measure == image.measure and plane.grid == image.grid
+    with pytest.raises(ValueError, match="footprint"):
+        stack_exposure_data(
+            [data, replace(data, image=replace(image, footprint="box"))]
+        )
+
+
+def test_source_lands_at_documented_pixel():
+    """Fails if roll, parity, detector pointing or (column,row) is reversed.
+
+    The basis sends a (+2,-1) pixel step to (0.75,-0.5) arcsec. At
+    +90 degrees a source (0.5,0.25) contributes (-p/4,0.5) arcsec.
+    Floating-point tolerance covers the trigonometric round trip.
+    """
+    for shape, parity, roll in (((7, 9), -1, 90), ((6, 8), 1, 450)):
+        grid = PixelGrid(shape, 3, 4, ((0.5, 0.25), (0.125, 0.75)), "arcsec")
+        mapping = SkyMapping(
+            grid, SkyOrientation(roll, parity), [0.75 + parity * 0.25, -1]
+        )
+        xy = mapping.sky_to_pixel(0.5, 0.25)
+        np.testing.assert_allclose(xy, [5, 3], rtol=0, atol=float(ulps(16, 5.0)))
+        for sky in (
+            mapping.pixel_to_sky(*xy),
+            [a[3, 5] for a in mapping.sky_coordinates()],
+        ):
+            np.testing.assert_allclose(
+                sky, [0.5, 0.25], rtol=0, atol=float(ulps(16, 1.0))
+            )
+        with pytest.raises(ValueError, match="unrotated"):
+            mapping.sky_axes()
+        with pytest.raises(ValueError, match="diagonal"):
+            grid.regular_axes()
+        impulse = Image(
+            jnp.zeros(shape).at[4, 3].set(1),
+            grid,
+            (),
+            Measure.integral(),
+            "electron",
+            footprint="box",
+        )
+        moved = integrate_footprints(
+            impulse, footprint_overlap(grid, grid, shift_xy_px=(2, -1))
+        )
+        np.testing.assert_array_equal(moved.data, jnp.zeros(shape).at[3, 5].set(1))
+        samples = replace(impulse, footprint=None, reconstruction="nearest")
+        for read in (on_grid, resample):
+            shifted = read(samples, grid, shift_xy_px=(2, -1))
+            np.testing.assert_array_equal(shifted.data, moved.data)
+            np.testing.assert_array_equal(
+                shifted.data, read(samples, grid, shift_pix=(2, -1)).data
+            )
+            with pytest.raises(ValueError, match="only"):
+                read(samples, grid, shift_pix=(1, 1), shift_xy_px=(1, 1))
+        np.testing.assert_array_equal(
+            coverage(grid, grid, shift_xy_px=(2, -1)),
+            coverage(grid, grid, shift_pix=(2, -1)),
+        )
+
+
+def test_mapping_round_trip(measurement):
+    """Fails if half-samples are rounded, or redundant parity and roll disagree."""
+    image = measurement.image
+    with pytest.raises(ValueError, match="orientation"):
+        image.sky_mapping()
+    oriented = replace(
+        image, grid=replace(image.grid, orientation=SkyOrientation(360, -1))
+    )
+    mapping = oriented.sky_mapping(roll_deg=0)
+    x, y = mapping.sky_axes()
+    np.testing.assert_array_equal(x, [3 / 16, 1 / 16, -1 / 16, -3 / 16])
+    np.testing.assert_array_equal(y, -x)
+    np.testing.assert_array_equal(mapping.sky_to_pixel(0, 0), [1.5, 1.5])
+    oriented.sky_mapping(roll_deg=np.spacing(np.float32(360)))
+    with pytest.raises(ValueError, match="roll"):
+        oriented.sky_mapping(roll_deg=2 * np.spacing(np.float32(360)))
+    with pytest.raises(ValueError, match="parity"):
+        oriented.sky_mapping(parity=1)
+    with pytest.raises(ValueError, match="unoriented"):
+        SkyMapping(oriented.grid, SkyOrientation(0))
+    with pytest.raises(ValueError, match="finite pair"):
+        SkyMapping(image.grid, SkyOrientation(0), [1, np.nan])
+    huge = replace(image.grid, center_x=2**24 + 1.5)
+    assert huge.regular_axes().x[1] == -(2**24 + 0.5) / 8

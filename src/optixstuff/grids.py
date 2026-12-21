@@ -13,13 +13,22 @@ from dataclasses import dataclass, field, fields, replace
 from operator import index, mul, truediv
 from typing import NamedTuple
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils import kernels
+from hwoutils.angles import same_angle_deg
 from hwoutils.constants import arcsec2rad, two_pi
 from hwoutils.conversions import lambda_d_to_arcsec
-from hwoutils.leaves import as_leaf, canonical, holds_tracer, is_traced
+from hwoutils.leaves import (
+    as_float_leaf,
+    as_leaf,
+    canonical,
+    holds_tracer,
+    is_traced,
+    optional,
+)
 from hwoutils.map_coordinates import map_coordinates
 from hwoutils.numerics import COARSEST, eps
 from hwoutils.precision import float_dtype, like, precision_of
@@ -144,19 +153,23 @@ class SkyOrientation:
         if self.parity not in (-1, 1):
             raise ValueError("orientation needs parity -1 or +1")
 
-    def sky_to_detector(self, east, north):
+    def sky_to_detector(self, east, north, *, offset_xy=None):
         """Map east/north offsets to named detector (x, y) offsets.
 
         Args:
             east: East offsets in the sky plane.
             north: North offsets in the sky plane.
+            offset_xy: Optional detector displacement in the same units.
 
         Returns:
             Named (x, y) detector offsets, in the unit of the inputs.
         """
         c, s = _cos_sin(self.pa_y_deg)
         east, north = jnp.asarray(east), jnp.asarray(north)
-        return _XY(self.parity * (east * c - north * s), east * s + north * c)
+        x, y = self.parity * (east * c - north * s), east * s + north * c
+        if offset_xy is not None:
+            x, y = x + offset_xy[0], y + offset_xy[1]
+        return _XY(x, y)
 
     def detector_to_sky(self, x, y):
         """Return named (east, north) offsets in the sky plane.
@@ -352,6 +365,29 @@ class PixelGrid:
             orientation,
         )
 
+    def centered_axes(self) -> _XY:
+        """Center the pixel axes before narrowing.
+
+        Returns:
+            Host column and row offsets in pixels, in (x, y) order.
+        """
+        return _XY(
+            np.arange(self.shape[1]) - self.center_x,
+            np.arange(self.shape[0]) - self.center_y,
+        )
+
+    def regular_axes(self) -> _XY:
+        """Scale the axes of a diagonal grid on the host.
+
+        Returns:
+            Separable x and y axes in grid units.
+        """
+        (a, b), (c, d) = self.basis
+        if holds_tracer(self.basis) or b != 0 or c != 0:
+            raise ValueError("regular axes require a concrete diagonal basis")
+        x, y = self.centered_axes()
+        return _XY(x * a, y * d)
+
     def coordinates(self, *, dtype=None):
         """Return named (x, y) arrays of shape (ny, nx), in this grid's unit.
 
@@ -368,8 +404,16 @@ class PixelGrid:
                 if holds_tracer(self.basis)
                 else float_dtype()
             )
-        rows, columns = jnp.indices(self.shape, dtype=dtype)
-        return self.pixel_to_unit(columns, rows)
+        # A geometric center is an integer or half-integer. When the full
+        # offset range is exact, generate indices in the compiled program so
+        # a reverse scan can rematerialize them without storing node images.
+        if self.is_geometric and max(self.shape) <= 2 ** jnp.finfo(dtype).nmant:
+            rows, columns = jnp.indices(self.shape, dtype=dtype)
+            return self.pixel_to_unit(columns, rows)
+        x, y = self.centered_axes()
+        return self._offsets_to_unit(
+            jnp.asarray(x, dtype)[None, :], jnp.asarray(y, dtype)[:, None]
+        )
 
     def refined(self, factor: int, margin: int = 0) -> "PixelGrid":
         """Return this grid padded by a native margin and refined by an integer.
@@ -567,6 +611,9 @@ class PixelGrid:
             Named (x, y) offsets from the optical axis in the grid's unit.
         """
         dx, dy = jnp.asarray(x) - self.center_x, jnp.asarray(y) - self.center_y
+        return self._offsets_to_unit(dx, dy)
+
+    def _offsets_to_unit(self, dx, dy):
         (a, b), (c, d) = self.basis
         return _XY(a * dx + b * dy, c * dx + d * dy)
 
@@ -590,7 +637,7 @@ class PixelGrid:
         return _XY(dx + self.center_x, dy + self.center_y)
 
     def shift_to_pixels(self, shift):
-        """Convert a displacement in the grid's unit to pixels, for ``shift_pix``.
+        """Convert a displacement in the grid's unit to pixels, for ``shift_xy_px``.
 
         Applies the inverse of the basis alone: a displacement has no center.
         The (x, y) axes are the grid's own unit axes, so the result is the
@@ -954,6 +1001,29 @@ class Image(GridArray):
         if re.search(r"/\s*sr\b|\bsr\s*(?:\^|\*\*)?\{?-1\b", self.quantity):
             raise ValueError("quantity must contain only the numerator unit")
 
+    def sky_mapping(self, *, parity=None, roll_deg=None) -> "SkyMapping":
+        """Read the sky orientation of a standalone angular image.
+
+        Args:
+            parity: Optional redundant hardware parity.
+            roll_deg: Optional host roll, checked to one float32 spacing.
+
+        Returns:
+            The mapping with the orientation removed from its grid.
+        """
+        orientation = self.grid.orientation
+        if orientation is None:
+            raise ValueError("image grid requires a sky orientation")
+        if parity is not None and orientation.parity != parity:
+            raise ValueError("image orientation conflicts with hardware parity")
+        if roll_deg is not None:
+            angle = orientation.pa_y_deg
+            roll = float(roll_deg)
+            spacing = np.spacing(np.float32(max(abs(angle), abs(roll))))
+            if not same_angle_deg(angle, roll, atol_deg=spacing):
+                raise ValueError("image orientation conflicts with exposure roll")
+        return SkyMapping(replace(self.grid, orientation=None), orientation)
+
     def integrated(self) -> "Image":
         """Convert a point density to a cell integral by the midpoint rule.
 
@@ -1006,6 +1076,116 @@ class Image(GridArray):
             self.cutoff_cycles_per_sample,
         )
         return Image.tree_unflatten(metadata, (data,))
+
+
+class SkyMapping(eqx.Module):
+    """One angular detector grid, sky orientation and optional target offset.
+
+    Pixel pairs are (column, row). Sky pairs are (east, north) in arcseconds.
+    The detector offset is added after rotation and stays fixed under roll.
+
+    Attributes:
+        grid: Unoriented angular detector geometry.
+        roll_deg: Position angle of detector +y east of north.
+        parity: Hardware handedness.
+        offset_xy_arcsec: Optional detector displacement of the target.
+    """
+
+    grid: PixelGrid = eqx.field(static=True)
+    roll_deg: jax.Array
+    parity: int = eqx.field(static=True)
+    offset_xy_arcsec: jax.Array | None = eqx.field(converter=optional(as_float_leaf))
+
+    def __init__(
+        self, grid: PixelGrid, orientation: SkyOrientation, offset_xy_arcsec=None
+    ):
+        """Bind the sky transform of a single image.
+
+        Args:
+            grid: Unoriented detector grid in arcseconds.
+            orientation: Roll and parity of this event.
+            offset_xy_arcsec: Detector (x, y) pointing offset in arcseconds.
+        """
+        if grid.unit != "arcsec" or grid.orientation is not None:
+            raise ValueError("require an unoriented arcsec grid")
+        if not isinstance(orientation, SkyOrientation):
+            raise TypeError("a SkyOrientation is required")
+        self.grid = grid
+        self.roll_deg = as_float_leaf(orientation.pa_y_deg)
+        self.parity = orientation.parity
+        self.offset_xy_arcsec = offset_xy_arcsec
+
+    def __check_init__(self):
+        """Require a single, finite pointing."""
+        if self.roll_deg.ndim:
+            raise ValueError("select one roll")
+        offset = self.offset_xy_arcsec
+        if offset is not None and (
+            offset.shape != (2,)
+            or (not is_traced(offset) and not np.isfinite(np.asarray(offset)).all())
+        ):
+            raise ValueError("offset_xy_arcsec must be a finite pair")
+
+    @property
+    def orientation(self) -> SkyOrientation:
+        """The detector +y position angle and hardware parity."""
+        return SkyOrientation(self.roll_deg, self.parity)
+
+    def sky_to_pixel(self, east_arcsec, north_arcsec) -> _XY:
+        """Project a target-relative sky position.
+
+        Args:
+            east_arcsec: Eastward separation in arcseconds.
+            north_arcsec: Northward separation in arcseconds.
+
+        Returns:
+            Detector (column, row) at integer pixel centers.
+        """
+        x, y = self.orientation.sky_to_detector(
+            east_arcsec, north_arcsec, offset_xy=self.offset_xy_arcsec
+        )
+        return self.grid.unit_to_pixel(x, y)
+
+    def _to_sky(self, x, y):
+        if self.offset_xy_arcsec is not None:
+            x, y = x - self.offset_xy_arcsec[0], y - self.offset_xy_arcsec[1]
+        return self.orientation.detector_to_sky(x, y)
+
+    def pixel_to_sky(self, x_px, y_px) -> _Sky:
+        """Invert the detector projection.
+
+        Args:
+            x_px: Pixel column.
+            y_px: Pixel row.
+
+        Returns:
+            East and north offsets in arcseconds from the commanded target.
+        """
+        return self._to_sky(*self.grid.pixel_to_unit(x_px, y_px))
+
+    def sky_coordinates(self) -> _Sky:
+        """Evaluate the mapping at all pixel centers.
+
+        Returns:
+            Full (ny, nx) arrays of east and north offsets in arcseconds.
+        """
+        return self._to_sky(*self.grid.coordinates(dtype=self.roll_deg.dtype))
+
+    def sky_axes(self) -> _Sky:
+        """Read a separable sky grid with zero roll and a diagonal basis.
+
+        Returns:
+            East and north offsets along the column and row axes in arcseconds.
+        """
+        if is_traced(self.roll_deg) or not same_angle_deg(
+            float(self.roll_deg), 0, atol_deg=0
+        ):
+            raise ValueError("sky axes require an unrotated orientation")
+        x, y = self.grid.regular_axes()
+        dx, dy = (0, 0) if self.offset_xy_arcsec is None else self.offset_xy_arcsec
+        return _Sky(
+            self.parity * (like(x, self.roll_deg) - dx), like(y, self.roll_deg) - dy
+        )
 
 
 def can_reconstruct(cutoff_cycles_per_sample: tuple[float, float]) -> bool:
@@ -1313,23 +1493,28 @@ def _require_axis_aligned(name, source_grid, target_grid, mapping):
             )
 
 
-def _check_shift(shift_pix):
-    """Validate ``shift_pix``: None passes; else a float (2,) host or traced array.
-
-    A concrete value is held on the host in float64, so a host shift keeps the
-    host path (and a host ``coverage``); a tracer stays a tracer.
-    """
+def _shift_xy(shift_xy_px, shift_pix):
+    """Translate legacy shift_pix to shift_xy_px."""
     if shift_pix is None:
+        return shift_xy_px
+    if shift_xy_px is not None:
+        raise ValueError("supply only shift_xy_px or shift_pix")
+    return shift_pix
+
+
+def _check_shift(shift_xy_px, *, name="shift_xy_px"):
+    """Keep host displacements in float64 and traced ones in working precision."""
+    if shift_xy_px is None:
         return None
-    if is_traced(shift_pix):
-        shift = shift_pix
-        if shift.shape != (2,):
-            raise ValueError("shift_pix must have shape (2,): (columns, rows)")
-        return shift.astype(jnp.result_type(shift, 1.0))
-    shift = np.asarray(shift_pix, dtype=np.float64)
+    traced = holds_tracer(shift_xy_px)
+    shift = jnp.asarray(shift_xy_px) if traced else np.asarray(shift_xy_px)
     if shift.shape != (2,):
-        raise ValueError("shift_pix must have shape (2,): (columns, rows)")
-    return shift
+        raise ValueError(f"{name} must have shape (2,)")
+    if shift.dtype.kind not in "iuf" or (not traced and not np.all(np.isfinite(shift))):
+        raise ValueError(f"{name} must be a pair of finite real numbers")
+    if traced:
+        return shift.astype(jnp.result_type(shift, 1.0))
+    return np.asarray(shift, dtype=np.float64)
 
 
 # Coverage counts a corner within this many float32 spacings (at the magnitude
@@ -1338,18 +1523,18 @@ def _check_shift(shift_pix):
 _COVERAGE_ULPS = 16  # tol: algorithm, 16 float32 spacings of the corner terms
 
 
-def require_grid_for_shift(grid, shift_pix):
+def require_grid_for_shift(grid, shift_xy_px):
     """Raise when a shift is requested without the grid it is measured on.
 
     Args:
         grid: The requested grid, or None for native samples.
-        shift_pix: The requested ``shift_pix``, or None.
+        shift_xy_px: The requested ``shift_xy_px``, or None.
 
     Raises:
-        ValueError: If ``shift_pix`` is given and ``grid`` is None.
+        ValueError: If ``shift_xy_px`` is given and ``grid`` is None.
     """
-    if shift_pix is not None and grid is None:
-        raise ValueError("shift_pix needs a grid; native samples are not shifted")
+    if shift_xy_px is not None and grid is None:
+        raise ValueError("shift_xy_px needs a grid; native samples are not shifted")
 
 
 def _axis_positions(source_grid, target_grid, mapping, shift, data):
@@ -1520,6 +1705,7 @@ def coverage(
     reconstruction: str | None = None,
     measure: Measure | None = None,
     valid=None,
+    shift_xy_px=None,
     shift_pix=None,
 ):
     """Boolean (ny, nx) of target pixels wholly inside the source footprint.
@@ -1575,11 +1761,12 @@ def coverage(
         valid: Optional boolean of ``source_grid.shape``, True where a source
             cell holds data; a host or JAX array. Requires ``reconstruction``
             and ``measure``. None means every cell holds data.
-        shift_pix: Optional displacement (columns, rows) of the finished image in
+        shift_xy_px: Optional displacement (columns, rows) of the finished image in
             target pixels, as in ``resample``; shape (2,), may be traced. The
             target pixel corners are displaced by it, so the footprint tested is
             the one the shifted read samples. None is the unshifted footprint;
             a traced shift gives a traced array.
+        shift_pix: Legacy spelling of shift_xy_px.
 
     Returns:
         Boolean array of shape ``target_grid.shape``, True where a target pixel is
@@ -1608,7 +1795,7 @@ def coverage(
             )
         if tuple(np.shape(valid)) != tuple(source_grid.shape):
             raise ValueError("valid must have the source grid's shape")
-    shift = _check_shift(shift_pix)
+    shift = _check_shift(_shift_xy(shift_xy_px, shift_pix))
     mapping = _pixel_map(source_grid, target_grid)
     if reconstruction is None:
         margin_x = margin_y = margin
@@ -1682,6 +1869,7 @@ def resample(
     *,
     reconstruction: str | None = None,
     pad_factor: float = 2,
+    shift_xy_px=None,
     shift_pix=None,
 ) -> Image:
     """Resample in one affine interpolation, respecting centers and full bases.
@@ -1790,7 +1978,7 @@ def resample(
             None.
         pad_factor: Padding factor of the band-limited zero extension, at least
             one; ignored for other reconstructions.
-        shift_pix: Optional displacement of the finished image, shape (2,),
+        shift_xy_px: Optional displacement of the finished image, shape (2,),
             (columns, rows) in pixels of ``target_grid``; may be traced. A
             positive x moves the content toward increasing column. None (the
             default) is the unshifted read, number for number. It displaces the
@@ -1799,12 +1987,17 @@ def resample(
             displacement in arcsec or lambda/D with ``PixelGrid.shift_to_pixels``.
             The linear and nearest reads are piecewise linear in the shift, so
             their gradient has a kink at every whole-pixel shift.
+        shift_pix: Legacy spelling of shift_xy_px.
 
     Returns:
         The Image on ``target_grid``.
     """
     return _resample(
-        image, target_grid, reconstruction, pad_factor, _check_shift(shift_pix)
+        image,
+        target_grid,
+        reconstruction,
+        pad_factor,
+        _check_shift(_shift_xy(shift_xy_px, shift_pix)),
     )
 
 
@@ -2168,24 +2361,12 @@ def footprint_overlap(
     traced_shift = None
     if center_shift is not None and shift_xy_px is not None:
         raise ValueError("supply only shift_xy_px or center_shift")
-    shift = shift_xy_px if center_shift is None else center_shift
+    if center_shift is not None:
+        shift = _check_shift(center_shift, name="center_shift")[::-1]
+    else:
+        shift = _check_shift(shift_xy_px)
     if shift is not None:
-        traced = holds_tracer(shift)
-        shift = jnp.asarray(shift) if traced else np.asarray(shift)
-        if (
-            shift.shape != (2,)
-            or not (
-                jnp.issubdtype(shift.dtype, jnp.floating)
-                or jnp.issubdtype(shift.dtype, jnp.integer)
-            )
-            or (not traced and not np.all(np.isfinite(shift)))
-        ):
-            raise ValueError(
-                "shift_xy_px or center_shift must be a pair of finite real numbers"
-            )
-        if center_shift is not None:
-            shift = shift[::-1]
-        if traced:
+        if is_traced(shift):
             traced_shift = shift
             if not isinstance(cells, PixelGrid) and len(cells) != 1:
                 raise ValueError("a traced shift needs one target grid, not a sequence")

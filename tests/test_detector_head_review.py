@@ -423,7 +423,7 @@ def test_h32_status_propagates_through_every_rates_builder(simple_pupil):
         ),
     }
     # These constructors take arrays or sampling metadata, with no input Rates.
-    no_input = {"Rates.zeros", "SelectedInstrument.calibrated_electrons"}
+    no_input = {"Rates.zeros"}
     assert _rates_returning_functions() - no_input == set(builders)
     for name, build in builders.items():
         for bit in BITS:

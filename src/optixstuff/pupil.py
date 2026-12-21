@@ -164,8 +164,7 @@ class SimplePupil(AbstractPupil):
             area, 1 on and inside the disk, 0 outside. It is sampled on the
             host, so ``grid`` must be concrete.
         """
-        x = (np.arange(grid.shape[1]) - grid.center_x) * grid.step
-        y = (np.arange(grid.shape[0]) - grid.center_y) * grid.step
+        x, y = grid.regular_axes()
         inside = x[None, :] ** 2 + y[:, None] ** 2 <= 0.25
         return jnp.asarray(inside, dtype=self.collecting_area_m2.dtype)
 
@@ -438,8 +437,7 @@ class SegmentedPupil(AbstractPupil):
             )
             / scale
         )
-        x = np.arange(nx) - grid.center_x
-        y = np.arange(ny) - grid.center_y
+        x, y = grid.centered_axes()
         windows = []
         for cx, cy in self.segment_centers_m:
             dx, dy = grid._basis_inverse(

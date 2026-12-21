@@ -154,7 +154,6 @@ def test_small_command_scale_retains_a_nonzero_bound(precision):
     _assert_ulps(record.row_gain, scale[0], 8)
     _assert_ulps(record.bound(field), field[0] / 2, 8)
     assert record.status(field, 0.25) == OUT_OF_LINEAR_RANGE
-    assert record.out_of_range_probability(scale[0], 1, 0.0) == 1.0
 
 
 @vv.case("speckle-contract", "code-verification")
@@ -184,7 +183,8 @@ def test_large_path_gain_keeps_a_small_phase_bound(precision):
     # A bound that overflows is never accepted, even at an infinite tolerance.
     huge = jnp.full((1,), jnp.finfo(precision).max / 4, dtype=precision)
     assert jnp.isinf(record.bound(huge))
-    assert record.status(huge, jnp.inf) == OUT_OF_LINEAR_RANGE
+    assert record.status(huge, jnp.finfo(precision).max) == OUT_OF_LINEAR_RANGE
+    assert record.status(huge, jnp.inf) == NONFINITE
 
 
 @vv.case("speckle-contract", "code-verification")
@@ -393,6 +393,18 @@ def test_exact_requires_bounded_affine_command_law(
     )
     eps = jnp.array([[1e12], [0.0]], dtype=precision)
     assert record.exact == exact
+    if command_law == "affine":
+        certified = _record(
+            field,
+            field[None],
+            field,
+            command_law=command_law,
+            bounded=False,
+            exact=True,
+        )
+        np.testing.assert_array_equal(certified.bound(eps), [0.0, 0.0])
+        with pytest.raises(TypeError, match="real floating"):
+            certified.bound(jnp.array([1]))
     np.testing.assert_array_equal(
         record.bound(eps), [0.0, 0.0] if exact else [np.inf, np.inf]
     )
@@ -400,7 +412,6 @@ def test_exact_requires_bounded_affine_command_law(
     np.testing.assert_array_equal(
         record.status(eps, 0.0), [0, 0] if exact else [NO_LINEAR_BOUND] * 2
     )
-    assert record.out_of_range_probability(1.0, 1, 0.25) == (0.0 if exact else 1.0)
     assert record.probe_radii.shape == record.probe_errors.shape == (0, 0)
     assert record.suggested_radius == 0.0
     assert record.exceedance_upper == 1.0
@@ -423,13 +434,7 @@ def test_stochastic_tail_bracket(precision):
     tolerance = 2e-4
     radius = np.sqrt(2 * tolerance)  # Unit row gain and path gain.
     sigma = jnp.asarray(radius / 2, dtype=precision)
-    p_out = record.out_of_range_probability(sigma, 1, tolerance)
-    assert p_out >= 0.0455
-    assert abs(p_out - chi2.sf(4.0, 1)) <= 1e-4
-    amplitude_record = _record(
-        field, mode[None], jnp.ones(1, dtype=precision), pure_phase=False, factor=1.0
-    )
-    assert amplitude_record.out_of_range_probability(sigma, 1, tolerance) == 1.0
+    p_out = chi2.sf(4.0, 1)
 
     def linear_pixel(eps):
         return jnp.fft.fft2(field * (1 + 1j * eps * mode), norm="ortho")[0, 0]
@@ -588,7 +593,7 @@ def test_status_and_bound_transformations(precision):
     np.testing.assert_array_equal(status, expected, strict=True)
     np.testing.assert_array_equal(record.status(eps, tolerance), expected, strict=True)
     assert record.status(eps[0], jnp.nan) == NONFINITE
-    assert record.status(eps[0], jnp.inf) == 0
+    assert record.status(eps[0], jnp.inf) == NONFINITE
     broken = eqx.tree_at(lambda r: r.path_gain, record, jnp.asarray(jnp.nan, precision))
     assert broken.status(eps[0], tolerance) == NONFINITE
 

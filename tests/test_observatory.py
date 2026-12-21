@@ -552,7 +552,7 @@ def test_t13_speckle_route_keeps_the_released_sign(linear_speckle):
     eps = np.array([0.03, -0.02]) + np.array([0.05, 0.04]) * np.sin(
         time * np.array([2.0, 3.0])
     )
-    nominal, g = np.asarray(field.response.e_nom), np.asarray(field.response.G)
+    nominal, g = np.asarray(field.response.e_nom[0]), np.asarray(field.response.G[0])
     expected = (
         (np.abs(nominal + np.einsum("m,myx->yx", eps, g)) ** 2 - np.abs(nominal) ** 2)
         * field.grid.pixel_area

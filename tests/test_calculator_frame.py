@@ -111,17 +111,16 @@ def test_calibrated_electrons_merge_field_status(precision):
     selected = _selected(
         _record(precision, domain=_domain()), zero_point=_zero_point(precision)
     )
-    kwargs = dict(band=BANDS[0], thermal_electrons=4.0)
+    thermal = ox.Rates(BANDS, "electron", thermal=4.0)
     inside = {AXIS: 0.0}
-    assert (
-        selected.calibrated_electrons({}, {}, conditions=inside, **kwargs).status == 0
-    )
+    assert selected.detector_frame(thermal, conditions=inside).status == 0
     for conditions, expected in (
         (inside, ox.OUT_OF_LINEAR_RANGE),
         ({AXIS: 2.0}, ox.OUT_OF_LINEAR_RANGE | ox.OUT_OF_CALIBRATION_DOMAIN),
     ):
-        rates = selected.calibrated_electrons(
-            {}, {}, conditions=conditions, status=ox.OUT_OF_LINEAR_RANGE, **kwargs
+        rates = selected.detector_frame(
+            ox.Rates(BANDS, "electron", thermal=4.0, status=ox.OUT_OF_LINEAR_RANGE),
+            conditions=conditions,
         )
         assert rates.status == expected
 

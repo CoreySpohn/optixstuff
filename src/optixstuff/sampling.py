@@ -375,7 +375,12 @@ class SpectralSampling(eqx.Module):
         return self.quadrature.bands
 
     def check_event(
-        self, exposure: Exposure, *, selected=None, scene=None
+        self,
+        exposure: Exposure,
+        *,
+        selected=None,
+        scene=None,
+        exact_bands: bool = False,
     ) -> tuple[str, ...]:
         """Check that this sampling serves a commanded event.
 
@@ -402,6 +407,7 @@ class SpectralSampling(eqx.Module):
             selected: The view returned by ``Observatory.select(name)``, or
                 None.
             scene: The scene the resolution was built for, or None.
+            exact_bands: Require one image plane per commanded band in order.
 
         Returns:
             The labels that could not be verified, sorted.
@@ -415,6 +421,8 @@ class SpectralSampling(eqx.Module):
             hwoutils.provenance.StampMismatchError: If a recorded fact differs
                 from the current one.
         """
+        if exact_bands and self.bands != exposure.bands:
+            raise ValueError("sampling must match the exact ordered exposure bands")
         require_tiling(exposure.bands, self.bands)
         recorded = dict(self.built_at)
         facts = dict(quadrature_facts(self.quadrature))

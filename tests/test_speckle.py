@@ -74,12 +74,18 @@ def test_focal_response_requires_law_matching_layout(linear_speckle):
     r = linear_speckle.response
     with pytest.raises(TypeError, match="wavelength_law"):
         ox.FocalResponse(r.e_nom, r.G, r.grid, r.input_energy, 500.0)
-    with pytest.raises(ValueError, match=r"opd.*amplitude"):
-        replace(r, wavelength_law=None)
+    assert replace(r, wavelength_law=None).wavelengths_nm.shape == (1,)
+    with pytest.raises(ValueError, match="e_nom"):
+        replace(r, e_nom=r.e_nom[0], G=r.G[0])
     with pytest.raises(ValueError, match=r"opd.*amplitude"):
         replace(r, wavelength_law="unknown")
     with pytest.raises(ValueError, match="wavelength_law=None"):
-        replace(r, e_nom=r.e_nom[None], G=r.G[None])
+        replace(
+            r,
+            e_nom=jnp.repeat(r.e_nom, 2, axis=0),
+            G=jnp.repeat(r.G, 2, axis=0),
+            input_energy=[1, 2],
+        )
 
 
 def test_law_and_cancellation(linear_speckle):
@@ -97,7 +103,7 @@ def test_law_and_cancellation(linear_speckle):
     eps = np.array([0.03, -0.02]) + np.array([0.05, 0.04]) * np.sin(
         time * np.array([2.0, 3.0])
     )
-    nominal, g = np.asarray(field.response.e_nom), np.asarray(field.response.G)
+    nominal, g = np.asarray(field.response.e_nom[0]), np.asarray(field.response.G[0])
     delta_e = np.einsum("m,myx->yx", eps, g)
     expected = (
         (np.abs(nominal + delta_e) ** 2 - np.abs(nominal) ** 2)
@@ -122,7 +128,8 @@ def test_law_and_cancellation(linear_speckle):
                 [
                     jnp.ones_like(field.response.e_nom),
                     jnp.zeros_like(field.response.e_nom),
-                ]
+                ],
+                axis=1,
             ),
             jnp.array([1e-18, 0.0]),
             jnp.zeros(2),
@@ -149,10 +156,10 @@ def test_chromatic_linear_and_quadratic_terms(linear_speckle, precision):
         lambda f: f.response.e_nom, field, jnp.zeros_like(field.response.e_nom)
     )
     wavelengths = jnp.array([500.0, 1000.0])
-    delta_e = np.einsum("m,myx->yx", [0.03, -0.02], np.asarray(field.response.G))
+    delta_e = np.einsum("m,myx->yx", [0.03, -0.02], np.asarray(field.response.G[0]))
     linear = (
         2
-        * np.real(np.conj(np.asarray(field.response.e_nom)) * delta_e)
+        * np.real(np.conj(np.asarray(field.response.e_nom[0])) * delta_e)
         * field.grid.pixel_area
         / 7.3
     )
@@ -209,7 +216,8 @@ def test_broadened_node_integral(linear_speckle):
         lambda f: f.response.e_nom, field, jnp.zeros_like(field.response.e_nom)
     )
     b = (
-        np.abs(np.einsum("m,myx->yx", [0.03, -0.02], np.asarray(field.response.G))) ** 2
+        np.abs(np.einsum("m,myx->yx", [0.03, -0.02], np.asarray(field.response.G[0])))
+        ** 2
         * field.grid.pixel_area
         / 7.3
     )
@@ -536,8 +544,8 @@ def test_dark_field_flux_fraction(linear_speckle):
         field,
         (
             jnp.zeros_like(unit),
-            jnp.stack([unit, 1j * unit]),
-            jnp.asarray(2.0**20 * tiny),
+            jnp.stack([unit, 1j * unit], axis=1),
+            jnp.asarray([2.0**20 * tiny]),
             jnp.full_like(field.offset_nm, 0.75 * np.sqrt(tiny)),
         ),
     )
@@ -628,9 +636,15 @@ def test_construction_and_optical_path(linear_speckle):
         field.coefficients(1.0)
     with pytest.raises(TypeError):
         field.realize(wavelength_nm=500.0, time_d=1.0)
+    for change in (
+        dict(scale=jnp.array([jnp.inf, jnp.inf])),
+        dict(wavelength_domain_nm=[500.0]),
+    ):
+        with pytest.raises(ValueError):
+            replace(_bounded_record(), **change)
     for changes in [
         {"input_energy": 0.0},
-        {"input_energy": [1.0]},
+        {"input_energy": [1.0, 2.0]},
         {"e_nom": jnp.ones((2, 4))},
         {"G": jnp.ones((2, 4))},
         {"reference_wavelength_nm": 600.0},
@@ -642,8 +656,6 @@ def test_construction_and_optical_path(linear_speckle):
         {"wavelength_nodes_nm": jnp.array([500.0, jnp.nan])},
         {"wavelength_nodes_nm": jnp.array([500.0, 600.0])},
         {"sampled_wavelength_nm": jnp.ones(2)},
-        {"remainder": replace(_bounded_record(), scale=jnp.array([jnp.inf, jnp.inf]))},
-        {"remainder": replace(_bounded_record(), wavelength_domain_nm=[500.0])},
     ]:
         with pytest.raises(ValueError):
             replace(field, response=replace(field.response, **changes))
@@ -709,8 +721,8 @@ def test_missing_record_sets_no_linear_bound(linear_speckle):
     A response with no record, or with a record that is neither exact nor
     bounded, sets NO_LINEAR_BOUND on every wavelength and displacement, even
     a zero one, and never OUT_OF_LINEAR_RANGE. A bounded record past its
-    tolerance, off its node, or given a complex coefficient sets
-    OUT_OF_LINEAR_RANGE and never NO_LINEAR_BOUND. Exact.
+    tolerance or off its node sets OUT_OF_LINEAR_RANGE. A complex
+    coefficient is refused before arithmetic.
     """
     response = linear_speckle.response
     eps = jnp.array([[0.0, 0.0], [1.0, 0.0]])
@@ -727,9 +739,8 @@ def test_missing_record_sets_no_linear_bound(linear_speckle):
     bounded = replace(response, remainder=_bounded_record(), tolerance=0.006)
     out = ox.OUT_OF_LINEAR_RANGE
     np.testing.assert_array_equal(bounded.command_status(eps), [0, out])
-    np.testing.assert_array_equal(
-        bounded.command_status(jnp.array([[0.0, 1e-3j]])), [out]
-    )
+    with pytest.raises(TypeError, match="real floating"):
+        bounded.command_status(jnp.array([[0.0, 1e-3j]]))
     np.testing.assert_array_equal(
         bounded.wavelength_status(jnp.array([500.0, 600.0])), [0, out]
     )
@@ -759,20 +770,15 @@ def test_wavelength_status_matches_rounded_nodes(precision):
         record = replace(_bounded_record(), wavelength_domain_nm=nodes)
         table = replace(
             response,
-            e_nom=jnp.stack([response.e_nom, response.e_nom]),
-            G=jnp.stack([response.G, response.G]),
+            e_nom=jnp.repeat(response.e_nom, 2, axis=0),
+            G=jnp.repeat(response.G, 2, axis=0),
+            input_energy=jnp.repeat(response.input_energy, 2),
             wavelength_law=None,
             remainder=record,
-            wavelength_nodes_nm=nodes,
+            wavelengths_nm=nodes,
         )
-        sample = replace(
-            response,
-            wavelength_law="amplitude",
-            remainder=record,
-            wavelength_nodes_nm=nodes,
-            sampled_wavelength_nm=nodes[0],
-        )
-        interpolated = replace(sample, sampled_wavelength_nm=jnp.nan)
+        sample = table.at_wavelength(nodes[0])
+        interpolated = table.at_wavelength(jnp.mean(nodes))
 
     near = jnp.asarray(500.1, dtype=precision)
     if precision == np.dtype(np.float32):
@@ -855,10 +861,152 @@ def test_realization_carries_the_linear_range_word(linear_speckle):
     np.testing.assert_array_equal(result.image.data[0], inside.image.data[0])
 
 
-def test_response_domain_uses_dispatch_edges(linear_speckle):
+def test_edge_node_admitted_by_response(linear_speckle):
     """Fails if dispatch and linear validity differ at four float32 spacings."""
     spacing = np.spacing(np.float32(500))
     wave = jnp.asarray(500 + spacing * np.array([-5, -4, -3, -1, 0, 1, 3, 4, 5]))
     response = replace(linear_speckle.response, remainder=_bounded_record())
     inside = eqx.filter_jit(response.wavelength_status)(wave) == 0
     np.testing.assert_array_equal(inside, ox.within_band(np.asarray(wave), 500, 500))
+
+
+def test_complex_increment(linear_speckle):
+    """Fails if the mode contraction loses a complex phase or singleton plane."""
+    base = linear_speckle.response
+    old = ox.FocalResponse(
+        base.e_nom[0],
+        base.G[0],
+        base.grid,
+        base.input_energy[0],
+        500.0,
+        wavelength_law="opd",
+    )
+    response = replace(
+        base,
+        remainder=_bounded_record(),
+        tolerance=0.25,
+    )
+    command = jnp.array([0.125, -0.25])
+    # Test-only copy of the original monochromatic contraction.
+    before = jnp.einsum("m,myx->yx", command, old.G)
+    np.testing.assert_array_equal(response.increment(command), before[None])
+    field, word = eqx.filter_jit(ox.FocalResponse.field)(response, command)
+    assert field.shape == (1, 3, 4) and word.shape == (1,) and int(word[0]) == 0
+    np.testing.assert_allclose(
+        field[0], old.e_nom + before, rtol=float(ulps(4, 1.0)), atol=0
+    )
+    np.testing.assert_array_equal(response.per_pixel()[1][0], old.per_pixel()[1])
+    for value in (jnp.array([1, 2]), jnp.array([1j, 0j])):
+        with pytest.raises(TypeError, match="real floating"):
+            response.field(value)
+    with pytest.raises(ValueError, match="trailing"):
+        response.increment(command[:1])
+    broken = replace(response, G=response.G.at[0, 0, 1, 2].set(jnp.nan))
+    value, word = broken.field(command)
+    assert value[0, 1, 2] == 0 and word[0] == ox.NONFINITE
+    nonfinite, status = response.field(jnp.array([jnp.nan, 0.0]))
+    np.testing.assert_array_equal(nonfinite, 0)
+    np.testing.assert_array_equal(status, [ox.NONFINITE])
+    double, word = response.field(command, wavelength_nm=1000.0)
+    np.testing.assert_array_equal(double[0], old.e_nom + before / 2)
+    assert word[0] == ox.OUT_OF_LINEAR_RANGE
+    assert ox.spectral_axis_names(0) == ()
+    assert ox.spectral_axis_names(1) == ("wavelength",)
+    assert ox.spectral_axis_names(2) == ("band", "quadrature")
+    assert ox.spectral_axis_names(3) == ("wavelength_0", "wavelength_1", "wavelength_2")
+
+
+def test_response_nodes():
+    """Fails if interpolated amplitudes acquire the certificate of a node."""
+    grid = PixelGrid.focal(1, 0.25, Frame(500, 1, "circumscribed"))
+    record = replace(_bounded_record(1), wavelength_domain_nm=[500, 700])
+    response = ox.FocalResponse(
+        jnp.array([1j, -1j])[:, None, None],
+        jnp.array([1.0, 3.0])[:, None, None, None],
+        grid,
+        [1.0, 3.0],
+        wavelengths_nm=[500.0, 700.0],
+        wavelength_law=None,
+        remainder=record,
+        tolerance=1.0,
+    )
+    eps = jnp.array([0.5])
+    evaluate = eqx.filter_jit(ox.FocalResponse.field)
+    sample = eqx.filter_jit(ox.FocalResponse.at_wavelength)
+    field, word = evaluate(response, eps)
+    np.testing.assert_array_equal(field[:, 0, 0], [0.5 + 1j, 1.5 - 1j])
+    np.testing.assert_array_equal(word, [0, 0])
+    middle = sample(response, jnp.asarray(600.0))
+    np.testing.assert_array_equal(middle.input_energy, [2])
+    value, word = evaluate(middle, eps)
+    np.testing.assert_array_equal(value, [[[1]]])
+    assert not middle.exact_node and word[0] == ox.OUT_OF_LINEAR_RANGE
+    for wave, expected in ((500.0, 0), (600.0, ox.OUT_OF_LINEAR_RANGE), (700.0, 0)):
+        _, word = evaluate(response, eps, wavelength_nm=jnp.asarray(wave))
+        assert word[0] == expected
+    # A distant relabeling cannot certify the original single-node slice.
+    slice_ = replace(sample(response, jnp.asarray(500.0)), wavelengths_nm=[550.0])
+    assert evaluate(slice_, eps)[1][0] == ox.OUT_OF_LINEAR_RANGE
+    for bad in (
+        dict(input_energy=1.0),
+        dict(wavelengths_nm=None),
+        dict(wavelengths_nm=[500.0]),
+        dict(exact_node=[True]),
+    ):
+        with pytest.raises(ValueError):
+            replace(response, **bad)
+    with pytest.raises(ValueError, match="increase"):
+        replace(response, wavelengths_nm=[700, 500])
+
+
+def test_rescale_preserves_bound_meaning():
+    """Fails if the error bound ignores pitch, energy or stale probe data."""
+    grid = PixelGrid.focal(1, 0.25, Frame(500, 1, "circumscribed"))
+    record = replace(
+        _bounded_record(1),
+        path_gain=0.25,
+        probe_radii=jnp.ones((1, 1)),
+        probe_errors=jnp.ones((1, 1)),
+        suggested_radius=1.0,
+        exceedance_upper=0.1,
+    )
+    response = ox.FocalResponse(
+        jnp.ones((1, 1, 1)),
+        1j * jnp.ones((1, 1, 1, 1)),
+        grid,
+        [1.0],
+        wavelengths_nm=[500.0],
+        wavelength_law="opd",
+        remainder=record,
+        tolerance=1.0,
+    )
+    changed = response.rescaled(grid=PixelGrid.focal(1, 0.5, grid.frame))
+    assert changed.remainder.path_gain == 0.5
+    assert (
+        changed.remainder.probe_errors.size == changed.remainder.probe_radii.size == 0
+    )
+    assert (
+        changed.remainder.exceedance_upper == 1
+        and changed.remainder.suggested_radius == 0
+    )
+    assert changed.tolerance is None
+    dim = changed.rescaled(input_energy=[4.0])
+    assert dim.remainder.path_gain == record.path_gain
+    step = jnp.array([0.25])
+    for item in (response, changed, dim):
+        residual = abs(np.exp(0.25j) - complex(item.field(step)[0][0, 0, 0]))
+        normalized = residual * np.sqrt(
+            item.grid.pixel_area / float(item.input_energy[0])
+        )
+        assert (
+            0.99 * item.remainder.bound(step)
+            <= normalized
+            <= item.remainder.bound(step)
+        )
+    limits = np.finfo(record.path_gain.dtype)
+    high = replace(response, remainder=replace(record, path_gain=limits.max))
+    assert not high.rescaled(grid=changed.grid).remainder.bounded
+    low = replace(response, remainder=replace(record, path_gain=limits.tiny))
+    assert low.rescaled(input_energy=[4.0]).remainder.path_gain == limits.tiny
+    with pytest.raises(ValueError, match="remap"):
+        response.rescaled(grid=replace(grid, center_x=1))

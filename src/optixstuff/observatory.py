@@ -23,6 +23,7 @@ from optixstuff.detector import (
 from optixstuff.discrepancy import FieldDiscrepancy, PixelDiscrepancy
 from optixstuff.disperser import AbstractDisperser
 from optixstuff.exposure import Exposure, FramePlan, Pointing
+from optixstuff.grids import Image, Measure
 from optixstuff.instrument import Instrument, WarmEmission, train_throughput
 from optixstuff.optical_elements import AbstractOpticalElement, check_element_names
 from optixstuff.pupil import AbstractPupil, check_pupil_matches_frame
@@ -42,6 +43,7 @@ __all__ = [
     "Observatory",
     "SelectedInstrument",
     "Telescope",
+    "contract_node_images",
     "require_selected",
 ]
 
@@ -63,6 +65,39 @@ def require_selected(selected) -> None:
             "expected the view returned by Observatory.select(name), got "
             f"{type(selected).__name__}; pass observatory.select(name)"
         )
+
+
+def contract_node_images(
+    fractions: Image,
+    node_flux: ArrayLike,
+    node_gain: ArrayLike,
+    *,
+    flux_scale: ArrayLike,
+) -> Array:
+    """Sum source spectra and node gains against integral pixel fractions.
+
+    Args:
+        fractions: Unweighted integral image with axes (source, node, y, x).
+        node_flux: Photon flux densities per source and node, shape (S, Q).
+        node_gain: Electron rate per unit flux density, shape (Q,).
+        flux_scale: Scalar instrument calibration applied once after summation.
+
+    Returns:
+        Electron rate per pixel, shape (Y, X).
+    """
+    flux, gain = jnp.asarray(node_flux), jnp.asarray(node_gain)
+    if (
+        fractions.leading_axes != ("source", "node")
+        or fractions.measure != Measure.integral()
+    ):
+        raise ValueError("require integral fractions with (source, node) axes")
+    if (
+        flux.shape != fractions.data.shape[:2]
+        or gain.shape != flux.shape[1:]
+        or jnp.ndim(flux_scale)
+    ):
+        raise ValueError("require flux (S, Q), gain (Q,) and scalar flux_scale")
+    return flux_scale * jnp.einsum("sq,sqyx->yx", gain * flux, fractions.data)
 
 
 class Telescope(eqx.Module):
@@ -373,7 +408,7 @@ class SelectedInstrument(eqx.Module):
 
         The ``registration_mas`` of the detector, the one owner of the offset.
         The offset is in the detector frame: it does not turn with the roll.
-        Convert it once with ``grid.shift_to_pixels`` for the ``shift_pix``
+        Convert it once with ``grid.shift_to_pixels`` for the ``shift_xy_px``
         reads.
 
         Returns:
@@ -440,80 +475,6 @@ class SelectedInstrument(eqx.Module):
             if record.band == band:
                 return record
         raise ValueError(f"instrument {self.name!r} has no zero point for {band!r}")
-
-    def calibrated_electrons(
-        self,
-        node_images: Mapping[str, Array],
-        node_flux_density: Mapping[str, Array],
-        *,
-        band: Band,
-        thermal_electrons: Array | float | None = None,
-        conditions: Mapping[str, ArrayLike] | None = None,
-        status: ArrayLike = 0,
-    ) -> Rates:
-        """Apply the band calibration to the unweighted images of sky sources.
-
-        Args:
-            node_images: Fractions of entrance-pupil photons in each pixel at
-                each node, shape ``(Q, *spatial)``, keyed by sky component.
-            node_flux_density: Photon/s/m^2/nm at the nodes, shape (Q,), keyed
-                by the same components. Values may be signed.
-            band: Band whose zero point supplies the gains.
-            thermal_electrons: Optional electron/s per pixel, scalar or
-                broadcastable to the output shape. For a thermal-only image,
-                the spatial shape is the detector shape.
-            conditions: Exposure coordinates for installed pixel records.
-            status: Upstream field status word to merge with the detector-frame
-                status. Defaults to zero.
-
-        Returns:
-            Band-integrated electron/s in Rates with a leading band axis.
-
-        Raises:
-            ValueError: If calibration is missing, keys differ or are invalid,
-                component shapes are incompatible, or the detector frame
-                rejects the rates or conditions.
-        """
-        keys = node_images.keys() | node_flux_density.keys()
-        if "thermal" in keys:
-            raise ValueError("thermal emission is not calibrated by the zero point")
-        unknown = keys.difference(Rates.component_names())
-        if unknown:
-            raise ValueError(f"unknown sky components: {sorted(unknown)}")
-        if node_images.keys() != node_flux_density.keys():
-            raise ValueError(
-                "node_images and node_flux_density must have the same keys"
-            )
-        node_gain = self.zero_point(band).node_gain
-        components = {}
-        for name, image in node_images.items():
-            flux = node_flux_density[name]
-            if image.shape[:1] != node_gain.shape or flux.shape != node_gain.shape:
-                raise ValueError(
-                    f"{name} needs {node_gain.size} nodes in both image "
-                    "and flux density"
-                )
-            rate = self.flux_scale * jnp.tensordot(node_gain * flux, image, axes=1)
-            components[name] = rate[None, ...]
-        if thermal_electrons is not None and (
-            not components or jnp.ndim(thermal_electrons)
-        ):
-            shape = (
-                jnp.broadcast_shapes(*(value.shape for value in components.values()))
-                if components
-                else (1, *self.detector.shape)
-            )
-            thermal_electrons = jnp.broadcast_to(thermal_electrons, shape)
-        return self.detector_frame(
-            Rates(
-                (band,),
-                "electron",
-                thermal=thermal_electrons,
-                status=status,
-                **components,
-            ),
-            conditions=conditions,
-        )
 
     def detector_frame(
         self,

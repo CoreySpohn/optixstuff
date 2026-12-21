@@ -289,11 +289,11 @@ def make_linear_speckle(epoch_d=0.0, epoch=None):
     y, x = np.indices(grid.shape)
     return SinusoidalSpeckle(
         ox.FocalResponse(
-            (1 + 0.1 * x) + 1j * (0.4 - 0.2 * y),
-            np.stack([(0.3 + 0.2j) * (x + 1), (-0.2 + 0.4j) * (y + 1)]),
+            ((1 + 0.1 * x) + 1j * (0.4 - 0.2 * y))[None],
+            np.stack([(0.3 + 0.2j) * (x + 1), (-0.2 + 0.4j) * (y + 1)])[None],
             grid,
-            7.3,
-            500.0,
+            [7.3],
+            wavelengths_nm=[500.0],
             wavelength_law="opd",
         ),
         offset_nm=jnp.array([0.03, -0.02]),

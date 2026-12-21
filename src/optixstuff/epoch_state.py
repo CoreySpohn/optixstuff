@@ -22,7 +22,7 @@ from optixstuff.instrument import Instrument
 from optixstuff.observatory import Telescope
 from optixstuff.optical_elements import check_name
 from optixstuff.placement import Outline, Placement
-from optixstuff.surface import AbstractSurface
+from optixstuff.surface import AbstractSurface, surface_stamp
 
 __all__ = [
     "InstrumentEpoch",
@@ -165,6 +165,7 @@ def check_epoch_records(
     instrument: Instrument,
     outline: Outline,
     *,
+    optics=None,
     telescope_epochs=(),
     states=(),
     instrument_epochs=(),
@@ -175,6 +176,7 @@ def check_epoch_records(
         telescope: The telescope with the fixed baseline surface.
         instrument: The instrument configuration the records belong to.
         outline: The instrument's stop outline.
+        optics: Optional metric optics for verifying surface grids and weights.
         telescope_epochs: ``TelescopeEpoch`` records.
         states: ``InstrumentState`` records.
         instrument_epochs: ``InstrumentEpoch`` records.
@@ -194,3 +196,14 @@ def check_epoch_records(
     _check_unique(instrument_epochs, "instrument epoch")
     _check_states(instrument, outline, states)
     _check_epochs(instrument, instrument_epochs)
+    if optics is not None:
+        if optics.name != instrument.name or optics.outline.digest != outline.digest:
+            raise ValueError("optics must match the instrument and stop outline")
+        surfaces = [(epoch.name, epoch.surface) for epoch in telescope_epochs]
+        if telescope.surface is not None:
+            surfaces.append(("telescope", telescope.surface))
+        for name, surface in surfaces:
+            if surface_stamp(name, surface) != optics.ote_weight_digest:
+                raise ValueError(f"{name} has a different pupil weight")
+            if surface.grid != optics.pupil_grid:
+                raise ValueError(f"{name} has a different pupil grid")

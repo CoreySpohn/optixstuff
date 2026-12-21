@@ -6,6 +6,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import pytest
+from hwoutils.provenance import StampMismatchError, stamp_tree, stamp_value
 
 import optixstuff as ox
 from optixstuff.grids import Image, Measure, PixelGrid
@@ -30,7 +31,9 @@ class ToyOptics(ox.AbstractObservationOptics):
     name: str = "toy"
     outline: ox.Outline = eqx.field(default_factory=_outline)
     parity: int = eqx.field(static=True, default=1)
-    pupil_xy_m: jax.Array = eqx.field(default_factory=lambda: jnp.zeros((2, 3, 3)))
+    pupil_grid: PixelGrid = eqx.field(
+        static=True, default=PixelGrid.regular((3, 3), 1, "meter")
+    )
     path: str = ""
     ote_weight_digest: str = "digest"
     n_si_coeffs: int = eqx.field(static=True, default=2)
@@ -110,7 +113,7 @@ def test_the_contract_declares_the_members_the_forward_reads():
         "name",
         "outline",
         "parity",
-        "pupil_xy_m",
+        "pupil_grid",
         "path",
     }
     assert abstract <= set(ox.AbstractObservationOptics.__annotations__)
@@ -125,7 +128,7 @@ def test_the_contract_declares_the_members_the_forward_reads():
         ({"ote_weight_digest": ""}, ValueError, "ote_weight_digest"),
         ({"n_si_coeffs": -1}, ValueError, "n_si_coeffs"),
         ({"n_si_drift_coeffs": -1}, ValueError, "n_si_drift_coeffs"),
-        ({"pupil_xy_m": jnp.zeros((3, 3, 3))}, ValueError, "pupil_xy_m"),
+        ({"pupil_grid": GRID}, ValueError, "pupil_grid"),
     ],
 )
 def test_construction_refuses_a_nonconforming_optics(change, error, text):
@@ -226,3 +229,57 @@ def test_a_stamped_surface_reads_through_the_contract():
         ox.surface_stamp("telescope", _Screen(meters, jnp.zeros((3, 3)), ""))
     with pytest.raises(TypeError, match="AbstractStampedOpdSurface"):
         ox.surface_stamp("telescope", ox.AbstractSurface())
+
+
+def test_pupil_grid_stamp_rejects_coordinate_digest():
+    """Fails if a legacy coordinate digest or a displaced grid passes calibration."""
+    optics = ToyOptics()
+    grid = optics.pupil_grid
+    xy = jnp.stack(grid.coordinates())
+    assert jnp.array_equal(optics.pupil_xy_m, xy)
+    old = stamp_tree(
+        (optics.path, xy, optics.ote_weight_digest), label="optics", coverage="full"
+    )
+    band = ox.Band(500, 500)
+    rule = ox.Quadrature.monochromatic(500)
+    point = ox.ZeroPoint.build(
+        band=band,
+        aperture=ox.ReferenceAperture(
+            kind="infinite",
+            radius_arcsec=None,
+            annulus_arcsec=None,
+            configuration=optics.name,
+        ),
+        nodes_nm=rule.nodes_nm[0],
+        weights_nm=rule.weights_nm[0],
+        response=[1.0],
+        reference_node_fractions=[1.0],
+        pixel_solid_angle_sr=1e-12,
+        electron_rate_per_jy_infinite=100.0,
+        path=optics.hardware_stamp,
+    )
+    ox.check_zero_point(point, rule, [1.0], optics.hardware_stamp)
+    moved = dataclasses.replace(
+        optics, pupil_grid=dataclasses.replace(grid, center_x=0)
+    )
+    for stamp in (old, moved.hardware_stamp):
+        stale = dataclasses.replace(
+            point,
+            built_at=tuple(
+                (label, stamp_value(stamp) if label == "path" else value)
+                for label, value in point.built_at
+            ),
+        )
+        with pytest.raises(StampMismatchError, match="path"):
+            ox.check_zero_point(stale, rule, [1.0], optics.hardware_stamp)
+    surface = _Screen(grid, jnp.zeros(grid.shape), optics.ote_weight_digest)
+    telescope = ox.Telescope(
+        ox.SimplePupil(circumscribed_diameter_m=4, collecting_area_m2=10),
+        surface=surface,
+    )
+    instrument = ox.Instrument(
+        optics.name, detector=ox.IdealDetector(pixel_scale_arcsec=1, shape=GRID.shape)
+    )
+    ox.check_epoch_records(telescope, instrument, optics.outline, optics=optics)
+    with pytest.raises(ValueError, match="pupil grid"):
+        ox.check_epoch_records(telescope, instrument, optics.outline, optics=moved)

@@ -2,14 +2,14 @@
 
 from collections.abc import Callable, Sequence
 from math import sqrt
-from typing import Literal
+from typing import Literal, final
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from hwoutils.leaves import as_float_leaf, as_leaf, is_traced, require_range
 from hwoutils.numerics import roundoff
-from jax.scipy.special import gammaincc
 from jax.typing import ArrayLike
 from jaxtyping import Array
 from scipy.stats import beta
@@ -53,6 +53,17 @@ def l2_norm(values: ArrayLike, axis: int | tuple[int, ...] | None = None) -> Arr
     return jnp.ldexp(_sqrt_at_zero(squared), jnp.squeeze(exponent, axis=axis))
 
 
+def _command(eps, modes):
+    """Require real floating command vectors before any promotion."""
+    eps = jnp.asarray(eps)
+    if not jnp.issubdtype(eps.dtype, jnp.floating):
+        raise TypeError("commands must have real floating dtype")
+    if eps.shape[-1:] != (modes,):
+        raise ValueError(f"commands must have trailing shape ({modes},)")
+    return eps
+
+
+@final
 class LinearRemainder(eqx.Module):
     """Worst-direction field-error bound and optional probe measurements.
 
@@ -74,6 +85,7 @@ class LinearRemainder(eqx.Module):
         probe_status: Int32 diagnostic word, keyword-only. A nonfinite probe or
             held-out error sets NONFINITE. The analytic bound is evaluated
             separately.
+        is_exact: Explicit certification that the path is affine.
 
     Before measurement, both probe arrays have shape (0, 0), with a suggested
     radius of zero and an exceedance upper bound of one.
@@ -93,10 +105,29 @@ class LinearRemainder(eqx.Module):
     exceedance_upper: Array = eqx.field(converter=as_float_leaf)
     probe_status: Array = eqx.field(default=0, converter=jnp.int32, kw_only=True)
 
+    is_exact: bool = eqx.field(static=True, kw_only=True, default=False)
+
     @property
     def exact(self) -> bool:
-        """Whether a bounded affine command law has zero remainder."""
-        return self.bounded and self.command_law == "affine"
+        """Whether the builder certified an exact affine field path."""
+        return self.is_exact
+
+    def __check_init__(self):
+        """Validate the command metric and the certified wavelength interval."""
+        if self.command_law not in ("affine", "exponential"):
+            raise ValueError("unknown command_law")
+        if self.is_exact and self.command_law != "affine":
+            raise ValueError("only an affine command path can be exact")
+        if self.scale.ndim != 1 or self.wavelength_domain_nm.shape != (2,):
+            raise ValueError("require scale (M,) and wavelength_domain_nm (low, high)")
+        require_range("scale", self.scale, 0, open_low=True)
+        require_range(
+            "wavelength_domain_nm", self.wavelength_domain_nm, 0, open_low=True
+        )
+        if not is_traced(self.wavelength_domain_nm):
+            low, high = np.asarray(self.wavelength_domain_nm)
+            if low > high:
+                raise ValueError("reversed wavelength domain")
 
     def norm(self, eps: ArrayLike) -> Array:
         """Return the Euclidean norm in scaled command coordinates.
@@ -107,7 +138,7 @@ class LinearRemainder(eqx.Module):
         Returns:
             The scaled norm for each proposal.
         """
-        return l2_norm(eps / self.scale, axis=-1)
+        return l2_norm(_command(eps, self.scale.size) / self.scale, axis=-1)
 
     def bound(self, eps: ArrayLike) -> Array:
         """Bound the relative field error in the worst direction.
@@ -119,17 +150,20 @@ class LinearRemainder(eqx.Module):
             The bound per proposal, zero for exact laws and infinity for
             unbounded laws.
         """
+        eps = _command(eps, self.scale.size)
+        finite = jnp.all(jnp.isfinite(eps), axis=-1)
         if self.exact or not self.bounded:
             fill = 0 if self.exact else jnp.inf
-            return jnp.full(jnp.shape(eps)[:-1], fill, dtype=self.scale.dtype)
+            return jnp.where(finite, jnp.asarray(fill, self.scale.dtype), jnp.inf)
 
-        max_z = self.row_gain * self.norm(eps)
+        max_z = self.row_gain * self.norm(jnp.where(finite[..., None], eps, 0))
         if self.pure_phase:
             bound = (jnp.sqrt(self.path_gain / 2) * max_z) ** 2
         else:
             bound = (self.path_gain / 2) * max_z**2 * jnp.exp(max_z)
         zero_gain = (self.path_gain == 0) | (self.row_gain == 0)
-        return jnp.where(zero_gain, 0, jnp.where(jnp.isnan(bound), jnp.inf, bound))
+        bound = jnp.where(zero_gain, 0, bound)
+        return jnp.where(finite & ~jnp.isnan(bound), bound, jnp.inf)
 
     def status(self, eps: ArrayLike, tolerance: ArrayLike) -> Array:
         """Return the linear-range status bit for each command proposal.
@@ -143,52 +177,19 @@ class LinearRemainder(eqx.Module):
             finite, the tolerance is NaN, or a bounded law has a NaN path gain;
             else NO_LINEAR_BOUND where the law is neither exact nor bounded,
             and OUT_OF_LINEAR_RANGE where its bound exceeds the tolerance or
-            overflows. An infinite tolerance accepts any finite bound.
+            overflows. Tolerances must be finite and nonnegative.
         """
-        finite = jnp.all(jnp.isfinite(jnp.asarray(eps)), axis=-1)
-        finite = finite & ~jnp.isnan(jnp.asarray(tolerance))
-        if self.exact or not self.bounded:
-            word = 0 if self.exact else NO_LINEAR_BOUND
-            in_range = jnp.full(jnp.shape(eps)[:-1], word, dtype=jnp.int32)
-        else:
-            finite = finite & ~jnp.isnan(self.path_gain)
-            bound = self.bound(eps)
-            in_range = jnp.where(
-                jnp.isfinite(bound) & (bound <= tolerance),
-                jnp.int32(0),
-                jnp.int32(OUT_OF_LINEAR_RANGE),
-            )
-        return jnp.where(finite, in_range, jnp.int32(NONFINITE))
-
-    def out_of_range_probability(
-        self, root_row_gain: ArrayLike, n_latent: ArrayLike, tolerance: ArrayLike
-    ) -> Array:
-        """Upper-bound the out-of-range probability for Gaussian commands.
-
-        Args:
-            root_row_gain: Maximum row norm of the factored basis after
-                applying the covariance root to its mode axis.
-            n_latent: Number of independent standard normal coordinates.
-            tolerance: Allowed relative field error.
-
-        Returns:
-            Chi-square survival probability for a bounded pure-phase law,
-            zero for an exact law, or one if the bound is unavailable.
-        """
-        if self.exact or not (self.bounded and self.pure_phase):
-            shape = jnp.broadcast_shapes(
-                jnp.shape(root_row_gain), jnp.shape(n_latent), jnp.shape(tolerance)
-            )
-            return jnp.full(shape, 0 if self.exact else 1, dtype=self.path_gain.dtype)
-
-        zero = (self.path_gain == 0) | (root_row_gain == 0) | (n_latent == 0)
-        path_root = jnp.sqrt(jnp.where(zero, 1, self.path_gain))
-        safe_row_gain = jnp.where(zero, 1, root_row_gain)
-        # Take the ratio before squaring so a tiny nonzero gain stays distinct.
-        root_threshold = jnp.sqrt(jnp.maximum(tolerance, 0)) / path_root / safe_row_gain
-        dof = jnp.where(zero, 1, n_latent).astype(root_threshold.dtype)
-        survival = gammaincc(dof / 2, root_threshold**2)
-        return jnp.where(zero, tolerance < 0, survival)
+        eps = _command(eps, self.scale.size)
+        tolerance = jnp.asarray(tolerance)
+        finite = jnp.all(jnp.isfinite(eps), axis=-1) & jnp.isfinite(tolerance)
+        if self.bounded and not self.exact:
+            finite &= ~jnp.isnan(self.path_gain)
+        bound = self.bound(eps)
+        outside = OUT_OF_LINEAR_RANGE if self.bounded or self.exact else NO_LINEAR_BOUND
+        word = jnp.where(
+            jnp.isfinite(bound) & (bound <= tolerance), jnp.int32(0), jnp.int32(outside)
+        )
+        return jnp.where(finite, word, jnp.int32(NONFINITE))
 
     @staticmethod
     def intensity_error_bound(region_norm: ArrayLike, delta: ArrayLike) -> Array:
@@ -238,6 +239,7 @@ class LinearRemainder(eqx.Module):
         Raises:
             ValueError: If the reference field has zero norm on the host.
         """
+        eps = _command(eps, jnp.shape(basis)[0])
         magnitude = jnp.abs(field)
         peak = jnp.max(magnitude, initial=0)
         if not is_traced(peak) and peak == 0:
@@ -275,6 +277,7 @@ class LinearRemainder(eqx.Module):
         factor: ArrayLike = 1.0,
         wavelength_domain_nm: ArrayLike | Sequence[float],
         center: ArrayLike = 0,
+        exact: bool | None = None,
     ) -> "LinearRemainder":
         """Compute a field-error bound from a command basis.
 
@@ -289,6 +292,7 @@ class LinearRemainder(eqx.Module):
             factor: Real or complex multiplier broadcastable over the field grid.
             wavelength_domain_nm: Lower and upper wavelengths in nm.
             center: Integer digest words identifying the expansion center.
+            exact: Explicit affine proof, inferred for bounded affine bases if omitted.
 
         Returns:
             A record with the maximum scaled row norm and empty diagnostics.
@@ -301,6 +305,7 @@ class LinearRemainder(eqx.Module):
         row_gain = jnp.max(l2_norm(scaled_basis, axis=0))
         return cls(
             command_law=command_law,
+            is_exact=(bounded and command_law == "affine") if exact is None else exact,
             bounded=bounded,
             pure_phase=pure_phase,
             path_gain=jnp.asarray(path_gain, dtype=dtype),

@@ -347,11 +347,11 @@ def test_calibrated_electrons_passes_conditions(precision):
     """
     zero_point = _zero_point(precision)
     selected = _selected(_record(precision, domain=_domain()), zero_point=zero_point)
-    inside = selected.calibrated_electrons(
-        {}, {}, band=BANDS[0], thermal_electrons=4.0, conditions={AXIS: 0.0}
+    inside = selected.detector_frame(
+        ox.Rates(BANDS, "electron", thermal=4.0), conditions={AXIS: 0.0}
     )
-    outside = selected.calibrated_electrons(
-        {}, {}, band=BANDS[0], thermal_electrons=4.0, conditions={AXIS: 2.0}
+    outside = selected.detector_frame(
+        ox.Rates(BANDS, "electron", thermal=4.0), conditions={AXIS: 2.0}
     )
     _assert_ulps(inside.thermal, [[[4, 6, 3]]], precision, n=0)
     assert inside.status == 0

@@ -442,14 +442,27 @@ the noise terms the producer accounts for. When `variance` is `None`, the
 consumer supplies variance from its noise model. An integral electron image
 with omitted variance can retain integer detector counts. The exposure
 carries the roll and target offset. On an arcsecond grid, `target_px()` gives the
-commanded target position and `sky_to_pixel()` locates a sky coordinate
-relative to the target.
+commanded target position. Use `sky_mapping(parity)` for a measured event
+or `image.sky_mapping()` for a standalone oriented image. The mapping
+converts east and north in arcseconds to pixel (column, row) coordinates.
+A positive `shift_xy_px=(dx, dy)` moves content toward larger indices.
+This registration displacement is separate from the target pointing.
+
+`exposure.layout` describes compatible trial shapes. A concrete
+`exposure.acquisition_key()` also identifies time and roll modulo a turn.
+The data key includes the cutout origin. Compare plans with `plan.matches`
+to require exact values across numeric widths. For one image per band,
+call `sampling.check_event(exposure, exact_bands=True)`. The default also
+accepts a contiguous tiling for dispersed measurements.
 
 Stack distinct exposures along `"event"`. Each event can have its own
 pointing, time and mask, with a shared grid and band layout. Repeat draws
 of the same exposure stack along `"draw"`, the outermost axis. Use `take`
 to select an event before transforming sky coordinates, and keep filenames
 and other per-row labels in an aligned `HostRecords` table.
+For separately bound observations, use `stack_observations(items, axis="event")`
+before stacking draws. Draws share the plan, pedestal and valid mask.
+Rebind older stacks that lack a detector stamp.
 
 ```python
 import jax.numpy as jnp
@@ -490,7 +503,8 @@ files.require_aligned(events)
 selected = events.take(1)
 assert files.row(1)["file"] == "second.fits"
 assert not selected.valid[0, 0, 0]
-assert selected.sky_to_pixel(0.0, 0.125, -1) == (1.0, 2.0)
+assert selected.sky_mapping(-1).sky_to_pixel(0.0, 0.125) == (1.0, 2.0)
+assert selected.plane(quantity="electrons").data.shape == (3, 3)
 ```
 
 ### Measures and conservative integration

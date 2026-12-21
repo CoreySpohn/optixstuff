@@ -142,13 +142,19 @@ converts scene days.
 
 ### Linear speckle fields
 
-Subclass `LinearSpeckleField` and implement `coefficients(*, elapsed_s)`; it
-never reads the static host `epoch_d`. Construct a `FocalResponse` with the
-complex nominal amplitude density `e_nom`, sensitivity density `G`, native
-`lod` grid, unocculted input energy and reference wavelength. The shared law
-uses `response.per_pixel()` and returns the excess
-`[2 Re(conj(e_nom) G eps) + |G eps|^2] / input_energy`, with `G` scaled by
-`reference_wavelength_nm / wavelength_nm`.
+Subclass `LinearSpeckleField` and implement `coefficients(*, elapsed_s)`.
+Build its `FocalResponse` on a native `lod` grid with amplitude densities
+`e_nom[L, Y, X]`, sensitivities `G[L, M, Y, X]`, and one `input_energy` and
+`wavelengths_nm` entry per plane. Keep the plane axis for one wavelength.
+For `wavelength_law="opd"`, sensitivity scales by the ratio of the reference
+wavelength to the query wavelength. Use `"amplitude"` for constant
+sensitivity and `None` for a table.
+
+`response.increment(eps)` predicts the change in amplitude density.
+`response.field(eps)` returns the total field and a status per plane.
+Both take real floating commands. The excess stellar flux fraction uses
+`[2 Re(conj(e_nom) G eps) + |G eps|^2] / input_energy` with amplitudes
+converted to per-pixel units.
 
 `realize(wavelength_nm=..., elapsed_s=...)` returns a `SpeckleRealization`: an
 `Image` on the field's own grid, with `Measure.integral()`,

@@ -66,13 +66,22 @@ from optixstuff.epoch_state import (
     TelescopeEpoch,
     check_epoch_records,
 )
-from optixstuff.exposure import Exposure, FramePlan, Pointing, RampPlan, frames_for_time
+from optixstuff.exposure import (
+    Exposure,
+    ExposureLayout,
+    FramePlan,
+    Pointing,
+    RampPlan,
+    frames_for_time,
+)
 from optixstuff.grids import (
     PLANE_QUANTITIES,
     GridRelation,
     Image,
     Measure,
     PixelGrid,
+    SkyMapping,
+    SkyOrientation,
     can_reconstruct,
     plane_power,
     plane_unit,
@@ -96,6 +105,7 @@ from optixstuff.observatory import (
     Observatory,
     SelectedInstrument,
     Telescope,
+    contract_node_images,
     require_selected,
 )
 from optixstuff.optical_elements import (
@@ -141,6 +151,7 @@ from optixstuff.speckle import (
     FocalResponse,
     LinearSpeckleField,
     SpeckleRealization,
+    spectral_axis_names,
 )
 from optixstuff.spectral import (
     Band,
@@ -215,6 +226,7 @@ __all__ = [  # noqa: RUF022
     "EstimandResult",
     "Arc",
     "Exposure",
+    "ExposureLayout",
     "ExposureData",
     "ExposureTime",
     "FieldDiscrepancy",
@@ -248,6 +260,8 @@ __all__ = [  # noqa: RUF022
     "PerformanceCurves",
     "PixelDiscrepancy",
     "PixelGrid",
+    "SkyMapping",
+    "SkyOrientation",
     "Placement",
     "can_reconstruct",
     "plane_power",
@@ -271,9 +285,11 @@ __all__ = [  # noqa: RUF022
     "Segment",
     "SegmentedPupil",
     "SelectedInstrument",
+    "contract_node_images",
     "SimplePupil",
     "SourcePSFs",
     "SpeckleRealization",
+    "spectral_axis_names",
     "SpectralRow",
     "SpectralSampling",
     "Telescope",

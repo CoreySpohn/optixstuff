@@ -4,6 +4,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.angles import wrapped_difference_deg
 from hwoutils.conversions import mas_to_arcsec
 from hwoutils.epoch import Epoch
 from hwoutils.leaves import (
@@ -11,6 +12,7 @@ from hwoutils.leaves import (
     as_leaf,
     is_concrete,
     is_traced,
+    optional,
     require_range,
 )
 from hwoutils.precision import PrecisionError, require_float64
@@ -50,7 +52,55 @@ def _timing_arraylike(value):
     return value
 
 
-class FramePlan(eqx.Module):
+class _Plan(eqx.Module):
+    """Compare physical integration settings at binding and during a fit."""
+
+    def matches(self, other) -> bool | jax.Array:
+        """Compare structure, shapes and exact values independent of leaf width.
+
+        Args:
+            other: Candidate plan, including its static group count.
+
+        Returns:
+            A host bool or a traced scalar predicate.
+        """
+        left, structure = jax.tree.flatten(self)
+        right, candidate = jax.tree.flatten(other)
+        if structure != candidate:
+            return False
+        concrete = is_concrete(self, other)
+        result = True
+        for a, b in zip(left, right, strict=True):
+            if a.shape != b.shape:
+                return False
+            if concrete:
+                # Python numbers compare integer counts to floats without rounding.
+                result &= np.asarray(a).tolist() == np.asarray(b).tolist()
+                continue
+            if a.dtype.kind == "f" and b.dtype.kind != "f":
+                a, b = b, a
+            if a.dtype.kind in "iu" and b.dtype.kind == "f":
+                # A rounded large integer must round-trip, even at saturation.
+                result &= jnp.all(
+                    (b < 2.0 ** (a.dtype.itemsize * 8 - (a.dtype.kind == "i")))
+                    & (a == b.astype(a.dtype))
+                    & (a.astype(b.dtype) == b)
+                )
+            else:
+                dtype = jnp.promote_types(a.dtype, b.dtype)
+                if dtype.kind == "f" and a.dtype.kind in "iu":
+                    result &= jnp.all(
+                        (a >= 0)
+                        & (b >= 0)
+                        & (a == b.astype(a.dtype))
+                        & (a.astype(b.dtype) == b)
+                    )
+                else:
+                    result &= jnp.all(a.astype(dtype) == b.astype(dtype))
+        return result
+
+
+class FramePlan(_Plan):
     """Whole-frame integration plan with array-valued times and counts.
 
     ``frame_time_s`` is finite and strictly positive. ``n_frames`` is a
@@ -187,7 +237,7 @@ class FramePlan(eqx.Module):
         )
 
 
-class RampPlan(eqx.Module):
+class RampPlan(_Plan):
     """Equally spaced nondestructive reads with a fixed group count.
 
     Attributes:
@@ -283,13 +333,18 @@ class Pointing(eqx.Module):
     roll_deg: jax.Array = eqx.field(converter=as_float_leaf)
     offset_mas: jax.Array | None = eqx.field(
         default=None,
-        converter=lambda offset: None if offset is None else as_float_leaf(offset),
+        converter=optional(as_float_leaf),
     )
 
     def __check_init__(self):
         """Require a single detector offset pair."""
         if self.offset_mas is not None and self.offset_mas.shape != (2,):
             raise ValueError("offset_mas must have shape (2,)")
+
+    @property
+    def offset_xy_arcsec(self) -> jax.Array | None:
+        """Detector displacement of the target in arcseconds, or None on axis."""
+        return None if self.offset_mas is None else mas_to_arcsec(self.offset_mas)
 
     def detector_offsets_arcsec(self, east_arcsec, north_arcsec, parity):
         """Map target-relative sky coordinates to optical-axis-relative offsets.
@@ -305,13 +360,31 @@ class Pointing(eqx.Module):
         Raises:
             ValueError: An invalid parity or non-finite concrete roll was supplied.
         """
-        x, y = SkyOrientation(self.roll_deg, parity).sky_to_detector(
-            east_arcsec, north_arcsec
+        return SkyOrientation(self.roll_deg, parity).sky_to_detector(
+            east_arcsec, north_arcsec, offset_xy=self.offset_xy_arcsec
         )
-        if self.offset_mas is not None:
-            dx, dy = mas_to_arcsec(self.offset_mas)
-            return x + dx, y + dy
-        return x, y
+
+
+class ExposureLayout(eqx.Module):
+    """Static metadata and leaf shapes shared by a batch of exposures.
+
+    Attributes:
+        instrument: Configuration name.
+        epoch: Reference instant for the collection times.
+        bands: Ordered commanded bands.
+        plan_type: Integration plan class, if present.
+        n_groups: Number of ramp reads, if applicable.
+        has_offset_mas: Whether the pointing includes a target displacement.
+        leaf_shapes: Shapes in exposure tree order, independent of dtype.
+    """
+
+    instrument: str = eqx.field(static=True)
+    epoch: Epoch = eqx.field(static=True)
+    bands: tuple[Band, ...] = eqx.field(static=True)
+    plan_type: type | None = eqx.field(static=True)
+    n_groups: int | None = eqx.field(static=True)
+    has_offset_mas: bool = eqx.field(static=True)
+    leaf_shapes: tuple[tuple[int, ...], ...] = eqx.field(static=True)
 
 
 class Exposure(eqx.Module):
@@ -366,7 +439,17 @@ class Exposure(eqx.Module):
         bands,
         pedestal_e_per_s=0.0,
     ):
-        """Store the event with one pedestal value per start time."""
+        """Store the event with one pedestal value per start time.
+
+        Args:
+            time_d: Start day relative to epoch.
+            pointing: Detector roll and optional target offset.
+            plan: Integration settings for the commanded bands.
+            epoch: Reference instant.
+            instrument: Configuration name.
+            bands: Ordered commanded bands.
+            pedestal_e_per_s: Signed electronic rate per pixel.
+        """
         self.time_d = as_float_leaf(time_d)
         self.pointing = pointing
         self.plan = plan
@@ -403,6 +486,36 @@ class Exposure(eqx.Module):
                         f"plan has shape {leaf.shape} but the event has "
                         f"{len(self.bands)} bands"
                     )
+
+    @property
+    def layout(self) -> ExposureLayout:
+        """Static layout independent of trial values and numeric precision."""
+        return ExposureLayout(
+            self.instrument,
+            self.epoch,
+            self.bands,
+            None if self.plan is None else type(self.plan),
+            getattr(self.plan, "n_groups", None),
+            self.pointing.offset_mas is not None,
+            tuple(leaf.shape for leaf in jax.tree.leaves(self)),
+        )
+
+    def acquisition_key(self) -> tuple:
+        """Identify one recorded event by configuration, start day and roll.
+
+        Returns:
+            A hashable host key with exact roll modulo one turn.
+
+        Raises:
+            ValueError: For batched, traced or nonfinite time or roll.
+        """
+        time, roll = self.time_d, self.pointing.roll_deg
+        if time.ndim or roll.ndim or not is_concrete(time, roll):
+            raise ValueError("an acquisition key requires one concrete event")
+        if not np.isfinite(float(time)) or not np.isfinite(float(roll)):
+            raise ValueError("an acquisition key requires finite time and roll")
+        angle = float(wrapped_difference_deg(float(roll), 0.0))
+        return self.instrument, self.epoch, self.bands, float(time), angle
 
     def on_epoch(self, epoch: Epoch) -> "Exposure":
         """State the same instant on another day zero.

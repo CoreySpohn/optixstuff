@@ -880,7 +880,7 @@ def check_stacked_likelihood(detector, observations, rates, *, maxulp=4) -> None
         len({obs.built_at for obs in observations}) == len(observations),
         "independently bound observations must have distinct stamps",
     )
-    batch = stack_observations(observations)
+    batch = stack_observations(observations, axis="event")
     mapped = eqx.filter_jit(jax.vmap(lambda obs: detector.log_prob(obs, rates)))(batch)
     expected = [detector.log_prob(obs, rates) for obs in observations]
     np.testing.assert_array_max_ulp(mapped, expected, maxulp=maxulp)

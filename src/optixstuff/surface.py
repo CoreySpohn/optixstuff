@@ -26,7 +26,7 @@ class AbstractStampedOpdSurface(AbstractSurface):
 
     Attributes:
         grid: Pupil grid of the surface, in meters; its coordinates are the
-            ``pupil_xy_m`` of the optics that evaluate it. A field or a property.
+            coordinates of the optics pupil grid.
         weight_digest: Digest of the nominal pupil weight the surface basis was
             made on. A field or a property.
     """

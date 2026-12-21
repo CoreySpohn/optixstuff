@@ -72,6 +72,10 @@ class _ChannelResponse(ox.FocalResponse):
 
     channel: str = eqx.field(static=True, kw_only=True)
 
+    def __init__(self, *, channel, **kwargs):
+        super().__init__(**kwargs)
+        self.channel = channel
+
 
 class _PositionalInformation(ox.AbstractInformation):
     """Adds a positional field, which a later base field could displace."""
@@ -129,8 +133,8 @@ def test_record_subclass_check():
     } | {
         "remainder": _record(jnp.ones(3), jnp.ones((2, 3)), jnp.ones(2)),
         "tolerance": 0.1,
-        "wavelength_nodes_nm": jnp.array([500.0]),
-        "sampled_wavelength_nm": jnp.nan,
+        "source_nodes_nm": jnp.array([500.0]),
+        "exact_node": False,
     }
     check_record_subclass(
         _ChannelResponse(**response_fields, channel="a"), ox.FocalResponse

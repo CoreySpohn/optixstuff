@@ -10,7 +10,14 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import is_concrete
 from hwoutils.precision import require_float64
-from hwoutils.provenance import Stamps, build_stamps, check_stamps, stamp_tree
+from hwoutils.provenance import (
+    StampMismatchError,
+    Stamps,
+    build_stamps,
+    check_stamps,
+    merge_stamps,
+    stamp_tree,
+)
 from jaxtyping import Array
 
 from optixstuff.data import ELECTRON_COUNT_QUANTITIES
@@ -25,8 +32,8 @@ class Observation(eqx.Module):
     """One exposure in the detector observable, with sanitized invalid pixels.
 
     Attributes:
-        observed: Float64 band image, shape (W, ny, nx).
-        valid: Boolean usability mask with the same shape.
+        observed: Float64 band image, shape (..., B, Y, X).
+        valid: Boolean usability mask shared across draws.
         variance: Delivered variance in the squared observable unit, if used.
         plan: Frame or ramp integration plan.
         observable: Static name of the stored quantity.
@@ -35,7 +42,9 @@ class Observation(eqx.Module):
         bands: Static commanded bands, in the order of the rate band axis.
         pedestal: Bound electronic pedestal of a count law, in the observable
             unit and the shape of ``observed``, or None for no pedestal. Data,
-            never a fit leaf: ``observed`` holds the lattice values without it.
+            shared across draws. The observations hold the lattice values.
+        leading_axes: Ordered draw and event axes, if present, followed by band.
+        child_stamps: Ordered individual binding stamps for conversion checks.
     """
 
     observed: Array
@@ -47,6 +56,19 @@ class Observation(eqx.Module):
     built_at: Stamps = eqx.field(static=True)
     bands: tuple = eqx.field(static=True)
     pedestal: Array | None = None
+
+    leading_axes: tuple[str, ...] = eqx.field(
+        static=True, default=("band",), kw_only=True
+    )
+    child_stamps: tuple[Stamps, ...] = eqx.field(static=True, default=(), kw_only=True)
+
+    def __check_init__(self):
+        """Reject persisted stacks that lost the binding detector."""
+        stamps = dict(self.built_at)
+        if "observations" in stamps and "detector_class" not in stamps:
+            raise StampMismatchError(
+                "stack lacks detector_class, rebuild the observation"
+            )
 
     def check_zero_point(self, zero_point: ZeroPoint) -> tuple[str, ...]:
         """Check that a zero point is the one this exposure was converted with.
@@ -60,9 +82,8 @@ class Observation(eqx.Module):
 
         Returns:
             Stamp labels that could not be verified, such as every label when
-            the exposure was bound without a conversion or when it is a stack
-            from ``stack_observations``, which keeps the exposures' stamps
-            nested: check each exposure before stacking.
+            the exposure was bound without a conversion. A stack checks each
+            recorded conversion.
 
         Raises:
             StampMismatchError: If a recorded fact differs from the zero point's.
@@ -71,49 +92,106 @@ class Observation(eqx.Module):
         if zero_point.data_unit is None:
             raise ValueError("zero point has no data calibration")
         current = build_stamps(**_zero_point_facts(zero_point))
-        return check_stamps(
-            self.built_at, current, what="observation zero point", labels=dict(current)
-        )
+        unknown = set()
+        for stamps in self.child_stamps or (self.built_at,):
+            unknown.update(
+                check_stamps(
+                    stamps, current, what="observation zero point", labels=dict(current)
+                )
+            )
+        return tuple(sorted(unknown))
 
 
-def stack_observations(observations: Sequence[Observation]) -> Observation:
-    """Stack separately bound exposures for a mapped likelihood.
-
-    The resulting static stamps store the ordered provenance of all exposures.
-    Each slice has the shape of an individual observation under vmap.
+def stack_observations(
+    observations: Sequence[Observation], *, axis: Literal["draw", "event"]
+) -> Observation:
+    """Stack concrete bound data with draw and event axes before band.
 
     Args:
-        observations: Nonempty sequence with aligned array and plan layouts.
+        observations: Compatible bindings. Draws share an exposure, mask,
+            plan, pedestal and conversion. Events can have different values.
+        axis: Stack events first, then repeated draws of the same events.
 
     Returns:
-        Observation PyTree with a leading exposure axis on each array leaf.
-
-    Raises:
-        ValueError: If the sequence is empty or layouts differ.
+        Bound data with ordered child provenance and a common detector stamp.
     """
     if not observations:
         raise ValueError("observations must be nonempty")
-    detector_class = dict(observations[0].built_at).get("detector_class")
-    if any(
-        dict(item.built_at).get("detector_class") != detector_class
-        for item in observations[1:]
+    first = observations[0]
+    if (
+        axis not in ("draw", "event")
+        or axis in first.leading_axes
+        or (axis == "event" and "draw" in first.leading_axes)
     ):
-        raise ValueError("observations must be bound to the same detector class")
-    stamps = build_stamps(observations=tuple(item.built_at for item in observations))
-    aligned = [replace(item, built_at=stamps) for item in observations]
-    first = aligned[0]
-    structure = jax.tree.structure(first)
-    shapes = tuple(leaf.shape for leaf in jax.tree.leaves(first))
-    if first.observed.ndim != 3 or any(
-        jax.tree.structure(item) != structure
-        or tuple(leaf.shape for leaf in jax.tree.leaves(item)) != shapes
-        for item in aligned[1:]
+        raise ValueError("stack event before draw, once per axis")
+    if not is_concrete(observations):
+        raise ValueError("stacking requires concrete observations")
+    ordered = tuple(item.built_at for item in observations)
+    children = tuple(
+        stamp
+        for item in observations
+        for stamp in (item.child_stamps or (item.built_at,))
+    )
+    detector = dict(first.built_at).get("detector_class")
+    if detector is None or any(
+        dict(stamp).get("detector_class") != detector for stamp in children
     ):
-        raise ValueError(
-            "observations must have matching observable, variance source "
-            "and plan layout"
+        raise StampMismatchError(
+            "observations must be bound to the same detector class"
         )
-    return jax.tree.map(lambda *leaves: jnp.stack(leaves), *aligned)
+    if len({dict(stamp).get("data_layout") for stamp in children}) != 1:
+        raise ValueError("observations must have matching data layouts")
+    stamps = merge_stamps(
+        (("detector_class", detector),), build_stamps(observations=ordered)
+    )
+    aligned = [
+        replace(item, built_at=stamps, child_stamps=children) for item in observations
+    ]
+    structure = jax.tree.structure(aligned[0])
+    for item in aligned[1:]:
+        if jax.tree.structure(item) != structure or any(
+            a.shape != b.shape or a.dtype != b.dtype
+            for a, b in zip(jax.tree.leaves(first), jax.tree.leaves(item), strict=True)
+        ):
+            raise ValueError("observations must have matching layouts and leaf dtypes")
+    axes = (axis, *first.leading_axes)
+    if axis == "event":
+        stacked = jax.tree.map(lambda *values: jnp.stack(values), *aligned)
+        return replace(stacked, leading_axes=axes)
+
+    for item in observations[1:]:
+        pairs = zip(
+            first.child_stamps or (first.built_at,),
+            item.child_stamps or (item.built_at,),
+            strict=True,
+        )
+        for left, right in pairs:
+            a, b = dict(left), dict(right)
+            if "exposure" not in a or a["exposure"] != b.get("exposure"):
+                raise ValueError("draws require equal recorded exposures")
+            if any(
+                a.get(key) != b.get(key)
+                for key in (
+                    "zero_point_stamps",
+                    "zero_point_conversion",
+                    "zero_point_source",
+                )
+            ):
+                raise StampMismatchError("draws require the same zero point")
+        if not first.plan.matches(item.plan) or not np.array_equal(
+            first.pedestal, item.pedestal
+        ):
+            raise ValueError("draws require equal plans and pedestals")
+        if not np.array_equal(first.valid, item.valid):
+            raise ValueError("draws require equal valid masks")
+    return replace(
+        aligned[0],
+        leading_axes=axes,
+        observed=jnp.stack([item.observed for item in observations]),
+        variance=None
+        if first.variance is None
+        else jnp.stack([item.variance for item in observations]),
+    )
 
 
 def _observable_quantity(quantity):
@@ -212,13 +290,12 @@ def _bind(detector, data, plan, variance_source, zero_point, pedestal=None):
         or data.image.data.shape[1:] != detector.shape
     ):
         raise ValueError("image shape must be (band, ny, nx) on the detector")
+    if data.image.grid != detector.grid:
+        raise ValueError("image must be on the detector grid")
     bands = data.image.data.shape[0]
     _binding_plan(plan, bands)
     recorded = data.exposure.plan
-    if recorded is not None and (
-        jax.tree.structure(recorded) != jax.tree.structure(plan)
-        or not jax.tree.all(jax.tree.map(np.array_equal, recorded, plan))
-    ):
+    if recorded is not None and not recorded.matches(plan):
         raise ValueError("plan must match the exposure's recorded plan")
     quantity = _observable_quantity(data.image.quantity)
     observable = _observable_quantity(detector.observable)
@@ -228,6 +305,8 @@ def _bind(detector, data, plan, variance_source, zero_point, pedestal=None):
     observed = np.where(valid, np.asarray(data.image.data, dtype=np.float64), 0.0)
     facts = {
         "data": stamp_tree(data, label="data"),
+        "data_layout": stamp_tree(data, label="data", coverage="structure"),
+        "exposure": stamp_tree(data.exposure, label="exposure", coverage="full"),
         "detector_class": f"{type(detector).__module__}.{type(detector).__qualname__}",
     }
     if any(label == "variance_derived_from" for label, _ in data.built_at):

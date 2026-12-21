@@ -9,11 +9,13 @@ as an argument of the call and is never held here.
 from __future__ import annotations
 
 import abc
-from typing import Literal
+from typing import ClassVar, Literal
 
 import equinox as eqx
 import jax
+import jax.numpy as jnp
 import numpy as np
+from hwoutils.provenance import stamp_tree
 
 from optixstuff.epoch_state import InstrumentState
 from optixstuff.grids import Image, Measure, PixelGrid, require_band_limit
@@ -50,8 +52,8 @@ class AbstractObservationOptics(eqx.Module):
             of this instrument was made for.
         parity: Detector handedness, -1 or +1, applied to sky offsets. Checked
             at construction (invariant: a literal cannot be enforced by the type).
-        pupil_xy_m: Pupil coordinates in meters, shape ``(2, ...)``, at which the
-            telescope surfaces are evaluated.
+        pupil_grid: Metric sampling geometry of the telescope surfaces.
+        pupil_xy_m: Legacy coordinates for implementations awaiting migration.
         path: Reference optical path identifier of the zero point, or ``""``.
         ote_weight_digest: Digest of the nominal pupil weight the telescope
             surfaces are made on; the surfaces' ``weight_digest`` must equal it.
@@ -67,7 +69,8 @@ class AbstractObservationOptics(eqx.Module):
     name: eqx.AbstractVar[str]
     outline: eqx.AbstractVar[Outline]
     parity: eqx.AbstractVar[Literal[-1, 1]]
-    pupil_xy_m: eqx.AbstractVar[jax.Array]
+    pupil_grid: ClassVar[PixelGrid | None] = None
+    pupil_xy_m: ClassVar[jax.Array]
     path: eqx.AbstractVar[str]
     ote_weight_digest: eqx.AbstractVar[str]
     n_si_coeffs: eqx.AbstractVar[int]
@@ -86,7 +89,14 @@ class AbstractObservationOptics(eqx.Module):
         label = f"optics {self.name!r}"
         if self.parity not in (-1, 1):
             raise ValueError(f"{label}: parity must be -1 or +1, got {self.parity!r}")
-        if self.pupil_xy_m.ndim < 2 or self.pupil_xy_m.shape[0] != 2:
+        if self.pupil_grid is not None:
+            if self.pupil_grid.unit != "meter":
+                raise ValueError(f"{label}: pupil_grid must be in meters")
+            if "pupil_xy_m" in vars(self):
+                raise ValueError("supply only pupil_grid, not duplicate pupil_xy_m")
+        elif not hasattr(self, "pupil_xy_m"):
+            raise ValueError(f"{label}: a metric pupil_grid is required")
+        elif self.pupil_xy_m.ndim < 2 or self.pupil_xy_m.shape[0] != 2:
             raise ValueError(
                 f"{label}: pupil_xy_m must have shape (2, ...), got "
                 f"{self.pupil_xy_m.shape}"
@@ -101,6 +111,30 @@ class AbstractObservationOptics(eqx.Module):
                 or count < 0
             ):
                 raise ValueError(f"{label}: {member} must be a non-negative integer")
+
+    def __getattr__(self, name):
+        """Use pupil_grid.coordinates() in place of pupil_xy_m.
+
+        Args:
+            name: Legacy attribute name.
+
+        Returns:
+            Pupil coordinates in meters.
+        """
+        if name == "pupil_xy_m" and self.pupil_grid is not None:
+            return jnp.stack(self.pupil_grid.coordinates())
+        raise AttributeError(name)
+
+    @property
+    def hardware_stamp(self) -> str:
+        """Path stamp for ZeroPoint.build and check_zero_point on metric optics."""
+        if self.pupil_grid is None:
+            raise ValueError("rebuild optics with a metric pupil_grid before stamping")
+        return stamp_tree(
+            (self.path, self.pupil_grid, self.ote_weight_digest),
+            label="optics",
+            coverage="full",
+        )
 
     @abc.abstractmethod
     def response_at(self, nodes_nm: jax.Array) -> jax.Array:

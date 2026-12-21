@@ -1,5 +1,6 @@
 """Measured detector images, their exposures and aligned host records."""
 
+import dataclasses
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
@@ -8,13 +9,12 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.conversions import mas_to_arcsec
 from hwoutils.leaves import as_bulk_leaf, is_traced
 from hwoutils.precision import float_dtype, like
 from hwoutils.provenance import Stamps, build_stamps
 
 from optixstuff.exposure import Exposure
-from optixstuff.grids import PLANE_QUANTITIES, Image, SkyOrientation
+from optixstuff.grids import PLANE_QUANTITIES, Image, SkyMapping, SkyOrientation
 
 ELECTRON_COUNT_QUANTITIES = ("electron", "electrons")
 """Image quantity spellings that name electron counts."""
@@ -277,13 +277,80 @@ class ExposureData(eqx.Module):
         if self.image.grid.unit != "arcsec":
             raise ValueError("coordinate methods require image.grid.unit='arcsec'")
 
-    def _sky_grid(self) -> None:
-        """Require one pointing for the sky transform."""
+    def acquisition_key(self) -> tuple:
+        """Identify one cutout of a recorded acquisition.
+
+        Returns:
+            The exposure key followed by the (row, column) origin.
+        """
+        return (*self.exposure.acquisition_key(), self.origin_yx)
+
+    def plane(
+        self,
+        *,
+        band: int | None = None,
+        quantity: str,
+        leading_axes=None,
+        measure=None,
+        grid=None,
+    ) -> Image:
+        """Select a band while retaining the draw and event axes, if present.
+
+        Args:
+            band: Zero-based index, optional only for a single band.
+            quantity: Required image numerator unit.
+            leading_axes: Optional required axes after band selection.
+            measure: Optional required image measure.
+            grid: Optional required pixel geometry.
+
+        Returns:
+            Image on the recorded grid with the selected band axis removed.
+        """
+        if leading_axes is not None and self.image.leading_axes[:-1] != leading_axes:
+            raise ValueError(f"plane requires leading axes {leading_axes}")
+        if measure is not None and measure != self.image.measure:
+            raise ValueError("plane measure differs from required measure")
+        if grid is not None and grid != self.image.grid:
+            raise ValueError("plane grid differs from required grid")
+        if quantity != self.image.quantity:
+            raise ValueError(
+                f"expected quantity {quantity!r}, got {self.image.quantity!r}"
+            )
+        count = len(self.exposure.bands)
+        if band is None and count == 1:
+            band = 0
+        if (
+            isinstance(band, bool)
+            or not isinstance(band, (int, np.integer))
+            or not 0 <= band < count
+        ):
+            raise ValueError(f"select a band index in [0, {count})")
+        return replace(
+            self.image,
+            data=self.image.data[..., band, :, :],
+            leading_axes=self.image.leading_axes[:-1],
+        )
+
+    def sky_mapping(self, parity: int) -> SkyMapping:
+        """Bind the hardware parity and recorded pointing to one detector grid.
+
+        Args:
+            parity: Hardware handedness, -1 or +1.
+
+        Returns:
+            A mapping relative to the target of this event.
+        """
         if "event" in self.image.leading_axes:
             raise ValueError(
                 "use take(index, axis='event') before mapping sky coordinates"
             )
         self._arcsec_grid()
+        pointing = self.exposure.pointing
+        return SkyMapping(
+            self.image.grid,
+            SkyOrientation(pointing.roll_deg, parity),
+            pointing.offset_xy_arcsec,
+        )
 
     def target_px(self) -> jax.Array:
         """Locate the commanded target on the detector.
@@ -293,9 +360,8 @@ class ExposureData(eqx.Module):
         """
         self._arcsec_grid()
         grid = self.image.grid
-        offset = self.exposure.pointing.offset_mas
+        offset = self.exposure.pointing.offset_xy_arcsec
         if offset is not None:
-            offset = mas_to_arcsec(offset)
             return jnp.stack(
                 grid.unit_to_pixel(offset[..., 0], offset[..., 1]), axis=-1
             )
@@ -305,40 +371,17 @@ class ExposureData(eqx.Module):
     def sky_to_pixel(
         self, east_arcsec, north_arcsec, parity
     ) -> tuple[jax.Array, jax.Array]:
-        """Map target-relative sky coordinates to detector pixel centers.
+        """Use sky_mapping(parity).sky_to_pixel(east_arcsec, north_arcsec).
 
         Args:
-            east_arcsec: East of the target in arcseconds.
-            north_arcsec: North of the target in arcseconds.
-            parity: Detector handedness, -1 or +1, that the instrument declares.
+            east_arcsec: Eastward offset in arcseconds.
+            north_arcsec: Northward offset in arcseconds.
+            parity: Hardware handedness.
 
         Returns:
-            Pixel column and row coordinates.
+            Detector (column, row).
         """
-        self._sky_grid()
-        offsets = self.exposure.pointing.detector_offsets_arcsec(
-            east_arcsec, north_arcsec, parity
-        )
-        return self.image.grid.unit_to_pixel(*offsets)
-
-    def pixel_to_sky(self, x_px, y_px, parity) -> tuple[jax.Array, jax.Array]:
-        """Map detector pixel centers to target-relative sky coordinates.
-
-        Args:
-            x_px: Pixel column coordinate.
-            y_px: Pixel row coordinate.
-            parity: Detector handedness, -1 or +1, that the instrument declares.
-
-        Returns:
-            East and north of the target in arcseconds.
-        """
-        self._sky_grid()
-        x, y = self.image.grid.pixel_to_unit(x_px, y_px)
-        pointing = self.exposure.pointing
-        if pointing.offset_mas is not None:
-            dx, dy = mas_to_arcsec(pointing.offset_mas)
-            x, y = x - dx, y - dy
-        return SkyOrientation(pointing.roll_deg, parity).detector_to_sky(x, y)
+        return self.sky_mapping(parity).sky_to_pixel(east_arcsec, north_arcsec)
 
     def take(self, index: int, *, axis: str = "event") -> "ExposureData":
         """Select an event or draw and remove that axis from the image.
@@ -381,37 +424,17 @@ class ExposureData(eqx.Module):
         )
 
 
-def _require_same_exposure_layout(
-    first: Exposure, current: Exposure, item: int
-) -> None:
-    """Check exposure metadata and array layout without comparing leaf values."""
-    for field, left, right in (
-        ("bands", first.bands, current.bands),
-        ("instrument", first.instrument, current.instrument),
-        ("epoch", first.epoch, current.epoch),
-        ("plan presence", first.plan is None, current.plan is None),
-        (
-            "offset_mas presence",
-            first.pointing.offset_mas is None,
-            current.pointing.offset_mas is None,
-        ),
-    ):
-        if left != right:
-            raise ValueError(f"item {item}: exposure {field} differs")
-    left_leaves, left_structure = jax.tree.flatten(first)
-    right_leaves, right_structure = jax.tree.flatten(current)
-    if left_structure != right_structure:
-        raise ValueError(f"item {item}: exposure pytree structure differs")
-    for left, right in zip(left_leaves, right_leaves, strict=True):
-        if left.shape != right.shape:
-            raise ValueError(f"item {item}: exposure leaf shape differs")
-        if left.dtype != right.dtype:
-            raise ValueError(f"item {item}: exposure leaf dtype differs")
-
-
 def _require_homogeneous(first: ExposureData, current: ExposureData, item: int) -> None:
     """Check that two measurements have the same image and quality layout."""
-    for field in ("grid", "measure", "quantity", "reconstruction", "leading_axes"):
+    for field in (
+        "grid",
+        "measure",
+        "quantity",
+        "reconstruction",
+        "leading_axes",
+        "footprint",
+        "cutoff_cycles_per_sample",
+    ):
         if getattr(first.image, field) != getattr(current.image, field):
             raise ValueError(f"item {item}: image.{field} differs")
     for field in ("shape", "dtype"):
@@ -425,7 +448,28 @@ def _require_homogeneous(first: ExposureData, current: ExposureData, item: int) 
             raise ValueError(f"item {item}: {field} differs")
     if first.flags is not None and first.flags.dtype != current.flags.dtype:
         raise ValueError(f"item {item}: flags dtype differs")
-    _require_same_exposure_layout(first.exposure, current.exposure, item)
+    if first.variance is not None and first.variance.dtype != current.variance.dtype:
+        raise ValueError(f"item {item}: variance dtype differs")
+    left, right = first.exposure.layout, current.exposure.layout
+    if left != right:
+        name = next(
+            f.name
+            for f in dataclasses.fields(left)
+            if getattr(left, f.name) != getattr(right, f.name)
+        )
+        label = "leaf shape" if name == "leaf_shapes" else name
+        raise ValueError(f"item {item}: exposure {label} differs")
+    if jax.tree.structure(first.exposure) != jax.tree.structure(current.exposure):
+        raise ValueError(f"item {item}: exposure pytree structure differs")
+    if any(
+        a.dtype != b.dtype
+        for a, b in zip(
+            jax.tree.leaves(first.exposure),
+            jax.tree.leaves(current.exposure),
+            strict=True,
+        )
+    ):
+        raise ValueError(f"item {item}: exposure leaf dtype differs")
 
 
 def stack_exposure_data(
