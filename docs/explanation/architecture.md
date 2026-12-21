@@ -426,15 +426,17 @@ The detector sees one spectrum at a time. Its result has a band vector
 per trial in `electrons.values.planet` and one word per trial in
 `electrons.values.status`. Use `map` for subsequent scalar operations too.
 
-Axis keys are static identities. Put actual times in an `("epoch",)` leaf.
+Axis keys are static strings or integers. Boolean keys would alias 0 and 1,
+so they are rejected. Put actual times in an `("epoch",)` leaf.
 `select("epoch", (3, 8))` reorders the values and mask together.
-`zip` requires identical keys in identical order. For padded batches,
-pass a boolean `valid` array covering all trial axes. Check it separately
-from coverage and status. The map replaces padded floating inputs with
-ones and discrete inputs with zeros before evaluation, so the kernel
-must have a finite derivative there. The mapped outputs are zero on
+`zip` requires identical keys in identical order and intersects the masks.
+For padded batches, pass a boolean `valid` array covering all trial axes.
+Check it separately from coverage and status. Before evaluation, `map`
+replaces padded floating inputs with ones and discrete inputs with zeros.
+The kernel must have a finite derivative there. The mapped outputs are zero on
 padding. Use `sum("epoch")` on a mapped array to omit padding and keep
-the other axes.
+the other axes. An empty or fully padded slice has a zero sum and false
+validity. This holds even after the last trial axis has been removed.
 
 ## S/N and exposure time
 

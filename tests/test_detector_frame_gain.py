@@ -34,7 +34,7 @@ def _rates(precision, bands, *, scale=1, **kwargs):
 def test_default_frame(precision, nested):
     """A detector with no response records preserves every base output byte.
 
-    Fails if framing treats a trial axis as a band or passes a batch
+    Fails if framing swaps epochs, changes pixels or passes a batch
     of status words to the scalar constructor.
 
     Args:
@@ -42,12 +42,18 @@ def test_default_frame(precision, nested):
         nested: Whether rates include an independent variance record.
     """
     base = _selected(shape=SHAPE, head=ox.GaussianDetector)
-    rates = _rates(
-        precision,
-        BANDS,
-        status=OUT_OF_LINEAR_RANGE,
-        variance=_rates(precision, BANDS, status=HEAD_ACCURACY) if nested else None,
-    )
+
+    def at_scale(scale):
+        variance = (
+            _rates(precision, BANDS, scale=scale**2, status=HEAD_ACCURACY)
+            if nested
+            else None
+        )
+        return _rates(
+            precision, BANDS, scale=scale, status=OUT_OF_LINEAR_RANGE, variance=variance
+        )
+
+    rates = at_scale(1)
     expected = base.detector_frame(rates)
     view = base
     actual = view.detector_frame(rates)
@@ -63,9 +69,10 @@ def test_default_frame(precision, nested):
     ):
         assert output.dtype == original.dtype
     assert actual.status == rates.status
+    scales = jnp.arange(1, len(BANDS) + 1, dtype=precision)
     trials = ox.Trials(
-        jnp.arange(len(BANDS)), axes={"epoch": range(len(BANDS))}, layout=("epoch",)
-    ).map(lambda _: rates)
+        scales, axes={"epoch": range(len(BANDS))}, layout=("epoch",)
+    ).map(at_scale)
     with pytest.raises(ValueError, match=r"Trials\.map"):
         view.detector_frame(trials.values)
     framed = trials.map(view.detector_frame)
@@ -73,6 +80,13 @@ def test_default_frame(precision, nested):
         framed.values.status, jnp.full(trials.shape, rates.status)
     )
     assert framed.values.frame == "detector"
+    for i, scale in enumerate(scales):
+        for output, original in zip(
+            jax.tree.leaves(framed.values),
+            jax.tree.leaves(at_scale(scale)),
+            strict=True,
+        ):
+            np.testing.assert_array_equal(output[i], original, strict=True)
     for output, default, original in zip(
         jax.tree.leaves(actual),
         jax.tree.leaves(expected),

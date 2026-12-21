@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping, Sequence
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from hwoutils.leaves import as_leaf
+from hwoutils.leaves import as_bulk_leaf, as_leaf
 from jax.typing import ArrayLike
 from jaxtyping import Array, PyTree
 
@@ -91,18 +91,23 @@ class Trials(eqx.Module):
         """Bind arrays to a single ordered set of hypothesis identities.
 
         Args:
-            values: Array or tree of arrays.
+            values: Array or tree of arrays. Explicit floating and complex
+                dtypes are preserved when supported by the active precision.
             axes: Trial names and their unique integer or string keys.
+                Boolean keys are rejected.
             layout: Same tree as values, with one tuple of names per array.
             valid: Optional full boolean mask, without broadcasting.
         """
+
+        def convert(x):
+            if isinstance(x, Array):
+                # Typed random keys have no weak_type attribute.
+                return as_leaf(x) if getattr(x, "weak_type", False) else x
+            return as_bulk_leaf(x) if eqx.is_inexact_array(x) else as_leaf(x)
+
         self.axes = tuple(axes)
         self.ids = tuple(tuple(keys) for keys in axes.values())
-        # Leave device precision and typed keys intact under transformations.
-        self.values = jax.tree.map(
-            lambda x: x if isinstance(x, Array) and not x.weak_type else as_leaf(x),
-            values,
-        )
+        self.values = jax.tree.map(convert, values)
         self.valid = None if valid is None else jnp.asarray(valid)
         self._layout = tuple(jax.tree.structure(values).flatten_up_to(layout))
 
@@ -112,8 +117,12 @@ class Trials(eqx.Module):
             check_name(name, "trial axis")
             if name in _INTRINSIC:
                 raise ValueError(f"{name!r} is intrinsic to the value")
-            if not all(isinstance(key, (str, int)) for key in keys):
-                raise TypeError("trial identities must be strings or integers")
+            if any(
+                isinstance(key, bool) or not isinstance(key, (str, int)) for key in keys
+            ):
+                raise TypeError(
+                    "trial identities must be strings or non-boolean integers"
+                )
             if len(set(keys)) != len(keys):
                 raise ValueError(f"duplicate identities on {name!r}")
         if self.valid is not None and (
@@ -192,7 +201,8 @@ class Trials(eqx.Module):
             if valid is not None:
 
                 def safe(x, names):
-                    if not names:
+                    # With no axes left, () describes the reduced trial itself.
+                    if self.axes and not names:
                         return x
                     fill = (
                         jnp.ones_like(x)
@@ -285,7 +295,7 @@ class Trials(eqx.Module):
             axis: Trial axis to remove.
 
         Returns:
-            Array trials, invalid where the whole slice was padding.
+            Array trials, invalid where the slice was empty or entirely padded.
         """
         if not eqx.is_array(self.values) or self.layout != self.axes:
             raise ValueError("sum requires a fully mapped array result")
@@ -299,6 +309,8 @@ class Trials(eqx.Module):
             mask = self.valid.reshape(self.shape + tail)
             values = jnp.where(mask, values, jnp.zeros_like(values))
             valid = self.valid.any(axis=index)
+        elif self.shape[index] == 0:
+            valid = jnp.zeros(tuple(map(len, coords.values())), dtype=bool)
         return Trials(
             values.sum(axis=index), axes=coords, layout=tuple(coords), valid=valid
         )

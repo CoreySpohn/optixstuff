@@ -123,7 +123,15 @@ def test_padded_coordinates():
     np.testing.assert_array_equal(reordered.valid, valid[:, ::-1])
     np.testing.assert_array_equal(reordered.values, [[0, 4], [0, 0]])
     restored = reordered.select("epoch", (8, 3))
-    combined = batch.zip(restored).map(lambda pair: pair[0] + pair[1])
+    other = ox.Trials(
+        jnp.array([[4.0, 0.0], [9.0, 0.0]]),
+        axes=axes,
+        layout=tuple(axes),
+        valid=jnp.array([[True, False], [True, False]]),
+    )
+    np.testing.assert_array_equal(restored.zip(other).valid, valid)
+    combined = other.zip(restored).map(lambda pair: pair[0] + pair[1])
+    np.testing.assert_array_equal(combined.valid, valid)
     total = combined.sum("epoch")
     np.testing.assert_array_equal(total.values, [8, 0])
     np.testing.assert_array_equal(total.valid, [True, False])
@@ -134,6 +142,45 @@ def test_padded_coordinates():
     dx, dg = jax.jit(jax.grad(loss, argnums=(0, 1)))(x, gain)
     np.testing.assert_array_equal(dx, [[0.5, 0], [0, 0]])
     np.testing.assert_array_equal(dg, 2)
+
+    padded = ox.Trials(
+        jnp.array([4.0]),
+        axes={"epoch": (8,)},
+        layout=("epoch",),
+        valid=jnp.array([False]),
+    )
+
+    def after_sum(g):
+        return padded.sum("epoch").map(lambda x: jnp.sqrt(g * x)).values
+
+    derivative = jax.value_and_grad(after_sum)
+    for value, grad in (derivative(gain), jax.jit(derivative)(gain)):
+        assert value == 0
+        assert grad == 0
+
+
+def test_empty_selection():
+    """Fails if a sum without any contributors becomes a valid measurement."""
+    for mask in (None, jnp.array([True, True])):
+        trials = ox.Trials(
+            jnp.array([4.0, 5.0]), axes={"epoch": (7, 8)}, layout=("epoch",), valid=mask
+        )
+        total = trials.select("epoch", ()).sum("epoch")
+        assert total.valid is not None and not total.valid
+        assert total.map(lambda x: x + 3).values == 0
+
+
+def test_trial_keys():
+    """Fails if typed random keys change or fail conversion outside a trace."""
+    keys = jax.random.split(jax.random.key(0), 2)
+
+    def draw(keys):
+        trials = ox.Trials(keys, axes={"epoch": (7, 8)}, layout=("epoch",))
+        return trials.map(jax.random.normal).values
+
+    expected = jnp.stack([jax.random.normal(key) for key in keys])
+    for draws in (draw(keys), jax.jit(draw)(keys), eqx.filter_jit(draw)(keys)):
+        np.testing.assert_array_equal(draws, expected)
 
 
 @pytest.mark.float64_only(reason="finite differences at eps=1e-4 and mixed precision")
@@ -155,6 +202,28 @@ def test_trial_derivatives():
     assert_precision_closed(energy, x.astype(jnp.float32))
     precision_pair(energy, (x,), bound=0)
 
+    def decide(y):
+        status = jnp.where(y + 1 > y, 0, ox.NONFINITE)
+        rates = ox.Rates((ox.Band(400, 500),), "electron", status=status)
+        return (y + 1) - y, rates.status
+
+    def evaluate(values):
+        trials = ox.Trials(values, axes={"epoch": (7, 8)}, layout=("epoch",))
+        return trials.map(decide).values
+
+    # Adding one rounds back to these powers of two only in single precision.
+    host = np.array([2**24, 2**25], dtype=np.float32)
+    for delta, status in (
+        evaluate(host),
+        jax.jit(evaluate)(host),
+        eqx.filter_jit(evaluate)(host),
+    ):
+        np.testing.assert_array_equal(delta, np.zeros_like(host), strict=True)
+        np.testing.assert_array_equal(status, [ox.NONFINITE, ox.NONFINITE])
+    amplitudes = host.astype(np.complex64) * (1 + 1j)
+    trials = ox.Trials(amplitudes, axes={"epoch": (7, 8)}, layout=("epoch",))
+    np.testing.assert_array_equal(trials.values, amplitudes, strict=True)
+
 
 def test_layout_refusals():
     """Fails if a trial can steal intrinsic axes or infer singleton sharing."""
@@ -164,6 +233,11 @@ def test_layout_refusals():
         ox.Trials(x, axes={"node": (0,)}, layout=("node",))
     with pytest.raises(ValueError, match="duplicate"):
         ox.Trials(x, axes={"epoch": (1, 1)}, layout=())
+    with pytest.raises(TypeError, match="identities"):
+        ox.Trials(x, axes={"epoch": (True, False)}, layout=())
+    epochs = ox.Trials(x, axes={"epoch": (1, 0)}, layout=())
+    with pytest.raises(TypeError, match="identities"):
+        epochs.select("epoch", (True, False))
     with pytest.raises(ValueError, match="ordered subset"):
         ox.Trials(x, axes=axes, layout=("epoch", "planet"))
     with pytest.raises(ValueError, match="leading shape"):
