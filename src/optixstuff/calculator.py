@@ -115,6 +115,8 @@ def _statistics(rates, hardware, frame_time_s, post_processing, unverified):
     through the walls.
     """
     selected = isinstance(hardware, SelectedInstrument)
+    if selected:
+        hardware.require_imager()
     detector = hardware.detector if selected else hardware
     if not detector.aperture_reducible:
         raise ValueError(f"{type(detector).__name__} is not aperture_reducible")

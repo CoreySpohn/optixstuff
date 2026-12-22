@@ -913,6 +913,9 @@ def test_image_reads_list_a_disperser_only_when_the_configuration_has_one():
     )
     view = observatory.select("ifs")
     assert view.owner_path("disperser") in view.image_reads()
+    plain.require_imager()
+    with pytest.raises(NotImplementedError, match="disperser"):
+        eqx.filter_jit(lambda selected: selected.require_imager())(view)
 
 
 def test_owner_path_names_the_configuration_element_train():

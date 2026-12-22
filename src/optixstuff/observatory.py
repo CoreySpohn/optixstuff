@@ -396,6 +396,14 @@ class SelectedInstrument(eqx.Module):
         """The configuration's own train of attenuating elements."""
         return self.instrument.attenuating_elements
 
+    def require_imager(self) -> None:
+        """Reject an undispersed read of a spectrograph."""
+        if self.disperser is not None:
+            raise NotImplementedError(
+                "an imager cannot model an installed disperser; use a dispersed "
+                "render or select an instrument with disperser=None"
+            )
+
     def image_offset_arcsec(self):
         """Displacement of the image on the detector from the hardware, in arcsec.
 
