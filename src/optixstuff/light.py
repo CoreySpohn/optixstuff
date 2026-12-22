@@ -261,17 +261,16 @@ class BandRule(eqx.Module):
         """Refuse a rule that does not integrate over its own band."""
         if self.nodes_nm.ndim != 1 or self.nodes_nm.shape != self.weights_nm.shape:
             raise ValueError("nodes_nm and weights_nm must both have shape (Q,)")
-        if not is_concrete(self.nodes_nm, self.weights_nm):
-            return
-        nodes, weights = np.asarray(self.nodes_nm), np.asarray(self.weights_nm)
-        inside = within_band(nodes, self.band.low_nm, self.band.high_nm)
-        if not (np.all(inside) and np.all(np.diff(nodes) > 0)):
-            raise ValueError("the nodes must increase and lie inside the band")
-        if not (np.all(weights >= 0) and same(weights.sum(), self.band.width_nm)):
-            raise ValueError(
-                f"the weights must be nonnegative and sum to {self.band.width_nm} "
-                "nm, the width of the band; a throughput does not belong in them"
-            )
+        if is_concrete(self.nodes_nm, self.weights_nm):
+            nodes, weights = np.asarray(self.nodes_nm), np.asarray(self.weights_nm)
+            low, high, width = self.band.low_nm, self.band.high_nm, self.band.width_nm
+            if not np.all(within_band(nodes, low, high)) or np.any(np.diff(nodes) <= 0):
+                raise ValueError("the nodes must increase and lie inside the band")
+            if np.any(weights < 0) or not same(weights.sum(), width):
+                raise ValueError(
+                    f"the weights must be nonnegative and sum to {width} nm, the "
+                    "width of the band; a throughput does not belong in them"
+                )
 
     @classmethod
     def from_band(
