@@ -53,6 +53,37 @@ def l2_norm(values: ArrayLike, axis: int | tuple[int, ...] | None = None) -> Arr
     return jnp.ldexp(_sqrt_at_zero(squared), jnp.squeeze(exponent, axis=axis))
 
 
+@jax.jit
+def peak_row_norm(
+    basis: ArrayLike, factors: ArrayLike, scale: ArrayLike, light: ArrayLike
+) -> Array:
+    """Largest norm over the modes at one point of the grid that holds light.
+
+    Args:
+        basis: Command modes with shape ``(m, *grid)``.
+        factors: Real or complex factor of each mode, shape ``(m, ...)``. Its further
+            axes, such as wavelength, stand in front of those of the grid.
+        scale: Physical command scale for each of the m modes.
+        light: Field at the command, broadcastable to ``(..., *grid)``. Points where it
+            is zero do not count, because a command changes no light there.
+
+    Returns:
+        The largest root of the sum of squares over the modes, zero without a mode.
+    """
+    basis, factors, scale = map(jnp.asarray, (basis, factors, scale))
+    (count, *more), (rows, *rest) = factors.shape, basis.shape[1:]
+    size = factors * scale.reshape(count, *(1 for _ in more))
+    size = size.reshape(count, *more, *(1 for _ in rest))
+
+    def norms(i):
+        maps = basis[:, i].reshape(count, *(1 for _ in more), *rest)
+        return l2_norm(size * maps, axis=0)
+
+    # One row of the grid at a time, because all scaled modes would be a second basis.
+    norm = jnp.moveaxis(jax.lax.map(norms, jnp.arange(rows)), 0, len(more))
+    return jnp.max(jnp.where(jnp.asarray(light) == 0, 0, norm))
+
+
 def _command(eps, modes):
     """Require real floating command vectors before any promotion."""
     eps = jnp.asarray(eps)
@@ -73,7 +104,7 @@ class LinearRemainder(eqx.Module):
         pure_phase: Whether the perturbation is purely imaginary.
         path_gain: Product of the subsequent field operator-norm bounds.
         row_gain: Maximum row norm of the scaled, factored basis over the grid points
-            that can hold light.
+            that hold light.
         scale: Physical command scale for each of the m modes.
         wavelength_domain_nm: Lower and upper wavelengths in nm.
         center: Integer digest words identifying the expansion center.
@@ -302,8 +333,7 @@ class LinearRemainder(eqx.Module):
         factored_basis = jnp.asarray(factor) * jnp.asarray(basis)
         dtype = jnp.result_type(field.real, factored_basis.real, 1.0)
         scale = jnp.asarray(scale, dtype=dtype)
-        scaled_basis = factored_basis * scale.reshape((-1,) + (1,) * field.ndim)
-        row_gain = jnp.max(l2_norm(scaled_basis, axis=0))
+        row_gain = peak_row_norm(factored_basis, jnp.ones_like(scale), scale, field)
         return cls(
             command_law=command_law,
             is_exact=(bounded and command_law == "affine") if exact is None else exact,
