@@ -1,5 +1,6 @@
 """Values on a lattice, read at places between its points, and the transpose of that."""
 
+from dataclasses import replace
 from functools import partial
 
 import ineedvalidation as vv
@@ -57,11 +58,11 @@ def _waves(lattice, count=300):
 def test_the_worst_wave_is_read_as_well_as_stated(lattice, most):
     """Waves in closed form, everywhere in the room, against the error it states.
 
-    Fails if the kernel is too short, its window has another shape, the points are
-    turned the wrong way, or the room is larger than the points can serve. ``most`` was
-    measured apart from this library for light (spike: 2.4e-6 along one axis). For a
-    field it is ``2.4 * exp(-beta)``, the promise of the kernel for two axes, and for
-    solved weights what a trial gave (spike: 5.3e-3).
+    Fails if the kernel is too short, its window has another shape, or the room is
+    larger than the points can serve. ``most`` was measured apart from this library for
+    light (spike: 2.4e-6 along one axis). For a field it is ``2.4 * exp(-beta)``, the
+    promise of the kernel for two axes, and for solved weights what a trial gave (spike:
+    5.3e-3).
     """
     at, waves = _places(lattice), _waves(lattice)
     points = np.stack([np.ravel(axis) for axis in lattice.grid.coordinates()], -1)
@@ -71,9 +72,37 @@ def test_the_worst_wave_is_read_as_well_as_stated(lattice, most):
     np.testing.assert_array_equal(words, 0)
     assert 0.8 * lattice.error < missed.max() < 1.02 * lattice.error
     assert lattice.error < most
+    blended = replace(lattice, values_error=1e-3)
+    np.testing.assert_allclose(blended.error, lattice.error + 1e-3)
     # Solved weights change with rounding, by a millionth, in ways that no wave feels.
     compiled, _ = jax.jit(lattice.read)(values, at)
     np.testing.assert_allclose(compiled, read, rtol=0, atol=1e-4 * lattice.error)
+
+
+@vv.case("image-registration", "code-verification")
+@pytest.mark.parametrize(("half", "shape"), [(None, (5, 9)), (4, (11, 15))])
+def test_points_are_laid_around_the_places_and_turned_like_the_pupil(half, shape):
+    """A square pupil turned from x toward y, and a patch of 4 by 2 lambda/D with it.
+
+    The rectangle needs 9 by 5 points half a lambda/D apart, and 3 more on each side for
+    a sinc of 4. Fails if a place that was asked for is not in the room, if points are
+    wasted, or if they turn the other way: the waves of the corners of the pupil are
+    then beyond the cutoff.
+    """
+    c, s = np.cos(CLOCK), np.sin(CLOCK)
+    axes = np.array([[c, s], [-s, c]])
+    part = np.random.default_rng(0).uniform(-1, 1, (50, 2))
+    part[:4] = [(-1, -1), (-1, 1), (1, -1), (1, 1)]
+    places = (part * [2, 1] @ axes + [5.0, -3.0]) * LOD
+    lattice = Lattice.around(places, 0.5 / LOD, 0.5 * LOD, half, CLOCK)
+    assert lattice.grid.shape == shape
+    waves = 0.5 * part @ axes / LOD
+    points = np.stack([np.ravel(axis) for axis in lattice.grid.coordinates()], -1)
+    values = np.exp(2j * np.pi * waves @ points.T).reshape(-1, *shape)
+    read, words = lattice.read(values, places)
+    np.testing.assert_array_equal(words, 0)
+    exact = np.exp(2j * np.pi * waves @ places.T)
+    np.testing.assert_allclose(read, exact, rtol=0, atol=1.02 * lattice.error)
 
 
 @vv.case("image-registration", "code-verification")
@@ -228,6 +257,8 @@ def test_a_place_outside_the_room_is_marked(half):
     The rim itself is in the room, also when a place on it is off by rounding.
     """
     lattice = Lattice(LIGHT.grid, LIGHT.cutoff, half)
+    # The narrower side, 41 points, sets the square, and 15 on each side are margin.
+    np.testing.assert_allclose(lattice.room_arcsec, (20 if half is None else 5) * 0.006)
     corner = _places(lattice)[3]
     inside = [corner * (1 - 1e-12), corner * (1 + 1e-12), [0.0, 0.0]]
     outside = [corner * [1.01, 1], corner * [1, 1.01], [np.nan, 0], [0, -np.inf]]
