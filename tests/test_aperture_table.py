@@ -216,8 +216,8 @@ def test_a_value_that_is_no_sum_leaves_the_slopes_finite(bad, word):
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        (dict(source=np.ones((2, 8, 6))), "source has shape"),
-        (dict(source=np.ones((2, 6, 8, 3))), "source has shape"),
+        (dict(source=np.ones((2, 8, 6))), "throughput has shape"),
+        (dict(source=np.ones((2, 6, 8, 3))), "throughput has shape"),
         (dict(nodes=[0.0, 550.0]), "nodes_nm"),
         (dict(aperture=HalfMaximum()), "Circular or an IdealCircle"),
         (dict(aperture=Circular(0.7, "peak")), "centered"),
