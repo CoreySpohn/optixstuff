@@ -35,6 +35,9 @@ from optixstuff.spectral import Band
 
 __all__ = ["ToyCoronagraph", "check_optics"]
 
+# A smaller one lets waves above the cutoff pass, and a larger one refuses good images.
+_FAINT_WAVE = 1e-6  # tol: algorithm, singular value over the largest
+
 
 def _disk_rule(order: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return points on chords of the unit disk, and weights that average over it.
@@ -516,7 +519,7 @@ def _slow_waves(count, cutoff) -> np.ndarray:
     phase = 2 * np.pi * np.outer(at, np.linspace(0, cutoff, 2 * count))
     waves = np.concatenate([np.cos(phase), np.sin(phase)], axis=1)
     basis, size, _ = np.linalg.svd(waves, full_matrices=False)
-    return basis[:, size > 1e-6 * size[0]]
+    return basis[:, size > _FAINT_WAVE * size[0]]
 
 
 def _check_light(case, sky_rtol) -> None:
