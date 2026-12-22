@@ -1,6 +1,6 @@
 """Stored outputs of the default detector-frame path, in both lanes.
 
-With no pixel record and no pixel response installed, the S/N and exposure-time
+The S/N and exposure-time
 calculator, the detector yield, ``SelectedInstrument.detector_frame`` and the
 detector scores read electron rates exactly as they did before ``Rates`` carried
 a frame tag. The values were stored from optixstuff 4e97d1c, the commit before

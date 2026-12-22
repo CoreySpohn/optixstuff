@@ -14,7 +14,6 @@ from jaxtyping import Array
 from optixstuff._repr import indent
 from optixstuff.coronagraph import AbstractCoronagraph
 from optixstuff.detector import AbstractDetector
-from optixstuff.discrepancy import AbstractDiscrepancy
 from optixstuff.disperser import AbstractDisperser
 from optixstuff.optical_elements import (
     AbstractOpticalElement,
@@ -132,7 +131,6 @@ class Instrument(eqx.Module):
             and not the pupil or any one element. None, the default, is no
             thermal emission.
         zero_points: Optional radiometric calibrations, one per calibrated band.
-        discrepancies: Installed latent calibration corrections.
     """
 
     name: str = eqx.field(static=True)
@@ -146,9 +144,6 @@ class Instrument(eqx.Module):
     flux_scale: Array = eqx.field(default=1.0, converter=as_float_leaf, kw_only=True)
     warm_emission: WarmEmission | None = eqx.field(default=None, kw_only=True)
     zero_points: tuple[ZeroPoint, ...] = eqx.field(
-        default=(), converter=tuple, kw_only=True
-    )
-    discrepancies: tuple[AbstractDiscrepancy, ...] = eqx.field(
         default=(), converter=tuple, kw_only=True
     )
 
@@ -172,17 +167,6 @@ class Instrument(eqx.Module):
                     f"for {record.band!r}"
                 )
             bands.add(record.band)
-        if any(
-            not isinstance(record, AbstractDiscrepancy) for record in self.discrepancies
-        ):
-            raise TypeError(
-                "discrepancies must contain only AbstractDiscrepancy records"
-            )
-        if any(
-            record.certificate is not None and record.certificate.mode != "disjoint"
-            for record in self.discrepancies
-        ):
-            raise NotImplementedError("hierarchical calibration is reserved")
 
     def check_bands(self, bands, *, selected, allow_wide_bands=False) -> None:
         """Check the observing bands against the installed coronagraph product.

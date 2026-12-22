@@ -662,8 +662,7 @@ def test_detector_frame_accepts_only_integrated_electrons(precision):
     """Fails if the frame alters electron rates or accepts unsupported inputs.
 
     The valid record passes through with its values unchanged, tagged as the
-    detector frame. Photon carriers, spectral electron rates and supplied
-    conditions are rejected by type of error.
+    detector frame. Photon carriers and spectral electron rates are rejected.
 
     Args:
         precision: Active floating-point dtype.
@@ -681,8 +680,6 @@ def test_detector_frame_accepts_only_integrated_electrons(precision):
     spectral = ox.Rates(quad, "electron", planet=jnp.repeat(pixels[:, None], 3, axis=1))
     with pytest.raises(ValueError):
         selected.detector_frame(spectral)
-    with pytest.raises(NotImplementedError):
-        selected.detector_frame(electrons, conditions=object())
 
 
 @vv.case("detector-readout", "code-verification")

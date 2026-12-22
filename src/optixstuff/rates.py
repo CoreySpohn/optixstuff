@@ -44,11 +44,9 @@ class Rates(eqx.Module):
     - ``carrier`` (static) is ``"photon"`` before detector yield and
       ``"electron"`` after it.
     - ``frame`` (static) is ``"detector"`` for band-integrated electrons that
-      ``SelectedInstrument.detector_frame`` has passed through the installed
-      pixel records and pixel response, and ``"raw"`` for every other record,
-      including the output of ``AbstractDetector.electrons``. The calculator and
-      the detector scores refuse raw electrons when a pixel record or a pixel
-      response is installed, which they would otherwise skip. The tag does not
+      ``SelectedInstrument.detector_frame`` has tagged, and ``"raw"`` for every
+      other record, including the output of ``AbstractDetector.electrons``.
+      The tag does not
       name the instrument that framed the record: give framed electrons only to
       the instrument that framed them.
     - ``quadrature`` is set for spectral integrands, per nm at its nodes, with

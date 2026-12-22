@@ -9,7 +9,6 @@ import pytest
 from conftest import make_telescope
 from hwoutils.testing import ulps
 from test_calculator import _detector, _rates
-from test_discrepancy import AXIS, BANDS, _domain, _record, _selected, _zero_point
 
 import optixstuff as ox
 
@@ -20,7 +19,7 @@ def test_default_snr_bytes(precision, selected):
 
     Args:
         precision: Active floating-point dtype.
-        selected: Whether to use a selected instrument with no pixel records.
+        selected: Whether to use a selected instrument.
     """
     expected = {
         "float64": [3.601642203604335, 3.5441586996942407, 2.880068670588018],
@@ -61,108 +60,15 @@ def test_default_snr_bytes(precision, selected):
     assert results.tobytes() == run(detector).tobytes()
 
 
-@vv.case("detector-readout", "code-verification")
-def test_response_changes_photon_snr_and_exposure_time(precision):
-    """Compare each pixel with Poisson counts under a known gain and pedestal.
-
-    Four rounding operations cover integration, square root and division.
-    Reusing calibrated electron rates must give the same S/N byte for byte,
-    and raw electrons, which skip the installed records, are refused.
-
-    Args:
-        precision: Active floating-point dtype.
-    """
-    selected = _selected(
-        _record(precision), _record(precision, kind="offset"), head=ox.Detector
-    )
-    quadrature = ox.Quadrature.build((ox.Band(500, 501),), order=1)
-    photons = ox.Rates(
-        quadrature, "photon", planet=jnp.full((1, 1, 1, 3), 2.0, dtype=precision)
-    )
-    kwargs = dict(
-        frame_time_s=1.0,
-        post_processing=ox.PostProcessing(background_variance_factor=1.0),
-    )
-    expected_rates = np.array([[[2.0, 3.0, 1.5]]], dtype=precision)
-    snr = ox.snr(photons, selected, 1.0, **kwargs)
-    np.testing.assert_allclose(snr, np.sqrt(expected_rates), rtol=ulps(4, 1.0), atol=0)
-    solved = ox.exposure_time(photons, selected, 2.0, **kwargs)
-    assert solved.valid.all()
-    np.testing.assert_allclose(
-        solved.time_s, 4 / expected_rates, rtol=ulps(4, 1.0), atol=0
-    )
-
-    raw = selected.detector.electrons(photons)
-    for solve in (ox.snr, ox.exposure_time):
-        with pytest.raises(ValueError, match="detector_frame"):
-            solve(raw, selected, 1.0, **kwargs)
-    electrons = selected.detector_frame(raw)
-    assert electrons.frame == "detector"
-    assert ox.snr(electrons, selected, 1.0, **kwargs).tobytes() == snr.tobytes()
-
-
-@vv.case("detector-readout", "code-verification")
-def test_calibrated_electrons_merge_field_status(precision):
-    """Require exact bitwise union of field and calibration-domain status.
-
-    Args:
-        precision: Active floating-point dtype.
-    """
-    selected = _selected(
-        _record(precision, domain=_domain()), zero_point=_zero_point(precision)
-    )
-    thermal = ox.Rates(BANDS, "electron", thermal=4.0)
-    inside = {AXIS: 0.0}
-    assert selected.detector_frame(thermal, conditions=inside).status == 0
-    for conditions, expected in (
-        (inside, ox.OUT_OF_LINEAR_RANGE),
-        ({AXIS: 2.0}, ox.OUT_OF_LINEAR_RANGE | ox.OUT_OF_CALIBRATION_DOMAIN),
-    ):
-        rates = selected.detector_frame(
-            ox.Rates(BANDS, "electron", thermal=4.0, status=ox.OUT_OF_LINEAR_RANGE),
-            conditions=conditions,
-        )
-        assert rates.status == expected
-
-
-@vv.case("detector-readout", "code-verification")
-def test_calculator_reads_pixel_record_conditions(precision):
-    """An out-of-domain trial has undefined S/N and no reachable time.
-
-    Args:
-        precision: Active floating-point dtype.
-    """
-    selected = _selected(_record(precision, domain=_domain()))
-    quadrature = ox.Quadrature.build((ox.Band(500, 501),), order=1)
-    photons = ox.Rates(
-        quadrature, "photon", planet=jnp.ones((1, 1, 1, 3), dtype=precision)
-    )
-    for coordinate, valid in ((0.0, True), (2.0, False)):
-        kwargs = dict(
-            frame_time_s=1.0,
-            post_processing=ox.PostProcessing(background_variance_factor=1.0),
-            conditions={AXIS: coordinate},
-        )
-        snr = ox.snr(photons, selected, 1.0, **kwargs)
-        solved = ox.exposure_time(photons, selected, 1.0, **kwargs)
-        assert (np.isnan(snr) == (not valid)).all()
-        assert (np.isnan(solved.time_s) == (not valid)).all()
-        assert (solved.valid == valid).all()
-    # An undefined coordinate is a broken trial, refused under either policy.
-    for coordinate in (jnp.nan, jnp.inf):
-        kwargs["conditions"] = {AXIS: coordinate}
-        solved = ox.exposure_time(photons, selected, 1.0, unverified="allow", **kwargs)
-        assert solved.status & ox.NONFINITE
-        assert not solved.valid.any() and np.isnan(solved.time_s).all()
-
-
 def test_variance_status_reaches_electron_snr(precision):
     """A nonzero status word on the variance rates invalidates the S/N.
 
     Args:
         precision: Active floating-point dtype.
     """
-    selected = _selected()
+    selected = ox.Observatory(
+        make_telescope(), (ox.Instrument("imager", detector=_detector()),)
+    ).select("imager")
     band = (ox.Band(500, 501),)
 
     def moment(scale):
@@ -299,7 +205,7 @@ def test_calculator_policy_lanes(selected):
 
     Under ``jit(vmap)`` over one clean, one unverified and one fatal word,
     each lane takes its own outcome, with a bare detector and with a selected
-    instrument that has no pixel records. Exact.
+    instrument. Exact.
     """
     detector = _detector()
     hardware = detector

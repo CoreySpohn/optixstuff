@@ -276,8 +276,7 @@ linearly and zero outside its wavelength range. Both constructors are
 keyword-only. `quantum_efficiency(wavelength_nm)` returns an array with
 the same shape as the input, including for constant QE.
 
-On the detector grid, `SelectedInstrument.detector_frame` applies the per-pixel
-gain of the installed response records. Pass electronic offsets directly to the
+Pass electronic offsets directly to the
 detector in its observable unit. A band vector indexes bands even when the
 number of columns matches the band count. An offset cannot enlarge an image.
 For a draw with one rate per band, the detector first repeats each rate over
@@ -286,11 +285,9 @@ image axes set the output shape. Charge diffusion and inter-pixel coupling
 belong to the integrating detector in chargedup.
 
 A `Rates` record carries a static `frame` tag: `"detector"` once `detector_frame`
-has applied the installed pixel records, `"raw"` for everything else, including
-the output of `electrons`. When a pixel record is installed, `snr` and
-`exposure_time` refuse raw electrons, which would otherwise skip it, and
-`detector_frame` refuses rates already in the detector frame. With nothing
-installed, raw electrons pass as before.
+has tagged the record, `"raw"` for everything else, including the output of
+`electrons`. The call merges any variance status and refuses rates already
+in the detector frame.
 
 ### The yield call
 

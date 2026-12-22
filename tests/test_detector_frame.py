@@ -1,4 +1,4 @@
-"""Detector-frame gain on the detector grid: the default frame and the band axis."""
+"""Detector-frame tagging preserves the values on the detector grid."""
 
 import equinox as eqx
 import ineedvalidation as vv
@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from test_discrepancy import _assert_ulps, _indexed_record, _selected
+from conftest import make_telescope
 
 import optixstuff as ox
 from optixstuff.status import HEAD_ACCURACY, OUT_OF_LINEAR_RANGE
@@ -32,13 +32,21 @@ def _rates(precision, bands, *, scale=1, **kwargs):
 @vv.case("detector-readout", "code-verification")
 @pytest.mark.parametrize("nested", [False, True])
 def test_default_frame(precision, nested):
-    """A detector with no response records preserves every base output byte.
+    """Tagging a detector frame preserves every base output byte.
 
     Args:
         precision: Active floating-point dtype.
         nested: Whether rates include an independent variance record.
     """
-    base = _selected(shape=SHAPE, head=ox.GaussianDetector)
+    base = ox.Observatory(
+        make_telescope(),
+        (
+            ox.Instrument(
+                "imager",
+                detector=ox.GaussianDetector(pixel_scale_arcsec=0.1, shape=SHAPE),
+            ),
+        ),
+    ).select("imager")
     rates = _rates(
         precision,
         BANDS,
@@ -68,19 +76,3 @@ def test_default_frame(precision, nested):
     ):
         assert np.asarray(output).tobytes() == np.asarray(default).tobytes()
         assert np.asarray(output).tobytes() == np.asarray(original).tobytes()
-
-
-@vv.case("detector-readout", "code-verification")
-def test_gain_frame_has_explicit_band_axis(precision):
-    """A detector gain map reaches every band without implicit rank promotion.
-
-    Args:
-        precision: Active floating-point dtype.
-    """
-    delta = jnp.ones((1, *SHAPE), dtype=precision) / 4
-    record = _indexed_record(precision, SHAPE, delta, [1])
-    rates = _rates(precision, BANDS)
-    with jax.numpy_rank_promotion("raise"):
-        view = _selected(record, shape=SHAPE, head=ox.GaussianDetector)
-        result = view.detector_frame(rates)
-    _assert_ulps(result.thermal, 1.25 * rates.thermal, precision)

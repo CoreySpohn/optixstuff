@@ -12,7 +12,6 @@ A record carries what its producer fills: ``jaxedith.rates`` fills ``thermal``
 from ``Instrument.warm_emission``, and the stray-light companions are zero.
 """
 
-from collections.abc import Mapping
 from typing import Literal
 
 import equinox as eqx
@@ -24,7 +23,7 @@ from jaxtyping import Array
 
 from optixstuff.detector import AbstractDetector, align_band
 from optixstuff.exposure import FramePlan
-from optixstuff.observatory import SelectedInstrument, _pixel_records
+from optixstuff.observatory import SelectedInstrument
 from optixstuff.rates import Rates
 from optixstuff.status import merge_status, status_ok
 
@@ -107,7 +106,7 @@ def _like(value, shape):
     )
 
 
-def _statistics(rates, hardware, frame_time_s, post_processing, conditions, unverified):
+def _statistics(rates, hardware, frame_time_s, post_processing, unverified):
     """Return the planet rate, variance rate, squared floor, admission and word.
 
     The admission is the support flag and the policy on the word together.
@@ -119,20 +118,11 @@ def _statistics(rates, hardware, frame_time_s, post_processing, conditions, unve
     detector = hardware.detector if selected else hardware
     if not detector.aperture_reducible:
         raise ValueError(f"{type(detector).__name__} is not aperture_reducible")
-    if conditions is not None and (not selected or rates.carrier != "photon"):
-        raise ValueError("conditions require photon rates and a selected instrument")
     electrons = rates
     if rates.carrier == "photon":
         electrons = detector.electrons(rates)
         if selected:
-            electrons = hardware.detector_frame(electrons, conditions=conditions)
-    installed = selected and _pixel_records(hardware.instrument)
-    if installed and electrons.frame != "detector":
-        raise ValueError(
-            "raw electron rates skip the installed pixel records: "
-            "give photon rates with a SelectedInstrument, or the electrons from "
-            "SelectedInstrument.detector_frame"
-        )
+            electrons = hardware.detector_frame(electrons)
     status = merge_status(
         electrons.status,
         None if electrons.variance is None else electrons.variance.status,
@@ -187,7 +177,6 @@ def snr(
     *,
     frame_time_s: ArrayLike,
     post_processing: PostProcessing,
-    conditions: Mapping[str, ArrayLike] | None = None,
     unverified: Literal["reject", "allow"] = "reject",
 ) -> Array:
     """Return S/N per band, shape (W,), after ``time_s`` live seconds.
@@ -216,19 +205,14 @@ def snr(
     ``"allow"``.
 
     Args:
-        rates: Rates in photon/s/nm or electron/s. A pixel response requires
-            per-pixel photon rates and gives a result per detector pixel.
-        detector: Detector supplying yield and count variance, or a selected
-            instrument that also applies pixel records to photon inputs.
-            Electron inputs with pixel records or a pixel response installed
-            must be in the detector frame.
+        rates: Rates in photon/s/nm or electron/s.
+        detector: Detector supplying yield and count variance, or the selected
+            instrument holding it.
         time_s: Live seconds, scalar or shape (W,).
         frame_time_s: Seconds per frame, scalar or shape (W,); CIC and read noise
             accrue once per frame.
         post_processing: Residual fractions and background variance factor of the
             subtraction.
-        conditions: Exposure coordinates for pixel records on a selected
-            instrument, used with photon inputs.
         unverified: ``"reject"`` (default) or ``"allow"``, keyword-only and
             static; see :func:`optixstuff.status_ok`.
 
@@ -236,14 +220,12 @@ def snr(
         S/N per band, shape (W,), plus any trailing batch axes of the rates.
 
     Raises:
-        ValueError: If conditions are supplied without both photon rates
-            and a selected instrument, the detector cannot reduce apertures, or
-            pixel records or a pixel response are installed and the electrons
-            that reach the statistics are raw, or ``unverified`` is neither
+        ValueError: If the detector cannot reduce apertures or
+            ``unverified`` is neither
             ``"reject"`` nor ``"allow"``.
     """
     p, b, floor_sq, admitted, _ = _statistics(
-        rates, detector, frame_time_s, post_processing, conditions, unverified
+        rates, detector, frame_time_s, post_processing, unverified
     )
     time_s = align_band(time_s, p.ndim, vector_only=True)
     variance = b * time_s + floor_sq * time_s**2
@@ -260,7 +242,6 @@ def exposure_time(
     *,
     frame_time_s: ArrayLike,
     post_processing: PostProcessing,
-    conditions: Mapping[str, ArrayLike] | None = None,
     unverified: Literal["reject", "allow"] = "reject",
 ) -> ExposureTime:
     """Return the continuous live time reaching each band's target S/N.
@@ -279,19 +260,14 @@ def exposure_time(
     word under either policy.
 
     Args:
-        rates: Rates in photon/s/nm or electron/s. A pixel response requires
-            per-pixel photon rates and gives a result per detector pixel.
-        detector: Detector supplying yield and count variance, or a selected
-            instrument that also applies pixel records to photon inputs.
-            Electron inputs with pixel records or a pixel response installed
-            must be in the detector frame.
+        rates: Rates in photon/s/nm or electron/s.
+        detector: Detector supplying yield and count variance, or the selected
+            instrument holding it.
         target_snr: Target S/N, scalar or shape (W,).
         frame_time_s: Seconds per frame, scalar or shape (W,); CIC and read noise
             accrue once per frame.
         post_processing: Residual fractions and background variance factor of the
             subtraction.
-        conditions: Exposure coordinates for pixel records on a selected
-            instrument, used with photon inputs.
         unverified: ``"reject"`` (default) or ``"allow"``, keyword-only and
             static; see :func:`optixstuff.status_ok`.
 
@@ -300,14 +276,12 @@ def exposure_time(
         reachable, and the status word.
 
     Raises:
-        ValueError: If conditions are supplied without both photon rates
-            and a selected instrument, the detector cannot reduce apertures, or
-            pixel records or a pixel response are installed and the electrons
-            that reach the statistics are raw, or ``unverified`` is neither
+        ValueError: If the detector cannot reduce apertures or
+            ``unverified`` is neither
             ``"reject"`` nor ``"allow"``.
     """
     p, b, floor_sq, admitted, status = _statistics(
-        rates, detector, frame_time_s, post_processing, conditions, unverified
+        rates, detector, frame_time_s, post_processing, unverified
     )
     target_snr = align_band(target_snr, p.ndim, vector_only=True)
     denominator = p**2 - target_snr**2 * floor_sq
