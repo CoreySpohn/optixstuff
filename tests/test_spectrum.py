@@ -103,6 +103,35 @@ def test_joined_spectra_keep_every_channel_and_share_a_level():
             a.add(Spectrum((other,)))
 
 
+def test_the_arrays_hold_the_same_likelihood():
+    """Fails if a response, a level, the covariance or the order of rows is wrong."""
+    a = Spectrum((measurement("a", ("x",), ("dust", "sky"), 1),))
+    b = Spectrum((measurement("b", ("y",), ("dust",), 2),))
+    both = a.add(b)
+    grid = np.linspace(600, 640, 2001)
+    out = both.as_arrays(grid)
+    assert list(out["level_names"]) == ["dust", "sky"]
+    values = np.r_[out["flux_photon_per_s_m2_nm"], out["level_fraction"]]
+    precision = np.linalg.inv(out["covariance"])
+    at = np.array([0.4, -0.2])
+
+    def chi2(model):
+        expected = out["response_per_photon_per_s_m2_nm"] @ np.asarray(model(grid))
+        miss = values - expected - out["level_design"] @ at
+        factor = both.likelihood(model)
+        theirs = factor.rows @ (at - factor.point) - factor.rhs
+        return miss @ precision @ miss, theirs @ theirs
+
+    mine, theirs = zip(chi2(line(611.0)), chi2(line(630.0, 5.0)), strict=True)
+    np.testing.assert_allclose(mine, theirs, rtol=1e-6)
+    star = out["star_flux_photon_per_s_m2_nm"]
+    responses = np.concatenate(
+        [np.asarray(m._responses[:2]) for m in both.measurements]
+    )
+    np.testing.assert_allclose(star, 5 * responses.sum(1), rtol=1e-12)
+    np.testing.assert_array_equal(out["channel_center_nm"], [610, 630, 610, 630])
+
+
 def test_a_published_spectrum_says_what_it_does_not_know():
     """Fails if the channels are not means, or the covariance is not the one given."""
     covariance = np.array([[0.04, -0.01], [-0.01, 0.09]])

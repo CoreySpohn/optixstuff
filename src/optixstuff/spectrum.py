@@ -251,7 +251,7 @@ class Spectrum(eqx.Module):
     refuses the same name or the same data twice.
 
     Neighboring channels are correlated, so error bars alone do not say what a factor
-    holds.
+    holds. ``as_arrays`` gives the values with their covariance.
 
     Attributes:
         measurements: The measurements.
@@ -393,3 +393,82 @@ class Spectrum(eqx.Module):
             )
             total = part if total is None else total.add(part)
         return total
+
+    def as_arrays(self, wavelength_nm: ArrayLike) -> dict[str, np.ndarray]:
+        """Return all that a code outside needs, as plain NumPy arrays.
+
+        The rows are the channels of all measurements, and after them the levels that
+        each measurement found. For a spectrum ``f`` on ``wavelength_nm`` and a
+        departure ``level`` of each level, the rows expect::
+
+            response_per_photon_per_s_m2_nm @ f + level_design @ level
+
+        and their errors are Gaussian with ``covariance``.
+
+        Args:
+            wavelength_nm: Fine grid of the other code, shape (M,), over all bands.
+
+        Returns:
+            ``row_names`` (N,); ``flux_photon_per_s_m2_nm`` (Nf,) and
+            ``level_fraction`` (N - Nf,), the values of the rows; ``covariance`` (N, N)
+            of both together, in their units; ``wavelength_nm`` (M,);
+            ``response_per_photon_per_s_m2_nm`` (N, M); ``level_names`` (K,) and
+            ``level_design`` (N, K); ``channel_edges_nm`` (Nf, 2) and
+            ``channel_center_nm`` (Nf,); ``star_flux_photon_per_s_m2_nm`` (Nf,) as
+            each channel sees it; ``window_s`` (N, 2), from the first start to the last
+            stop of the measurement of the row; ``parents`` and ``assumed``. A value
+            that the data leave open, or that is not known, is NaN.
+        """
+        grid = np.asarray(wavelength_nm, float)
+        levels = self.levels
+        flux_rows, level_rows = [], []
+        for one in self.measurements:
+            belief = one.factor.gaussian()
+            matrix = one._responses @ jax.jacrev(
+                lambda f, rule=one._rule: at_nodes(rule, (grid, f))
+            )(jnp.zeros(grid.size))
+            channels = len(one.edges_nm) - 1
+            edges = np.asarray(one.edges_nm)
+            window = [one.windows_s[:, 0].min(), one.windows_s[:, 1].max()]
+            covariance = np.asarray(belief.root @ belief.root.T)
+            star = np.asarray(one._responses[:channels] @ one.star)
+            for i, name in enumerate(one.factor.names):
+                row = {
+                    "name": name if i < channels else f"{one.name}:{name}",
+                    "value": float(belief.mean[i]),
+                    "block": (one.name, i, covariance),
+                    "response": np.asarray(matrix[i]),
+                    "design": [float(i >= channels and name == x) for x in levels],
+                    "window": np.asarray(window),
+                }
+                if i < channels:
+                    row |= {"edges": edges[i : i + 2], "star": star[i]}
+                    flux_rows.append(row)
+                else:
+                    level_rows.append(row)
+        rows = flux_rows + level_rows
+        covariance = np.zeros((len(rows), len(rows)))
+        for i, a in enumerate(rows):
+            for j, b in enumerate(rows):
+                (name, at, block), (other, to, _) = a["block"], b["block"]
+                if name == other:  # measurements are independent of each other
+                    covariance[i, j] = block[at, to]
+        edges = np.array([row["edges"] for row in flux_rows])
+        return {
+            "row_names": np.array([row["name"] for row in rows]),
+            "flux_photon_per_s_m2_nm": np.array([row["value"] for row in flux_rows]),
+            "level_fraction": np.array([row["value"] for row in level_rows]),
+            "covariance": covariance,
+            "wavelength_nm": grid,
+            "response_per_photon_per_s_m2_nm": np.array([r["response"] for r in rows]),
+            "level_names": np.array(levels, dtype=str),
+            "level_design": np.array([row["design"] for row in rows]),
+            "channel_edges_nm": edges,
+            "channel_center_nm": edges.mean(axis=1),
+            "star_flux_photon_per_s_m2_nm": np.array([r["star"] for r in flux_rows]),
+            "window_s": np.array([row["window"] for row in rows]),
+            "parents": np.array([p for one in self.measurements for p in one.parents]),
+            "assumed": np.array(
+                [a for one in self.measurements for a in one.assumed], dtype=str
+            ),
+        }
