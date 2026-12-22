@@ -184,6 +184,59 @@ class AbstractOptics(eqx.Module):
             "that propagates the field"
         )
 
+    def pupil_axes_m(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return the places in meters of the columns and rows of the entrance pupil.
+
+        All optics of a telescope draw its pupil the same way up. An optic without
+        :meth:`pupil_response` leaves this out too.
+        """
+        raise NotImplementedError(f"{type(self).__name__} has no pupil")
+
+    def pupil_response(
+        self,
+        nodes_nm: ArrayLike,
+        grid: PixelGrid,
+        rows: ArrayLike,
+        columns: ArrayLike,
+        wavefront: Wavefront | None = None,
+        pose: Pose | None = None,
+        offset_arcsec: ArrayLike = (0.0, 0.0),
+    ) -> Array:
+        """Return how the star's field in some pixels answers to errors on the pupil.
+
+        An optic may leave this out, and then refuses. It is the transpose of the optic:
+        one row for each pixel, exact for small errors of any kind. An error that is the
+        same all over the pupil changes nothing that a camera sees, and is taken out.
+
+        Args:
+            nodes_nm: Wavelengths, shape ``(Q,)``.
+            grid: Grid of the detector.
+            rows: Rows of ``J`` pixels of it.
+            columns: Their columns.
+            wavefront: What is added to the optic's own wavefront, without a spread.
+            pose: Where the detector sits, or None.
+            offset_arcsec: Place of the star on the axes of the detector.
+
+        Returns:
+            The change of the field of :meth:`fields` for a relative error of one of the
+            entrance field in one sample of the pupil, shape ``(Q, C, J, ny, nx)``.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot carry errors of the pupil to the image. "
+            "Take an optic that propagates the field"
+        )
+
+    def without_mask(self) -> "AbstractOptics":
+        """Return the same optic with its focal mask taken out, stops left in.
+
+        An optic may leave this out, and then refuses. It says what a contrast is
+        counted from: the peak of the star's image through this optic.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot take its mask out, which the light of "
+            "errors that nobody names is counted from"
+        )
+
     @abstractmethod
     def cells(self, grid: PixelGrid) -> PixelGrid:
         """Return the cells in which this optic wants extended light.
