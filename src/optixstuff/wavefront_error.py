@@ -192,6 +192,8 @@ def fit_contrast(
         contrast: Mean light of the unknown errors over the peak of the star without the
             mask, by separation or one number. It is the light that is left once a model
             has done its best. Without a model it is all of the star's light.
+            Average many wavefronts: with the curve of a single image the error that a
+            law then states for a planet is up to 20 percent off, either way.
         optics: The optic of the image, with ``pupil_response`` and ``without_mask``.
         wavelength_nm: Wavelength of the image, in the band of the optic.
         tau_s: Memory of these errors.
