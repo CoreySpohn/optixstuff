@@ -255,6 +255,11 @@ class AbstractDetector(eqx.Module):
             Wavelengths in nm where the quantum efficiency has a kink or a jump.
         """
 
+    @property
+    def effective_time_fraction(self) -> float:
+        """Fraction of the plan's live time represented by accumulated electrons."""
+        return 1.0
+
     def collect(self, image: Image, grid: PixelGrid) -> Image:
         """Integrate a continuous irradiance over the pixels of ``grid``.
 
