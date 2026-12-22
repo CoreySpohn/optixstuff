@@ -1,7 +1,8 @@
-"""A small coronagraph with a closed form, for the tests of code that reads optics.
+"""A small coronagraph and spectrograph with closed forms, for tests around them.
 
-``ToyCoronagraph`` keeps the contract of ``AbstractOptics`` and costs about a
-millisecond per image, so it stands in for a real instrument.
+``ToyCoronagraph`` keeps the contract of ``AbstractOptics`` and ``ToySpectrograph`` that
+of ``AbstractCamera``. An image costs about a millisecond in each, so they stand in for
+a real instrument.
 """
 
 import itertools
@@ -16,12 +17,13 @@ from hwoutils.conversions import arcsec_to_lambda_d, lambda_d_to_arcsec
 from hwoutils.leaves import is_concrete
 from jaxtyping import Array
 
+from optixstuff.camera import AbstractCamera, mark_spots
 from optixstuff.grids import PixelGrid
 from optixstuff.light import PIXEL_UNKNOWN, Image, Wavefront, _as_float64
 from optixstuff.optics import AbstractOptics, Support
 from optixstuff.spectral import Band
 
-__all__ = ["ToyCoronagraph"]
+__all__ = ["ToyCoronagraph", "ToySpectrograph"]
 
 
 def _disk_rule(order: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -249,3 +251,62 @@ def _normal_rule(order: int, count: int) -> tuple[np.ndarray, np.ndarray]:
     weight = weight / weight.sum()
     points = np.array(list(itertools.product(z, repeat=count)))
     return points, np.array(list(itertools.product(weight, repeat=count))).prod(axis=1)
+
+
+class ToySpectrograph(AbstractCamera):
+    """An upright array of lenslets that each read the light at one point.
+
+    Light of wavelength ``nm`` in the lenslet at ``p`` falls on a round Gaussian spot at
+    ``magnification * p``, moved along x by ``dispersion_arcsec * log(nm / reference)``.
+    The width of the spot grows with the wavelength. Everything is separable, so a frame
+    is two products of matrices. A lenslet counts the density at its center times its
+    area, and for light below the cutoff these add up to all of it.
+
+    Attributes:
+        band: Wavelengths that the camera accepts.
+        count: Lenslets along each side.
+        pitch_arcsec: Their distance on the sky.
+        magnification: Distance of the spots in arcsec of the detector, over the pitch.
+        dispersion_arcsec: Way of a spot along x per unit of ln(wavelength).
+        spot_arcsec: Standard deviation of a spot at the middle of the band.
+    """
+
+    band: Band = eqx.field(static=True)
+    count: int = eqx.field(static=True)
+    pitch_arcsec: float = eqx.field(static=True)
+    magnification: float = eqx.field(static=True)
+    dispersion_arcsec: Array = eqx.field(converter=_as_float64)
+    spot_arcsec: float = eqx.field(static=True)
+
+    def cells(self) -> PixelGrid:
+        """Return the centers of the lenslets."""
+        return PixelGrid.regular((self.count,) * 2, self.pitch_arcsec, "arcsec")
+
+    def _width(self, nm):
+        return self.spot_arcsec * nm / self.band.center_nm
+
+    def largest_gap_nm(self, nm) -> Array:
+        """Return the way of a spot by its own standard deviation."""
+        return self._width(nm) * nm / jnp.abs(self.dispersion_arcsec)
+
+    def disperse(self, light, nm, grid) -> Image:
+        """Return the spots of one wavelength."""
+        data, nm = self._accept(light, nm, grid, self.band, 0.5)
+        data = data * light.grid.pixel_area
+        x, y = (self.magnification * at for at in light.grid.regular_axes())
+        x = x + self.dispersion_arcsec * jnp.log(nm / self.band.center_nm)
+
+        def spots(at, to):
+            away = (to[:, None] - at) / self._width(nm)
+            return jnp.exp(-(away**2) / 2) / (np.sqrt(two_pi) * self._width(nm))
+
+        to_x, to_y = grid.regular_axes()
+        data = jnp.einsum("yj,...ji,xi->...yx", spots(y, to_y), data, spots(x, to_x))
+        # Beyond this frequency a Gaussian holds 1e-4 of its height, and beyond this
+        # reach 1e-6 of its light.
+        cutoff = 0.683 / self._width(self.band.low_nm)
+        words = light.status.reshape(*light.status.shape[:-2], -1)
+        x, y = (jnp.ravel(at) for at in jnp.meshgrid(x, y))
+        reach = 5 * self._width(self.band.high_nm)
+        marks = mark_spots(words, x, y, reach, grid)
+        return Image(data, marks, grid, light.axes, "density", cutoff)
