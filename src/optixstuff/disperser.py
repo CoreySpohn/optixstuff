@@ -111,7 +111,7 @@ class LensletDisperser(AbstractDisperser):
         psflet_params: PSFlet core width in detector pixels, then any dimensionless
             shape parameters.
         psflet_ref_nm: Wavelength in nm at which the core width is specified.
-        grid_kind: Lenslet lattice, ``"square"`` or ``"hex"``.
+        grid_kind: Lenslet lattice. Only ``"square"`` can be rendered.
         n_lenslets: Number of lenslets along each side of the array.
         psflet_kind: Kind of PSFlet model, for example ``"template"``.
         detector_shape: Detector pixel shape (ny, nx).
