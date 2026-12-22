@@ -21,7 +21,7 @@ from hwoutils.interpolation import interp_linear
 from hwoutils.leaves import is_traced
 from hwoutils.map_coordinates import map_coordinates
 from hwoutils.numerics import COARSEST
-from hwoutils.precision import like
+from hwoutils.precision import host_build, like
 from scipy.interpolate import CubicSpline, PchipInterpolator
 from scipy.optimize import root_scalar
 from scipy.sparse import csr_array, vstack
@@ -353,15 +353,16 @@ def _measure_circular_aperture(
     _require_host_photometry(
         psf, radius_pix, pixel_scale_lod, star_psf, nominal_center, star_frame
     )
-    with jax.enable_x64():  # precision-ok: host aperture sums resolve faint leakage
+
+    def build(psf, star_psf):
         psf = jnp.asarray(
             psf,
-            dtype=jnp.float64,  # precision-ok: host PSF for aperture quadrature
+            dtype=jnp.float64,  # precision-ok: PREC-3 host PSF for aperture quadrature
         )
         if star_psf is not None:
             star_psf = jnp.asarray(
                 star_psf,
-                dtype=jnp.float64,  # precision-ok: host faint stellar PSF
+                dtype=jnp.float64,  # precision-ok: PREC-3 host faint stellar PSF
             )
         values = circular_aperture(
             psf,
@@ -374,6 +375,8 @@ def _measure_circular_aperture(
             star_psf=star_psf,
         )
         return tuple(float(value) for value in values)
+
+    return host_build(build, psf, star_psf, what="the aperture sums")
 
 
 @functools.partial(
@@ -954,7 +957,7 @@ def _rule_samples(rule, psf, source_position, oversample=CORE_OVERSAMPLE):
     nominal = (pixel.y, pixel.x)
     data = jnp.asarray(
         psf.integrated().data,
-        dtype=jnp.float64,  # precision-ok: host PSF for subpixel coverage and sums
+        dtype=jnp.float64,  # precision-ok: PREC-3 read only inside a host build
     )
     if isinstance(rule, Circular):
         half_width = (
@@ -1004,7 +1007,8 @@ def _rule_samples(rule, psf, source_position, oversample=CORE_OVERSAMPLE):
 def _rule_weights(rule, psf, source_position, oversample):
     """Aggregate the common subpixel coverage to native fractional pixel weights."""
     _require_host_photometry(psf, source_position)
-    with jax.enable_x64():  # precision-ok: host build of native exact-coverage weights
+
+    def build():
         _, weights, sy, sx, factor = _rule_samples(
             rule, psf, source_position, oversample
         )
@@ -1017,6 +1021,8 @@ def _rule_weights(rule, psf, source_position, oversample):
         collected = integrate_footprints(coverage, footprint_overlap(subpixels, pixels))
         native = collected.density("grid").data
         return jax.lax.dynamic_update_slice(jnp.zeros(psf.grid.shape), native, (sy, sx))
+
+    return host_build(build, what="the native coverage weights")
 
 
 def _stellar_samples(data, sg, planet_grid, sy, sx, shape, factor):
@@ -1428,16 +1434,19 @@ def ring_symmetrized(image, grid=None, n_theta=None):
     ratio = (grid.step * pf.lod_to_arcsec(pf.reference_wavelength_nm)) / (
         sg.step * sf.lod_to_arcsec(sf.reference_wavelength_nm)
     )
-    with jax.enable_x64():  # precision-ok: host build of the stellar ring map
+
+    def build(data):
         data = jnp.asarray(
-            image.data,
-            dtype=jnp.float64,  # precision-ok: host faint stellar map
+            data,
+            dtype=jnp.float64,  # precision-ok: PREC-3 host faint stellar map
         )
         profile = azimuthal_mean_profile(data, center, jnp.asarray(radii), n_theta)
         rows, cols = jnp.indices(grid.shape)
         stellar_radius = jnp.hypot(rows - grid.center_y, cols - grid.center_x) * ratio
         symmetric = interp_linear(stellar_radius, jnp.asarray(radii), profile)
-        symmetric = jnp.where(stellar_radius <= radii[-1], symmetric, 0.0) * ratio**2
+        return jnp.where(stellar_radius <= radii[-1], symmetric, 0.0) * ratio**2
+
+    symmetric = host_build(build, image.data, what="the stellar ring map")
     return replace(image, data=symmetric, grid=grid)
 
 
@@ -2052,10 +2061,11 @@ def _performance_curves(
     angular_ratio = pf.lod_to_arcsec(pf.reference_wavelength_nm) / sf.lod_to_arcsec(
         sf.reference_wavelength_nm
     )
-    tau, area = [], []
-    leakage = np.empty((len(stellars), len(separations)))
     _require_host_photometry(images, stellars, locations)
-    with jax.enable_x64():  # precision-ok: host build of faint-leakage records
+
+    def build():
+        tau, area = [], []
+        leakage = np.empty((len(stellars), len(separations)))
         circular_ring = (
             leakage_rule == RING_RULE
             and isinstance(rule, Circular)
@@ -2117,7 +2127,7 @@ def _performance_curves(
                         azimuthal_mean_profile(
                             jnp.asarray(
                                 image.data,
-                                dtype=jnp.float64,  # precision-ok: host ring photometry
+                                dtype=jnp.float64,  # precision-ok: PREC-3 host ring map
                             ),
                             (image.grid.center_y, image.grid.center_x),
                             jnp.asarray(separations * angular_ratio / image.grid.step),
@@ -2128,6 +2138,9 @@ def _performance_curves(
                     for image in stellars
                 ]
             )
+        return tau, area, leakage, density
+
+    tau, area, leakage, density = host_build(build, what="the faint-leakage records")
     contrast = np.divide(
         density * area,
         tau,
