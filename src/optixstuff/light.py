@@ -8,7 +8,8 @@ Status 0 means known, and combining values combines their words bit by bit.
 There are two kinds of bits:
 
 - *Unknown*: the value of this pixel cannot be computed, so a read of the pixel
-  stops. Bits 0 to 15 are of this kind, and so is bit 31.
+  stops. Bits 0 to 15 are of this kind, and so is bit 31. A value that is not
+  finite always carries ``optixstuff.status.NONFINITE``, which is one of them.
 - *Left out*: the value is right for everything it includes, and something is
   not included. A read goes on and reports it. Bits 16 to 30 are of this kind.
 
@@ -17,6 +18,7 @@ A reason that nobody has named yet therefore still has a kind.
 
 from collections.abc import Iterable
 from dataclasses import replace
+from operator import index
 from typing import Literal, Self
 
 import equinox as eqx
@@ -29,7 +31,8 @@ from hwoutils.precision import float_dtype, require_float64
 from jaxtyping import Array, ArrayLike
 
 from optixstuff.grids import PixelGrid
-from optixstuff.spectral import Band, Quadrature, SpectralBreaks, within_band
+from optixstuff.spectral import Band, Quadrature, SpectralBreaks
+from optixstuff.status import NONFINITE
 
 __all__ = [
     "AXES",
@@ -96,17 +99,45 @@ def _as_float64(value) -> Array:
     return as_float_leaf(value).astype(float_dtype())
 
 
+def _as_words(status) -> Array:
+    """Store integer status words in 32 bits, refusing one that does not fit."""
+    words = jnp.asarray(status)
+    if not jnp.issubdtype(words.dtype, jnp.integer):
+        raise TypeError("status must hold integer words, with 0 for known")
+    if is_concrete(words):
+        host = np.asarray(words)
+        if np.any((host < -(1 << 31)) | (host >= 1 << 32)):
+            raise ValueError("a status word must fit in 32 bits")
+    return words.astype(jnp.int32)
+
+
+def _nonfinite(data) -> Array:
+    """Return the word NONFINITE where a value is not finite, and 0 elsewhere."""
+    return jnp.where(jnp.isfinite(data), 0, NONFINITE).astype(jnp.int32)
+
+
 class Image(eqx.Module):
     """Values on a pixel grid, each with a status word.
 
     ``axes`` names the axes to the left of (y, x), counted from the right. An
     axis without a name in ``axes`` is absent, which means that the image is
-    the same along it. The constructor wants a name for every axis it is
-    given. ``jax.vmap`` then adds its axis on the left, without a name, and the
-    names that were there stay true. To name the mapped axis, use
-    ``dataclasses.replace(image, axes=("source", *image.axes))``. To map over
-    an axis that has a name, drop the name first thing inside the mapped
-    function.
+    the same along it. The constructor wants a name for every axis.
+
+    An axis without a name sits to the left of all named ones, and
+    ``jax.vmap`` adds one there. To map over sources, leave the result on the
+    left (``out_axes=0``) and name it before summing over anything::
+
+        images = jax.vmap(one_source)(offsets)
+        images = dataclasses.replace(images, axes=("source", *images.axes))
+
+    To map over an axis that has a name, take its name out of ``axes`` first
+    thing inside the mapped function. An array whose axes were moved by hand,
+    or by another ``out_axes``, keeps its old names. If two of the moved axes
+    have the same length, nothing in the image shows it, and sums are wrong.
+
+    A value that is not finite stays as it is and is marked. A producer with a
+    singular calculation guards its input before that calculation: a NaN that
+    is only masked later still spoils a reverse derivative.
 
     Attributes:
         data: Values, shape (..., ny, nx), 64-bit.
@@ -142,10 +173,8 @@ class Image(eqx.Module):
                 unit, or None.
         """
         self.data = _as_float64(data)
-        words = jnp.asarray(status)
-        if not jnp.issubdtype(words.dtype, jnp.integer):
-            raise TypeError("status must hold integer words, with 0 for known")
-        self.status = jnp.broadcast_to(words.astype(jnp.int32), self.data.shape)
+        words = jnp.broadcast_to(_as_words(status), self.data.shape)
+        self.status = words | _nonfinite(self.data)
         self.grid = grid
         self.axes = tuple(axes)
         self.measure = measure
@@ -153,12 +182,7 @@ class Image(eqx.Module):
 
     def __check_init__(self):
         """Refuse shapes, names, measures and cutoffs that contradict each other."""
-        if self.data.shape[-2:] != self.grid.shape:
-            raise ValueError(
-                f"data of shape {self.data.shape} does not end in the grid's "
-                f"shape {self.grid.shape}"
-            )
-        if self.data.ndim != 2 + len(self.axes):
+        if self._count_unnamed():
             raise ValueError(
                 f"{self.data.ndim - 2} axes left of (y, x) have the names "
                 f"{self.axes}: give one name per axis"
@@ -166,8 +190,11 @@ class Image(eqx.Module):
         _check_axes(self.axes)
         if len(set(self.axes)) != len(self.axes):
             raise ValueError(f"the axis names {self.axes} repeat")
-        if holds_tracer(self.grid.basis):
-            raise ValueError("an image needs a grid whose pitch is not traced")
+        sky = self.grid.orientation
+        if holds_tracer((self.grid.basis, sky and sky.pa_y_deg)):
+            raise ValueError(
+                "an image needs a grid whose pitch and roll are not traced"
+            )
         if self.measure not in ("total", "density"):
             raise ValueError(
                 f'measure must be "total" or "density", got {self.measure!r}'
@@ -177,6 +204,17 @@ class Image(eqx.Module):
                 raise ValueError("only a density has a cutoff")
             if not 0 < self.cutoff < float("inf"):
                 raise ValueError("cutoff must be positive and finite")
+
+    def _count_unnamed(self) -> int:
+        """Count the axes left of the named ones, and refuse a shape that lost one."""
+        unnamed = self.data.ndim - 2 - len(self.axes)
+        if self.data.shape[-2:] != self.grid.shape or unnamed < 0:
+            raise ValueError(
+                f"data of shape {self.data.shape} do not hold the axes {self.axes} "
+                f"and end in the grid's shape {self.grid.shape}; a named axis that "
+                "is mapped away must leave axes"
+            )
+        return unnamed
 
     def weigh(self, axis: str, weights: ArrayLike) -> "Image":
         """Sum along a named axis with weights, and combine the status along it.
@@ -193,15 +231,13 @@ class Image(eqx.Module):
             The image without that axis, with the same measure and cutoff.
         """
         _check_axes((axis,))
-        weights = jnp.asarray(weights)
+        weights = _as_float64(weights)
+        unnamed = self._count_unnamed()
         if weights.ndim != 1:
             raise ValueError("weights must have one axis; map over more with vmap")
         if axis not in self.axes:
             scaled = self.data * jnp.sum(weights)
-            return eqx.tree_at(lambda image: image.data, self, scaled)
-        unnamed = self.data.ndim - 2 - len(self.axes)
-        if unnamed < 0:
-            raise ValueError(f"one of the axes {self.axes} was mapped away")
+            return self._with(scaled, self.status)
         if unnamed:
             return jax.vmap(lambda image: image.weigh(axis, weights))(self)
         at = self.axes.index(axis)
@@ -219,6 +255,9 @@ class Image(eqx.Module):
     def __add__(self, other: "Image") -> "Image":
         """Add an image of the same kind, and combine the status of the two.
 
+        Named axes must have equal lengths, one included. Only the unnamed axes
+        on the left broadcast.
+
         Args:
             other: Image on the same grid, with the same axes, measure and cutoff.
 
@@ -233,10 +272,18 @@ class Image(eqx.Module):
                 raise ValueError(f"cannot add images with {name} {mine!r} and {its!r}")
         if not self.grid.same_registration(other.grid):
             raise ValueError("cannot add images on different grids")
+        mine = self.data.shape[self._count_unnamed() :]
+        its = other.data.shape[other._count_unnamed() :]
+        if mine != its:
+            raise ValueError(f"cannot add images with named axes of {mine} and {its}")
+        return self._with(self.data + other.data, self.status | other.status)
+
+    def _with(self, data, status) -> "Image":
+        """Replace values and status, also of a batch, and mark nonfinite values."""
         return eqx.tree_at(
             lambda image: (image.data, image.status),
             self,
-            (self.data + other.data, self.status | other.status),
+            (data, status | _nonfinite(data)),
         )
 
 
@@ -245,6 +292,10 @@ class BandRule(eqx.Module):
 
     The weights carry the width of the band and nothing else. Throughput and
     detector response are factors of the integrand, evaluated at the nodes.
+
+    The rule is fixed in a fit: derivatives in its nodes or weights are not
+    supported. Values are checked where they are concrete, so build a rule
+    outside a compiled function.
 
     Attributes:
         nodes_nm: Increasing wavelength nodes in nm, shape (Q,).
@@ -259,14 +310,17 @@ class BandRule(eqx.Module):
 
     def __check_init__(self):
         """Refuse a rule that does not integrate over its own band."""
+        low, high, width = self.band.low_nm, self.band.high_nm, self.band.width_nm
+        if width == 0:
+            raise ValueError("a band rule needs a band of positive width")
         if self.nodes_nm.ndim != 1 or self.nodes_nm.shape != self.weights_nm.shape:
             raise ValueError("nodes_nm and weights_nm must both have shape (Q,)")
         if is_concrete(self.nodes_nm, self.weights_nm):
             nodes, weights = np.asarray(self.nodes_nm), np.asarray(self.weights_nm)
-            low, high, width = self.band.low_nm, self.band.high_nm, self.band.width_nm
-            if not np.all(within_band(nodes, low, high)) or np.any(np.diff(nodes) <= 0):
+            inside = np.all((nodes >= low) & (nodes <= high))
+            if not (inside and np.all(np.diff(nodes) > 0)):
                 raise ValueError("the nodes must increase and lie inside the band")
-            if np.any(weights < 0) or not same(weights.sum(), width):
+            if not np.all(weights >= 0) or not same(weights.sum(), width):
                 raise ValueError(
                     f"the weights must be nonnegative and sum to {width} nm, the "
                     "width of the band; a throughput does not belong in them"
@@ -314,20 +368,27 @@ class BandRule(eqx.Module):
         report a number computed with it.
 
         Args:
-            n: Number of nodes, from 1 to the size of this rule.
+            n: Number of nodes, an integer from 1 to the size of this rule.
 
         Returns:
-            The coarse rule. It can be built inside a compiled function.
+            The coarse rule, or this rule itself at its full size. It can be built
+            inside a compiled function.
         """
-        if not 1 <= n <= self.nodes_nm.size:
-            raise ValueError(f"n must be from 1 to {self.nodes_nm.size}, got {n}")
+        n, size = index(n), self.nodes_nm.size
+        if not 1 <= n <= size:
+            raise ValueError(f"n must be from 1 to {size}, got {n}")
+        if n == size:
+            return self
         # Multiplication by wavelength, restricted to the polynomials of degree below
-        # n, has the Gauss nodes as eigenvalues (Golub and Welsch 1969).
+        # n, has the Gauss nodes as eigenvalues (Golub and Welsch 1969). The columns
+        # are Chebyshev polynomials times the root of the weights.
         center, half = self.band.center_nm, self.band.width_nm / 2
-        scaled = jnp.clip((self.nodes_nm - center) / half, -1, 1)
-        chebyshev = jnp.cos(jnp.arccos(scaled)[:, None] * jnp.arange(n))
+        scaled = (self.nodes_nm - center) / half
         root = jnp.sqrt(self.weights_nm)
-        basis, _ = jnp.linalg.qr(root[:, None] * chebyshev)
+        columns = [root, scaled * root]
+        for _ in range(2, n):
+            columns.append(2 * scaled * columns[-1] - columns[-2])
+        basis, _ = jnp.linalg.qr(jnp.stack(columns[:n], axis=1))
         nodes, vectors = jnp.linalg.eigh(basis.T @ (scaled[:, None] * basis))
         weights = (root @ basis @ vectors) ** 2
         return BandRule(center + half * nodes, weights, self.band)

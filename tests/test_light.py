@@ -14,9 +14,10 @@ from jax.test_util import check_grads
 
 from optixstuff import light
 from optixstuff.grids import Image as Samples
-from optixstuff.grids import Measure, PixelGrid, resample
+from optixstuff.grids import Measure, PixelGrid, SkyOrientation, resample
 from optixstuff.light import BandRule, Image, Pose, Wavefront
 from optixstuff.spectral import Band
+from optixstuff.status import NONFINITE
 
 GRID = PixelGrid.regular((4, 5), 0.1, "arcsec")
 BAND = Band(500.0, 560.0)
@@ -49,6 +50,12 @@ def test_an_image_must_say_what_is_known():
     assert image.data.dtype == jnp.float64
     assert image.status.dtype == jnp.int32
     assert image.status.shape == GRID.shape
+    # A word keeps all its 32 bits, and one that has more is refused.
+    top = Image(data, 1 << 31, GRID, (), "total")
+    assert np.all(top.status == np.iinfo(np.int32).min)
+    for wide in (1 << 32, -(1 << 31) - 1):
+        with pytest.raises(ValueError, match="32 bits"):
+            Image(data, wide, GRID, (), "total")
 
 
 @pytest.mark.parametrize(
@@ -78,15 +85,19 @@ def test_an_image_refuses_a_false_description(change, message):
         Image(**{**parts, **change})
 
 
-def test_an_image_refuses_a_traced_pitch():
-    """Fails if a traced pitch leaves its transformation as static data."""
+def test_an_image_refuses_a_traced_grid():
+    """Fails if a traced pitch or roll leaves its transformation as static data."""
 
-    def draw(step):
-        grid = PixelGrid.regular(GRID.shape, step, "arcsec")
-        return Image(jnp.ones(GRID.shape), 0, grid, (), "total").data
+    def draw(step, roll_deg):
+        sky = SkyOrientation(roll_deg)
+        grid = PixelGrid.regular(GRID.shape, step, "arcsec", orientation=sky)
+        return Image(jnp.ones(GRID.shape), 0, grid, (), "total")
 
+    assert draw(0.1, 27.0).grid.orientation.pa_y_deg == 27.0
     with pytest.raises(ValueError, match="not traced"):
-        jax.jit(draw)(0.1)
+        jax.vmap(lambda step: draw(step, 27.0))(jnp.array([0.1, 0.2]))
+    with pytest.raises(ValueError, match="not traced"):
+        jax.vmap(lambda roll: draw(0.1, roll))(jnp.array([27.0, 67.0]))
 
 
 def test_the_two_kinds_of_status():
@@ -195,8 +206,87 @@ def test_names_stay_true_under_vmap():
         return replace(image, axes=image.axes[1:]).weigh("node", weights)
 
     _same(jax.vmap(drop)(named).data, np.einsum("epnij,n->epij", data, weights))
-    with pytest.raises(ValueError, match="mapped away"):
-        jax.vmap(lambda image: image.weigh("node", weights))(named)
+    # A name whose axis was mapped away is refused in both branches and in a sum.
+    for read in (
+        lambda image: image.weigh("node", weights),
+        lambda image: image.weigh("mode", weights),
+        lambda image: image + image,
+    ):
+        with pytest.raises(ValueError, match="mapped away"):
+            jax.vmap(read)(named)
+
+
+@vv.case("image-registration", "code-verification")
+def test_sources_and_nodes_of_equal_number_keep_their_words():
+    """Two sources at two nodes, with one bad entry: the second node of the first.
+
+    The lengths are equal, so only the names can tell the axes apart. The sums
+    over nodes are 1 + 2 x 2 and 10 + 2 x 20. Fails if the documented way to
+    map over sources, or over a named axis, puts a word on the wrong sum.
+    """
+    grid = PixelGrid.regular((1, 1), 0.1, "arcsec")
+    values = jnp.array([[1.0, 2.0], [10.0, 20.0]])[..., None, None]
+    words = jnp.array([[0, light.PIXEL_UNKNOWN], [0, 0]])[..., None, None]
+
+    @jax.jit
+    def stack(values, words):
+        one = jax.vmap(lambda v, w: Image(v, w, grid, ("node",), "total"))
+        images = one(values, words)
+        return replace(images, axes=("source", *images.axes))
+
+    def check(image, axes, data, bad):
+        assert image.axes == axes
+        np.testing.assert_array_equal(image.data[..., 0, 0], data)
+        np.testing.assert_array_equal(light.is_unknown(image.status[..., 0, 0]), bad)
+
+    images, weights = stack(values, words), jnp.array([1.0, 2.0])
+    check(images.weigh("node", weights), ("source",), [5, 50], [True, False])
+    check(images.weigh("source", weights), ("node",), [21, 42], [False, True])
+
+    def over_nodes(image):
+        return replace(image, axes=("source",)).weigh("source", weights)
+
+    mapped = jax.vmap(over_nodes, in_axes=1)(images)
+    named = replace(mapped, axes=("node",))
+    check(named, ("node",), [21, 42], [False, True])
+
+
+@vv.case("image-registration", "code-verification")
+@pytest.mark.parametrize("wrap", [lambda f: f, jax.jit], ids=["plain", "compiled"])
+def test_a_value_that_is_not_finite_is_never_called_known(wrap):
+    """Fails if NaN or infinity leaves an operation with a clean word, or is replaced.
+
+    The bad value comes from the data, from a weight and from an overflow, in
+    the constructor, both branches of weigh and a sum. Other bits stay.
+    """
+    data = np.ones((2, *GRID.shape))
+    data[0, 1, 2], data[0, 2, 3] = np.nan, np.inf
+    word, large = light.SOURCE_LEFT_OUT, np.finfo(float).max
+
+    @wrap
+    def build(data, weights, scale):
+        image = Image(data, word, GRID, ("node",), "total")
+        whole = Image(
+            scale * jnp.ones((2, *GRID.shape)), word, GRID, ("node",), "total"
+        )
+        return {
+            "built": image,
+            "summed": image.weigh("node", jnp.array([0.0, 1.0])),
+            "scaled": image.weigh("mode", jnp.array([0.0, 1.0])),
+            "added": image + whole,
+            "bad weight, summed": whole.weigh("node", weights),
+            "bad weight, scaled": whole.weigh("mode", weights),
+            "overflow": whole + whole,
+        }
+
+    images = build(data, jnp.array([1.0, np.nan]), large)
+    for name, image in images.items():
+        values, words = np.asarray(image.data), np.asarray(image.status)
+        bad = ~np.isfinite(values)
+        assert bad.any(), name
+        np.testing.assert_array_equal(words, np.where(bad, word | NONFINITE, word))
+    assert np.isnan(images["built"].data[0, 1, 2])
+    assert (~np.isfinite(images["summed"].data)).sum() == 2
 
 
 def test_sums_refuse_what_would_make_the_image_false():
@@ -208,6 +298,9 @@ def test_sums_refuse_what_would_make_the_image_false():
         "measure": replace(image, measure="total", cutoff=None),
         "cutoff": replace(image, cutoff=3.0),
         "grids": replace(image, grid=moved),
+        "named axes": Image(
+            np.ones((1, *GRID.shape)), 0, GRID, ("node",), "density", 2.0
+        ),
     }
     for message, other in others.items():
         with pytest.raises(ValueError, match=message):
@@ -221,6 +314,14 @@ def test_sums_refuse_what_would_make_the_image_false():
         image.weigh("nodes", np.ones(3))
     with pytest.raises(ValueError, match="one axis"):
         image.weigh("node", 2.0)
+    for axis in ("node", "mode"):
+        with pytest.raises(TypeError, match="complex"):
+            image.weigh(axis, np.ones(3) * 1j)
+    # Narrow weights widen before they are summed, whether the axis is there or not.
+    narrow = np.array([1.0, 1e-8, -1.0], np.float32)
+    present, absent = (image.weigh(axis, narrow) for axis in ("node", "mode"))
+    _same(present.data, absent.data[0])
+    assert np.all(present.data > 0)
 
 
 @vv.case("image-registration", "code-verification")
@@ -321,8 +422,7 @@ def test_coarse_keeps_the_sums_of_its_rule(breaks):
         np.testing.assert_allclose(own[:-1], kept[:-1], rtol=0, atol=roundoff)
         if n < size:
             assert abs(own[-1] - kept[-1]) > 1e6 * roundoff
-    _same(coarse.nodes_nm, rule.nodes_nm, 64)
-    _same(coarse.weights_nm, rule.weights_nm, 64)
+    assert coarse is rule
 
 
 @vv.case("spectral-quadrature", "code-verification")
@@ -348,6 +448,22 @@ def test_coarse_misses_an_integrand_that_jumps():
         assert 0.1 < abs(value - exact) < (4.0 + 3.5) * widest
 
 
+def test_coarse_of_a_rule_with_nodes_on_the_band_edges():
+    """Fails if a node at an edge is moved, or a coarse one lands outside.
+
+    The trapezoid rule is the case with weight on both edges. Two nodes match
+    its sums of 1, x, x^2 and x^3 over the band scaled to -1 to 1: for five
+    nodes the second moment is 3/8 of the width and the odd ones vanish.
+    """
+    nodes = np.linspace(BAND.low_nm, BAND.high_nm, 5)
+    rule = BandRule(nodes, 15.0 * np.array([0.5, 1, 1, 1, 0.5]), BAND)
+    coarse = rule.coarse(2)
+    _same(coarse.nodes_nm, 530.0 + 30.0 * np.sqrt(0.375) * np.array([-1, 1]))
+    _same(coarse.weights_nm, np.array([30.0, 30.0]))
+    for n in range(1, 5):
+        assert rule.coarse(n).nodes_nm.size == n
+
+
 def test_coarse_runs_inside_a_compiled_function():
     """Fails if a traced rule cannot give its coarse one, or gives another."""
     rule = BandRule.from_band(BAND, order=4, breaks_nm=(512.0,), field_lod=20.0)
@@ -364,9 +480,14 @@ def test_a_rule_integrates_over_its_own_band_only():
     for n in (0, 5):
         with pytest.raises(ValueError, match="from 1 to 4"):
             rule.coarse(n)
+    with pytest.raises(TypeError):
+        rule.coarse(1.5)
+    with pytest.raises(ValueError, match="positive width"):
+        BandRule([500.0], [0.0], Band(500.0, 500.0))
     with pytest.raises(ValueError, match="throughput"):
         BandRule(rule.nodes_nm, 0.4 * rule.weights_nm, BAND)
-    for nodes in (rule.nodes_nm + 60.0, rule.nodes_nm[::-1]):
+    beside = rule.nodes_nm.at[0].set(BAND.low_nm - 5e-5)
+    for nodes in (rule.nodes_nm + 60.0, rule.nodes_nm[::-1], beside):
         with pytest.raises(ValueError, match="inside the band"):
             BandRule(nodes, rule.weights_nm, BAND)
     with pytest.raises(ValueError, match="shape"):
