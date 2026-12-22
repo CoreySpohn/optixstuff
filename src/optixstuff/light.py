@@ -529,12 +529,13 @@ class Wavefront(eqx.Module):
             ValueError: If the optic lacks one of these modes.
         """
         names = tuple(names)
-        unknown = [name for name in self.names if name not in names]
+        places = {name: i for i, name in enumerate(names)}
+        unknown = [name for name in self.names if name not in places]
         if unknown:
             raise ValueError(
                 f"the wavefront has the modes {unknown}, and the optic has {names}"
             )
-        rows = np.array([names.index(name) for name in self.names], dtype=np.int32)
+        rows = np.array([places[name] for name in self.names], dtype=np.int32)
 
         def fill(values):
             return jnp.zeros((len(names), *values.shape[1:])).at[rows].set(values)
