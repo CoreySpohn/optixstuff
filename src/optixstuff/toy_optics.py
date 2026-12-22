@@ -99,7 +99,7 @@ class ToyCoronagraph(AbstractOptics):
 
     @property
     def support(self) -> Support:
-        """Four lambda/D, and twice the largest Airy rings of the stop beyond that.
+        """Four lambda/D, and twice the largest Airy ring of the stop beyond that.
 
         For the toy alone the rings are a bound: without a wavefront no source at any
         position exceeds them. The factor of two is room for a wavefront of up to about
@@ -112,10 +112,10 @@ class ToyCoronagraph(AbstractOptics):
         rings = 0.7 * self.stop / (np.pi**2 * radius_lod**3)
         leak = 2 * rings * arcsec_to_lambda_d(1.0, nm, self.diameter_m) ** 2
         basis = (
-            "twice the bound of the rings of an Airy pattern, which fall as the cube "
-            "of the distance, for a tenth of a wave or less"
+            "twice the bound of the rings of an Airy pattern at the radius, for a "
+            "tenth of a wave or less"
         )
-        return Support(radius_lod * self._lod_arcsec(nm), leak, basis, falloff=3.0)
+        return Support(radius_lod * self._lod_arcsec(nm), leak, basis)
 
     def cells(self, grid: PixelGrid) -> PixelGrid:
         """Return square cells of 0.8 lambda/D that cover ``grid`` and the support."""

@@ -48,53 +48,45 @@ class Support(eqx.Module):
     """An estimate of how much of a source's light falls far from the source.
 
     For a source of unit light, the image is about ``leak_estimate_per_arcsec2`` or
-    less at ``radius_arcsec`` from the place where the source belongs, and farther out
-    it falls as the distance to the power ``-falloff``. :meth:`density` is that curve.
+    less everywhere beyond ``radius_arcsec`` from the place where the source belongs.
     **It is not a bound.** An optic can only try some positions, wavelengths and
-    wavefronts, and a source just outside its data can be worse than all of them.
+    wavefronts, and a source just outside its data can be worse than all of them. Far
+    from the source it is a great overestimate, because the light of a real pupil falls
+    with the distance.
 
-    An optic uses it for a source that it cannot place: inside the radius the image
-    is unknown, and outside it the light is left out. The flux of the source times the
-    density times the area of a pixel is then the size of what a pixel may miss. A
-    reader reports it beside the noise. A reader that needs a guarantee treats
-    everything that is left out as unknown.
+    An optic uses the radius for a source that it cannot place: inside it the image is
+    unknown, and outside it the light is left out. A reader that needs a guarantee
+    treats everything that is left out as unknown.
 
     A value that is not finite or is negative estimates nothing. It is refused, or, in
-    a compiled function, taken as infinite, and a falloff as zero.
+    a compiled function, taken as infinite.
 
     Attributes:
         radius_arcsec: Radius in arcsec inside which nothing is said.
-        leak_estimate_per_arcsec2: Density expected at most at the radius, for unit
+        leak_estimate_per_arcsec2: Largest density expected beyond the radius, for unit
             light.
         basis: How the estimate was made and what it covers, for a person to read: the
-            positions, wavelengths and wavefronts that were tried, the reason for the
-            falloff, and any margin.
-        falloff: How fast the density falls. The rings of a clear round pupil fall with
-            3. At 0 it does not fall, and the leak is then the largest density anywhere
-            beyond the radius: far from the source that is a great overestimate.
+            positions, wavelengths and wavefronts that were tried, and any margin.
     """
 
     radius_arcsec: Array
     leak_estimate_per_arcsec2: Array
     basis: str = eqx.field(static=True)
-    falloff: Array
 
-    def __init__(self, radius_arcsec, leak_estimate_per_arcsec2, basis, falloff=0.0):
+    def __init__(self, radius_arcsec, leak_estimate_per_arcsec2, basis):
         """Store an estimate and where it comes from.
 
         Args:
             radius_arcsec: Radius in arcsec.
-            leak_estimate_per_arcsec2: Density at the radius for unit light.
+            leak_estimate_per_arcsec2: Density beyond the radius for unit light.
             basis: How the estimate was made and what it covers.
-            falloff: Power of the distance with which the density falls.
         """
         if not isinstance(basis, str) or not basis.strip():
             raise ValueError("basis must say how the estimate was made")
         self.basis = basis
-        for name, value, none in (
-            ("radius_arcsec", radius_arcsec, jnp.inf),
-            ("leak_estimate_per_arcsec2", leak_estimate_per_arcsec2, jnp.inf),
-            ("falloff", falloff, 0.0),
+        for name, value in (
+            ("radius_arcsec", radius_arcsec),
+            ("leak_estimate_per_arcsec2", leak_estimate_per_arcsec2),
         ):
             value = _as_float64(value)
             if value.shape != ():
@@ -102,22 +94,7 @@ class Support(eqx.Module):
             if is_concrete(value) and not 0 <= float(value) < np.inf:
                 raise ValueError(f"{name} must be finite and not negative")
             known = (value >= 0) & (value < jnp.inf)
-            setattr(self, name, jnp.where(known, value, none))
-
-    def density(self, distance_arcsec: ArrayLike) -> Array:
-        """Return the density expected at most at a distance from the source.
-
-        Args:
-            distance_arcsec: Distances in arcsec, of any shape.
-
-        Returns:
-            Density per square arcsec for unit light. Inside the radius it is the one
-            at the radius, where the estimate says nothing.
-        """
-        distance = _as_float64(distance_arcsec)
-        far = distance > self.radius_arcsec
-        ratio = jnp.where(far, self.radius_arcsec / jnp.where(far, distance, 1.0), 1.0)
-        return self.leak_estimate_per_arcsec2 * ratio**self.falloff
+            setattr(self, name, jnp.where(known, value, jnp.inf))
 
 
 class AbstractOptics(eqx.Module):

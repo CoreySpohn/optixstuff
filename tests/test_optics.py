@@ -296,35 +296,29 @@ def test_a_support_that_estimates_nothing_is_refused_or_infinite():
     for bad in ((-1.0, 0.0), (1.0, np.inf), (np.nan, 0.0), ([1.0, 2.0], 0.0)):
         with pytest.raises(ValueError, match="must be"):
             Support(*bad, "a test")
-    with pytest.raises(ValueError, match="falloff must be"):
-        Support(1.0, 0.0, "a test", falloff=-3.0)
     with pytest.raises(ValueError, match="basis"):
         Support(1.0, 0.0, " ")
 
     @jax.jit
-    def traced(radius, leak, falloff):
-        support = Support(radius, leak, "x", falloff)
-        return support.density(jnp.array([0.0, 1.0, 10.0, jnp.nan]))
+    def traced(radius, leak):
+        support = Support(radius, leak, "x")
+        return support.radius_arcsec, support.leak_estimate_per_arcsec2
 
-    np.testing.assert_allclose(traced(1.0, 2.0, 3.0), [2.0, 2.0, 0.002, 2.0])
-    np.testing.assert_array_equal(traced(1.0, 2.0, np.nan), 2.0)
-    np.testing.assert_array_equal(traced(-1.0, 2.0, 3.0), 2.0)
-    np.testing.assert_array_equal(traced(1.0, np.nan, 3.0), np.inf)
+    assert traced(1.0, 2.0) == (1.0, 2.0)
+    assert traced(-1.0, np.nan) == (np.inf, np.inf)
 
 
 def test_the_support_of_the_toy_follows_its_rings():
-    """Fails if the estimate is flat, too low, or more than 2.5 times the rings.
+    """Fails if the estimate is less than twice the rings, or far above them.
 
-    From 4 to 60 lambda/D the largest of the closed-form rings in each stretch of two
-    lambda/D is about half of the estimate, which holds a factor of two as margin.
+    It is twice the envelope of the rings at 4 lambda/D, and the first ring beyond that
+    touches the envelope a little farther out.
     """
     nm = BAND.high_nm
-    far = np.linspace(4.0, 60.0, 5601).reshape(-1) * lambda_d_to_arcsec(1.0, nm, 6.0)
+    far = np.linspace(4.0, 60.0, 5601) * lambda_d_to_arcsec(1.0, nm, 6.0)
     top = (float(TOY.period_arcsec) / 2, 0.0)
     rings = closed_form(TOY, top, nm, top[0] + far, 0.0)
-    ratio = np.asarray(TOY.support.density(far)) / np.where(rings > 0, rings, np.nan)
-    for part in np.array_split(ratio, 28):
-        assert 1.99 < np.nanmin(part) < 2.5
+    assert 2 < TOY.support.leak_estimate_per_arcsec2 / rings.max() < 4
 
 
 def test_the_toy_can_be_designed():
