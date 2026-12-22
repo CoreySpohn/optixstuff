@@ -13,6 +13,7 @@ from conftest import make_instrument, make_linear_speckle, synthetic_coronagraph
 from hwoutils.epoch import Epoch
 from hwoutils.leaves import canonical
 from hwoutils.numerics import roundoff
+from hwoutils.random import poisson
 from hwoutils.testing import assert_precision_closed, precision_pair, ulps
 from test_disperser import _lenslet
 
@@ -59,9 +60,8 @@ def test_stellar_samples_precision_closed(same_grid):
     assert_precision_closed(samples, jnp.ones(stellar.shape, dtype=jnp.float32))
 
 
-def _deterministic_poisson(key, lam, shape=None, *, method):
+def _deterministic_poisson(key, lam, shape=None):
     """Return integer fixture means while exercising the caller's mean arithmetic."""
-    assert method == "approximate"
     values = lam if shape is None else jnp.broadcast_to(lam, shape)
     return values.astype(jnp.int32)
 
@@ -834,12 +834,10 @@ def test_forward_precision_closed(group, entry, monkeypatch):
         detector, key, rates, plan = args
         source_key = jax.random.split(key, 4)[0] if entry == "draw" else key
         # Uniform band illumination supplies an independent mean at each pixel.
-        expected = jax.random.poisson(
-            source_key, jnp.full((1, 2, 2), 12.0), method="approximate"
-        )
+        expected = poisson(source_key, jnp.full((1, 2, 2), 12.0))
         assert np.all(np.asarray(expected) > 0)
         np.testing.assert_array_equal(compare(detector, key, rates, plan), expected)
-        monkeypatch.setattr(jax.random, "poisson", _deterministic_poisson)
+        monkeypatch.setattr("optixstuff.detector.poisson", _deterministic_poisson)
     try:
         assert_precision_closed(fn, *canonical(args, precision="float32"))
     except TypeError as error:
@@ -865,23 +863,9 @@ def test_forward_precision_closed(group, entry, monkeypatch):
         precision_pair(compare, args, bound=bound)
 
 
-def test_approximate_poisson_precision_closed():
-    """Fails if the float32 sampler widens even with a 32-bit count output.
-
-    JAX chooses the computation width from both the mean and the output.
-    Request int32 counts explicitly. Inline
-    nested jits so the trace sees the arithmetic after type promotion.
-    JAX passes weak float64 literals to jnp.where and casts them to float32
-    inside it. The draw tests above exercise the compiled sampler.
-    """
-    sample = partial(jax.random.poisson, method="approximate", dtype=jnp.int32)
-    with jax.disable_jit():
-        assert_precision_closed(sample, jax.random.key(0), jnp.float32(12))
-
-
 def test_noisy_draw_after_poisson(monkeypatch):
     """Check the nonzero gamma gain and Gaussian read term with separate keys."""
-    monkeypatch.setattr(jax.random, "poisson", _deterministic_poisson)
+    monkeypatch.setattr("optixstuff.detector.poisson", _deterministic_poisson)
     detector = ox.Detector(
         shape=(2, 2),
         pixel_scale_arcsec=0.01,
