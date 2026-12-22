@@ -20,7 +20,7 @@ class Spectrum(eqx.Module):
     sum of the spectrum that reaches into its neighbors and is negative in parts,
     because the measurement removed the width of the spots. Where the spectrum is flat
     the two agree. A line of 4.7 nm that takes 80 percent of the light, seen in channels
-    of 13 nm, lifts the channel next to it by 7 percent of the continuum. More light
+    of 13 nm, lifts the channel next to it by 8 percent of the continuum. More light
     makes the error bars smaller, and this difference stays.
 
     For a source with the flux ``f`` at ``nodes_nm``, in photons/s/m^2/nm at the
