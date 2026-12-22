@@ -121,12 +121,11 @@ def test_frame_conversion_and_native_geometry(frame):
     expected = 550e-9 / 7.2 * (180 / np.pi) * 3600
     actual = jax.jit(frame.lod_to_arcsec)(jnp.array(550.0))
     np.testing.assert_allclose(actual, expected, rtol=float(ulps(6, 1.0)), atol=0)
-    if actual.dtype == np.float64:
-        precision_pair(
-            frame.lod_to_arcsec,
-            (jnp.asarray(550.0),),
-            bound=float(ulps(6, np.float32(1.0))),
-        )
+    precision_pair(
+        frame.lod_to_arcsec,
+        (jnp.asarray(550.0),),
+        bound=float(ulps(6, np.float32(1.0))),
+    )
     grid = PixelGrid.focal(8, 0.25, frame)
     angular = grid.to_arcsec(550)
     assert angular.unit == "arcsec" and angular.frame == frame
@@ -164,7 +163,7 @@ def test_sky_orientation_parity_anchor_and_roundtrip():
 
     Floating-point basis. Allow 12 operations at vector scale for two
     rotations, their trigonometric values, products and pairwise sums. The
-    rotation products run in the lane dtype on host constants.
+    rotation products run in float64 on host constants.
     """
     orientation = SkyOrientation(0, -1)
     assert orientation.sky_to_detector(1, 0) == (-1, 0)
@@ -253,7 +252,7 @@ def test_cell_solid_angle_and_measures():
     """Fails if radiance integrates over square arcseconds or scales twice.
 
     Floating-point basis. The host angular constant is checked in float64.
-    Allow eight lane operations for the determinant, angular scaling and
+    Allow eight roundings for the determinant, angular scaling and
     density conversion, and 12 for the additional footprint sum.
     """
     # One full turn is 2*pi radians, 360 degrees, or 360*3600 arcseconds.
@@ -428,7 +427,7 @@ def test_band_limited_periodic_exactness(precision):
     """Fails on phase, axis, pixel-area, or sinc normalization errors.
 
     Basis: exact sinusoidal point values and analytic rectangular integrals;
-    200 epsilon allows DFT phase/reduction rounding in float32 and float64.
+    200 epsilon allows DFT phase/reduction rounding in float64.
     Rectangular odd/even axes, anisotropic spacing, and parity reversal cover
     distinct geometry failures using the same small transform structure.
     """
@@ -607,7 +606,6 @@ def test_band_limited_period_flux_and_nyquist(precision):
     )
 
 
-@pytest.mark.float64_only(reason="finite-difference gradient reference")
 def test_band_limited_jit_and_transpose_gradient():
     """Fails if tracing changes values or the data derivative is not linear.
 
@@ -703,7 +701,7 @@ def test_band_limited_airy_aperture(frame):
 
     The independent host-area reference stays in float64. Allow 32 float64
     operations at aperture area scale for the segment primitive and the
-    pairwise pixel sum. The Airy bounds apply to the lane's reconstructed flux.
+    pairwise pixel sum. The Airy bounds apply to the reconstructed flux.
     """
     from scipy.special import j0, j1
 
@@ -800,8 +798,8 @@ def test_band_limited_zero_wide_gaussian(frame, precision):
 
     Basis: sigma=0.8 lambda/D at (1,0), sampled at 0.5 on 24x24, has its
     nearest edge 6.25 sigma away. The omitted analytic mass is <2.1e-10;
-    Fourier truncation adds <1e-7 relative (float64 spike). The requested
-    16 float32 eps allowance covers reconstruction and rounding. Both target
+    Fourier truncation adds <1e-7 relative (float64 spike). Allow 2e-7
+    for reconstruction and rounding. Both target
     pitches partition the entire source footprint, so their exact box sums
     must agree. Point samples outside and boxes wholly outside are exactly
     zero; outside-centered straddlers must still integrate their overlap.
@@ -827,7 +825,7 @@ def test_band_limited_zero_wide_gaussian(frame, precision):
         np.testing.assert_allclose(
             result.sum(dtype=np.float64),
             source_sum,
-            rtol=16 * np.finfo(np.float32).eps,
+            rtol=2e-7,
             atol=0,
         )
         tx, ty = map(np.asarray, target.coordinates())
@@ -902,7 +900,6 @@ def test_band_limited_zero_clipped_boxes(precision):
             )
 
 
-@pytest.mark.float64_only(reason="finite-difference gradient reference")
 @pytest.mark.parametrize(
     ("measure", "reconstruction"),
     [

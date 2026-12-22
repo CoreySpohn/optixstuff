@@ -24,7 +24,6 @@ import optixstuff as ox
 
 pytestmark = [
     pytest.mark.slow(reason="independent repeated-exposure sampling"),
-    pytest.mark.float64_only(reason="bound detector scores require float64"),
 ]
 
 PIT_COUNT = 2**14

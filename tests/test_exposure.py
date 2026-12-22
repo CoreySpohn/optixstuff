@@ -97,7 +97,6 @@ def _on_shifted(time_d, source=EPOCH, target=SHIFTED):
     return event(time_d, epoch=source).on_epoch(target)
 
 
-@pytest.mark.float64_only(reason="adds the shift in binary64 on a float64 leaf")
 def test_on_epoch_adds_the_shift_exactly_and_round_trips():
     """Fails if the shift is subtracted, rounded, or the pedestal changes.
 
@@ -130,7 +129,7 @@ def test_on_epoch_for_one_instant_on_a_different_split_returns_the_event(precisi
 
     Two epochs for one instant with different splits (``jd1 + jd2`` of
     2460000.5 + 0.25 and 2460000.75 + 0) are equal, so the event is returned
-    itself with its bit-identical leaf in either precision, and the two events
+    itself with its bit-identical leaf, and the two events
     have equal treedefs. A scale mismatch raises. Exact.
     """
     first, second = Epoch(2460000.5, 0.25), Epoch(2460000.75, 0.0)
@@ -146,7 +145,6 @@ def test_on_epoch_for_one_instant_on_a_different_split_returns_the_event(precisi
         e.on_epoch(Epoch(3.0, 0.0, "utc"))
 
 
-@pytest.mark.float32_only(reason="a float32 leaf cannot carry a nonzero shift")
 def test_on_epoch_refuses_a_narrow_leaf_in_every_context():
     """Fails if a float32 leaf is shifted in float32, eagerly or inside a transform.
 
@@ -155,24 +153,28 @@ def test_on_epoch_refuses_a_narrow_leaf_in_every_context():
     the remedy; the remedy (restating the host date on the target epoch)
     builds the event directly.
     """
-    e = event()
+
+    def narrow_event(time):
+        return eqx.tree_at(lambda e: e.time_d, event(), time)
+
+    e = narrow_event(jnp.float32(5.0 + K))
     with pytest.raises(PrecisionError, match="original host date"):
         e.on_epoch(SHIFTED)
     with pytest.raises(PrecisionError):
         eqx.filter_jit(lambda x: x.on_epoch(SHIFTED).time_d)(e)
     with pytest.raises(PrecisionError):
-        jax.vmap(lambda t: event(t).on_epoch(SHIFTED).time_d)(jnp.arange(3.0))
+        jax.vmap(lambda t: narrow_event(t).on_epoch(SHIFTED).time_d)(
+            jnp.arange(3, dtype=jnp.float32)
+        )
     with pytest.raises(PrecisionError):
-        jax.grad(lambda t: event(t).on_epoch(SHIFTED).time_d)(1.0)
+        jax.grad(lambda t: narrow_event(t).on_epoch(SHIFTED).time_d)(jnp.float32(1))
     jd = 2460005.5 + K
     restated = event(SHIFTED.days(jd=jd), epoch=SHIFTED)
-    assert restated.epoch.jd(np.float64(restated.time_d)) == pytest.approx(
-        jd, abs=2.0e-4
-    )
-    assert float(restated.time_d) == np.float32(SHIFTED.days(jd=jd))
+    assert restated.epoch.jd(np.float64(restated.time_d)) == jd
+    assert restated.time_d.dtype == jnp.float64
+    assert float(restated.time_d) == SHIFTED.days(jd=jd)
 
 
-@pytest.mark.float64_only(reason="a float64 tracer is the only traced shift allowed")
 def test_on_epoch_adds_on_the_device_for_a_float64_tracer():
     """Fails if a float64 shift drops a traced pedestal or has the wrong time slope.
 
@@ -188,7 +190,7 @@ def test_on_epoch_adds_on_the_device_for_a_float64_tracer():
     )
 
 
-def test_on_epoch_refuses_a_scale_mismatch(precision):
+def test_on_epoch_refuses_a_scale_mismatch():
     """Fails if a mismatched time scale is converted silently. Exact."""
     with pytest.raises(ValueError, match="scale"):
         event().on_epoch(Epoch(2460000.5, 0.0, "utc"))
@@ -266,7 +268,7 @@ def test_zero_pedestal_preserves_midpoint_bits(mode, precision):
     default = event(1.0, plan=plan)
     zero = event(1.0, plan=plan, pedestal_e_per_s=0.0)
     negative = event(2.0, plan=plan, pedestal_e_per_s=-2.5)
-    bit_dtype = jnp.uint32 if precision == np.float32 else jnp.uint64
+    bit_dtype = jnp.uint64
     zero_bits = jnp.asarray(0.0, dtype=precision).view(bit_dtype)
     assert jnp.array_equal(default.pedestal_e_per_s.view(bit_dtype), zero_bits)
 
@@ -292,8 +294,8 @@ def test_per_band_plans_give_one_midpoint_per_band():
 
     Closed form per band: frame times 10 and 20 s with counts 2 and 3 and a 4 s
     read give spans ``1 * 14 + 10 = 24`` and ``2 * 24 + 20 = 68`` s. A count of
-    ``2**24 + 1`` stays an exact integer in the plan and is within half a float32
-    ulp of ``n / 2`` at the midpoint. ``ulps(2, expected)``.
+    ``2**24 + 1`` stays an exact integer in the plan and gives ``n / 2``
+    at the midpoint within two roundings.
     """
     plan = ox.FramePlan([10.0, 20.0], [2, 3])
     assert jnp.issubdtype(plan.n_frames.dtype, jnp.integer)
@@ -374,7 +376,7 @@ def test_events_stack_only_with_equal_static_fields(precision):
     values = read(stacked)
     assert values.dtype == precision
     assert jnp.array_equal(values, jnp.asarray([-2.5, 0.75], dtype=precision))
-    # The derivative of 3 * sum(p) is exactly 3 for each exposure in both dtypes.
+    # The derivative of 3 * sum(p) is exactly 3 for each exposure.
     gradient = eqx.filter_grad(lambda e: 3 * jnp.sum(read(e)))(stacked)
     assert gradient.pedestal_e_per_s.dtype == precision
     assert jnp.array_equal(gradient.pedestal_e_per_s, jnp.full_like(values, 3))
@@ -1005,12 +1007,12 @@ def test_sampling_nodes_are_live_leaves():
     assert len(jax.tree.leaves(sampling)) == 2
 
 
-def test_hardware_clock_reads_the_event_on_the_field_epoch(precision):
+def test_hardware_clock_reads_the_event_on_the_field_epoch():
     """Fails if a field reads a scene day, or two events for one instant disagree.
 
     Closed form on exactly representable days: events for one instant stated on
     the field epoch and on an epoch ten days later give equal elapsed seconds
-    in binary64, and a float32 event on the shifted epoch raises. The scene
+    in binary64. The scene
     translation is a different number. A field built without an epoch, or with
     a non-epoch, raises ``TypeError``.
     """
@@ -1021,19 +1023,12 @@ def test_hardware_clock_reads_the_event_on_the_field_epoch(precision):
     time_d = 1.0 + K
     on_field = event(time_d, epoch=field_epoch)
     on_later = event(time_d - 10.0, epoch=later)
-    if precision == np.float64:
-        first = field.elapsed_s(on_field.on_epoch(field.epoch).time_d)
-        second = field.elapsed_s(on_later.on_epoch(field.epoch).time_d)
-        np.testing.assert_array_equal(first, second)
-        np.testing.assert_array_equal(first, (time_d - 0.125) * 86400.0)
-        scene_days = on_field.on_epoch(scene_epoch).time_d
-        assert field.elapsed_s(scene_days) != first
-    else:
-        with pytest.raises(PrecisionError):
-            on_later.on_epoch(field.epoch)
-        np.testing.assert_array_equal(
-            on_field.on_epoch(field.epoch).time_d, on_field.time_d
-        )
+    first = field.elapsed_s(on_field.on_epoch(field.epoch).time_d)
+    second = field.elapsed_s(on_later.on_epoch(field.epoch).time_d)
+    np.testing.assert_array_equal(first, second)
+    np.testing.assert_array_equal(first, (time_d - 0.125) * 86400.0)
+    scene_days = on_field.on_epoch(scene_epoch).time_d
+    assert field.elapsed_s(scene_days) != first
     fields = {f.name: getattr(field, f.name) for f in dataclasses.fields(field)}
     fields.pop("epoch")
     with pytest.raises(TypeError):

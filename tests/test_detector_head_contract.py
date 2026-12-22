@@ -6,7 +6,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.precision import PrecisionError
 from test_detector_head_support import (
     DOCUMENTED,
     PENDING,
@@ -21,9 +20,6 @@ from test_detector_head_support import (
 import optixstuff as ox
 from optixstuff import testing
 
-FLOAT64 = pytest.mark.float64_only(
-    reason="observation binding and likelihood use float64"
-)
 NAMES = sorted(DOCUMENTED - PENDING)
 
 
@@ -35,7 +31,6 @@ def test_h1_documented_implementors():
     assert set(classes) == set(detector_cases())
 
 
-@FLOAT64
 @pytest.mark.parametrize("name", NAMES)
 def test_h1_detector_contract(name):
     """Exercise the public API on every discovered detector."""
@@ -53,21 +48,6 @@ def test_h1_detector_contract(name):
     )
 
 
-@pytest.mark.float32_only(reason="check the EMCCD binary64 precision guard")
-def test_emccd_requires_binary64():
-    """Computing threshold probabilities, moments or draws requires binary64."""
-    detector = make_detector(ox.EMCCDDetector)
-    plan = ox.FramePlan(1.0, 2)
-    rate = rates([[[1.0]]])
-    with pytest.raises(PrecisionError):
-        detector.count_log_probabilities(jnp.asarray(1.0))
-    with pytest.raises(PrecisionError):
-        detector.mean_and_variance(rate, plan)
-    with pytest.raises(PrecisionError):
-        detector.draw(jax.random.key(20), rate, plan)
-
-
-@FLOAT64
 @pytest.mark.parametrize("name", NAMES)
 def test_h3_normalizes(name, record_property):
     """Sum each mass or integrate each density on two nested grids."""
@@ -94,7 +74,6 @@ def test_h3_normalizes(name, record_property):
     record_property("max_mass_error", error)
 
 
-@FLOAT64
 @pytest.mark.parametrize("value", [-1.0, 0.5, 4.0])
 def test_h3_h17_impossible_counted_frames(value):
     """Counted frames must be whole and within the plan's support."""
@@ -104,7 +83,6 @@ def test_h3_h17_impossible_counted_frames(value):
     testing.check_binding_refusal(detector, data, plan, field="observed")
 
 
-@FLOAT64
 def test_h17_counted_frame_binding():
     """Fails if binding changes the recorded frame plan or variance source."""
     detector = make_detector(ox.EMCCDDetector)
@@ -124,7 +102,6 @@ def test_h17_counted_frame_binding():
     testing.check_binding_refusal(detector, ramp, plan, field="recorded plan")
 
 
-@FLOAT64
 @pytest.mark.parametrize("level", [-3.0, 2.5])
 def test_recorded_plan_check_ignores_the_exposure_pedestal(level):
     """Fails if a signed exposure pedestal changes the recorded plan comparison."""
@@ -140,7 +117,6 @@ def test_recorded_plan_check_ignores_the_exposure_pedestal(level):
     )
 
 
-@FLOAT64
 @pytest.mark.parametrize("name", NAMES)
 def test_h10_joint_mask_and_empty(name):
     """Masking precedes scoring, including the relative rate floor."""
@@ -156,7 +132,6 @@ def test_h10_joint_mask_and_empty(name):
     testing.check_masked_likelihood(detector, observation, rates, clean, masked_bright)
 
 
-@FLOAT64
 @pytest.mark.parametrize(
     "name", ["IdealDetector", "PoissonDetector", "DeliveredVarianceDetector"]
 )
@@ -181,7 +156,6 @@ def test_h11_direction_of_score(name):
     np.testing.assert_array_equal(jnp.sign(grad), [[[-1, 0, 1]]])
 
 
-@FLOAT64
 @pytest.mark.parametrize("name", ["IdealDetector", "PoissonDetector"])
 def test_h12_poisson_endpoint(name):
     """Zero intensity is a point mass, with undefined information."""
@@ -193,7 +167,6 @@ def test_h12_poisson_endpoint(name):
     testing.check_point_mass(detector, zero, one, rate)
 
 
-@FLOAT64
 @pytest.mark.parametrize(("threshold", "forced_count"), [(0.0, 0), (-1.0, 3)])
 def test_h12_binomial_endpoint(threshold, forced_count):
     """With no input or read noise, the strict threshold fixes every frame."""
@@ -207,7 +180,6 @@ def test_h12_binomial_endpoint(threshold, forced_count):
     testing.check_point_mass(detector, forced, impossible, rate)
 
 
-@FLOAT64
 def test_emccd_electronic_offset_shifts_support():
     """A pedestal translates the measured count and leaves its variance fixed."""
     detector = make_detector(ox.EMCCDDetector, **detector_cases()[ox.EMCCDDetector])
@@ -229,7 +201,6 @@ def test_emccd_electronic_offset_shifts_support():
         detector.log_prob(raw, rate, offset=2.0)
 
 
-@FLOAT64
 @pytest.mark.parametrize("name", ["Detector", "GaussianDetector"])
 @pytest.mark.parametrize("factor", [1.0, -1.0, np.inf, np.nan])
 def test_h12_gaussian_variance_wall(name, factor):
@@ -243,7 +214,6 @@ def test_h12_gaussian_variance_wall(name, factor):
     testing.check_variance_wall(detector, observation, rates, rate)
 
 
-@FLOAT64
 def test_h17_binding_and_variance_quantity():
     """Field names identify refusals and declared standard deviations are squared."""
     detector = make_detector(ox.DeliveredVarianceDetector)
@@ -278,7 +248,6 @@ def test_h17_binding_and_variance_quantity():
     testing.check_standard_deviation_binding(detector, image, plan, sigma, [[[4.0]]])
 
 
-@FLOAT64
 @pytest.mark.parametrize(
     "cls", [ox.GaussianDetector, ox.EMCCDDetector, ox.PoissonDetector]
 )
@@ -314,7 +283,6 @@ def test_deferred_ramp_detector(row):
     raise NotImplementedError(f"deferred: {RAMP_DEFERRED}")
 
 
-@FLOAT64
 def test_h1_widens_and_broadcasts_rate_components():
     """Singleton spatial rates can broadcast and cancellation is accumulated wide."""
     detector = make_detector(ox.IdealDetector, (1, 2))
@@ -328,7 +296,6 @@ def test_h1_widens_and_broadcasts_rate_components():
     testing.check_likelihood_value(detector, observation, rate, expected=-2.0)
 
 
-@FLOAT64
 def test_h21_vmap_independently_bound_observations():
     """Stack exposures with distinct data and provenance before mapping scores."""
     detector = make_detector(ox.GaussianDetector)
@@ -371,7 +338,6 @@ def test_h24_detector_migration():
     raise NotImplementedError(f"deferred: {H24_DEFERRED}")
 
 
-@FLOAT64
 @pytest.mark.parametrize("name", NAMES)
 def test_offset_never_enlarges(name):
     """Moments, independent draws and scores all refuse an extra image axis."""

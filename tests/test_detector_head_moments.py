@@ -109,9 +109,6 @@ def test_discrete_variance_operating_characteristics(variance):
             name,
             fields,
             id=name,
-            marks=pytest.mark.float64_only(reason="EMCCD probabilities require float64")
-            if name == "EMCCDDetector"
-            else (),
         )
         for name, fields in DRAW_CASES
     ],

@@ -21,10 +21,7 @@ from test_detector_head_support import (
 import optixstuff as ox
 from optixstuff.rates import RATE_FLOOR_RTOL, floor_rate
 
-FLOAT64 = pytest.mark.float64_only(reason="detector likelihood uses float64")
 
-
-@FLOAT64
 def test_gaussian_read_noise_gradient_at_variance_overflow():
     detector = make_detector(ox.GaussianDetector)
     plan = ox.FramePlan(1.0, 1)
@@ -41,7 +38,6 @@ def test_gaussian_read_noise_gradient_at_variance_overflow():
     assert slope == 0.0
 
 
-@FLOAT64
 def test_emccd_cancelling_components_match_their_total():
     detector = make_detector(ox.EMCCDDetector, threshold_e=0.0)
     plan = ox.FramePlan(1.0, 64)
@@ -102,7 +98,6 @@ def test_nested_integer_components_accumulate_before_overflow():
     np.testing.assert_array_equal(variance, np.array([2**31 + 1], dtype=variance.dtype))
 
 
-@FLOAT64
 @pytest.mark.parametrize("name", [*sorted(DOCUMENTED - PENDING), "delivered_electrons"])
 def test_h18_observable_units(name):
     """Photon conversion, rendering and scoring keep their observable units."""
@@ -177,7 +172,6 @@ def test_h19_calculator_preserves_aperture_algebra(cls):
     )
 
 
-@FLOAT64
 @pytest.mark.parametrize("fixture_name", ["analog", "readonly", "ideal"])
 def test_h23_stored_score(fixture_name, record_property):
     """Compare pixel and masked joint values with the stored binary64 fixture."""

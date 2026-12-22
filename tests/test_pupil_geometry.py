@@ -77,11 +77,10 @@ def test_frame_takes_the_float64_construction_diameter(cls):
     floating-point, the frame diameter is within 4 float64 ULPs of the truth,
     while the float32 rounding of a diameter is about 1e-8 relative, ten
     million times larger, so a diameter stored as a working-precision leaf
-    fails in the float32 lane. The diameters are static host floats and the
+    fails after narrowing. The diameters are static host floats and the
     collecting area is the only leaf, so narrowing the pupil to float32 leaves
     the Frame identical. A SimplePupil rebuilt with ``dataclasses.replace`` at
-    8.3 m, also not a float32 number, has a frame of exactly 8.3 m in both
-    lanes.
+    8.3 m, also not a float32 number, has a frame of exactly 8.3 m.
     """
     from hwoutils.leaves import canonical
 
@@ -206,7 +205,7 @@ def test_segment_edge_is_decided_in_float64(edge, offset):
     and gap rounded to float32 before the geometry (0.3 m is not a float32
     number) move the edge by about 7e-9 relative to the grid, and the mask
     flips. The single hexagon has D = 2a and does not see that rounding.
-    Basis: exact, the mask is 0 or 1, in both precisions.
+    Basis: exact, the mask is 0 or 1, for the host geometry.
     """
     from optixstuff.grids import PixelGrid
 

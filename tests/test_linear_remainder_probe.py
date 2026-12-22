@@ -33,7 +33,7 @@ def _measure(precision, *, nan_holdout):
         tolerance=0.5,
         radii=jnp.array([0.5, 1.0], dtype=precision),
         n_probes=1,
-        seed=42,  # Negative selection and positive holdout in both lanes.
+        seed=42,  # Negative selection and positive holdout.
     )
 
 

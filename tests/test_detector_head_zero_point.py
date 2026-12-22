@@ -16,9 +16,6 @@ import optixstuff as ox
 from optixstuff import testing
 from optixstuff.spectral import Band
 
-FLOAT64 = pytest.mark.float64_only(
-    reason="observation binding and likelihood use float64"
-)
 OMEGA_SR = (0.01 * arcsec2rad) ** 2
 CALIBRATION_BAND = Band(400.0, 800.0)
 
@@ -68,7 +65,6 @@ def delivered(
     ), plan
 
 
-@FLOAT64
 @pytest.mark.parametrize(
     "case", ["native", "delivered", "pedestal", "calibrated", "calibrated_variance"]
 )
@@ -121,7 +117,6 @@ def test_bind_masks_nan_before_arithmetic(case):
         np.testing.assert_array_equal(observation.pedestal, [[[pedestal, pedestal]]])
 
 
-@FLOAT64
 def test_h17_calibration_and_provenance():
     """A zero point converts data and variance, sanitizes invalid pixels, and stamps."""
     detector = make_detector(ox.DeliveredVarianceDetector, (1, 2))
@@ -155,7 +150,6 @@ def test_h17_calibration_and_provenance():
     assert dict(first.built_at)["data"] == dict(third.built_at)["data"]
 
 
-@FLOAT64
 def test_h28_gain_changes_the_stamps_and_the_check():
     """Zero points that differ only in gain are told apart by stamps and the digest."""
     detector = make_detector(ox.DeliveredVarianceDetector, (1, 2))
@@ -178,7 +172,6 @@ def test_h28_gain_changes_the_stamps_and_the_check():
         one.check_zero_point(second)
 
 
-@FLOAT64
 def test_h29_conversion_is_from_data_and_a_zero_point_only():
     """Planes equal ZeroPoint.from_data bit for bit; other objects are refused."""
     detector = make_detector(ox.DeliveredVarianceDetector, (1, 2))
@@ -228,7 +221,6 @@ def test_h30_one_quantity_vocabulary():
         zero_point().from_data(data.image, "std")
 
 
-@FLOAT64
 @pytest.mark.parametrize("bands", [BANDS, (ox.Band(450, 500), ox.Band(600, 700))])
 def test_one_zero_point_calibrates_one_band(bands):
     """Fails if a scalar conversion accepts multiple bands or a different band."""
@@ -269,7 +261,6 @@ def test_masked_standard_deviation_has_no_gradient_leak():
     assert np.all(np.isfinite(gradient))
 
 
-@FLOAT64
 def test_stack_keeps_detector_stamp():
     """Fails if a stack loses the binding class, mask, calibration or event order."""
     detector = make_detector(ox.DeliveredVarianceDetector)
@@ -307,7 +298,6 @@ def test_stack_keeps_detector_stamp():
     assert both.observed.shape == (2, 2, 1, 1, 1) and both.valid.shape == (2, 1, 1, 1)
 
 
-@FLOAT64
 def test_parity_draw_binding():
     """Fails if a draw duplicates the mask or loses its own variance or stamp."""
     detector = make_detector(ox.DeliveredVarianceDetector)
@@ -357,7 +347,6 @@ def test_parity_draw_binding():
         )
 
 
-@FLOAT64
 def test_obsolete_count_binding():
     """A serialized binding from the former detector module requires rebuilding."""
     detector = make_detector(ox.EMCCDDetector, em_gain=10.0, threshold_e=5.0)

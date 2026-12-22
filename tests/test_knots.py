@@ -1,11 +1,11 @@
 """Static knot grids and the one wavelength tolerance of the band quadrature.
 
-Two wavelengths closer than four float32 ULPs are one wavelength, in x32 and
-x64 alike, at every host comparison: the break merge, the band-edge filter,
-the piece-width refusal, the table-end refusal and the identity test of a
-reduction. Truth sources are bitwise identities, trace counts and closed-form
-trapezoid integrals of linear tables, computed here with NumPy on the cells
-between knots; each tolerance is stated where it is used.
+Two wavelengths closer than four float32 ULPs are one wavelength at every host
+comparison: the break merge, the band-edge filter, the piece-width refusal, the
+table-end refusal and the identity test of a reduction. Truth sources are bitwise
+identities, trace counts and closed-form trapezoid integrals of linear tables,
+computed here with NumPy on the cells between knots; each tolerance is stated where
+it is used.
 """
 
 import equinox as eqx
@@ -126,8 +126,8 @@ def test_merge_of_a_grid_with_its_float32_copy():
     """Bitwise basis (test c).
 
     [400, 450.1, 520.3, 700] merged with its float32 copy gives four breaks,
-    each bitwise one of the inputs (the smaller of each pair), in x32 and
-    x64; a break 1e-3 nm from 450.1 is kept. Fails if the merge tolerance is
+    each bitwise one of the inputs (the smaller of each pair).
+    A break 1e-3 nm from 450.1 is kept. Fails if the merge tolerance is
     1e-9 nm (six breaks, slivers of 6e-6 nm) or follows the active dtype.
     """
     copy = GRID.astype(np.float32).astype(np.float64)
@@ -141,29 +141,26 @@ def test_layout_is_independent_of_precision_and_order():
     """Exact digest basis (test d).
 
     The rule built on a float64 table and its float32 copy has one
-    ``layout_digest`` in x32 and x64, and in either order of the models.
+    ``layout_digest`` in either order of the models.
     Fails if the tolerance follows the active dtype or the merge keeps the
     first model's break.
     """
     first = Transmission(GRID, np.ones(4))
     second = Transmission(GRID.astype(np.float32), np.ones(4))
     digests = set()
-    for flag in (False, True):
-        with jax.enable_x64(flag):
-            for models in ((first, second), (second, first)):
-                rule = Quadrature.build((Band(390.0, 710.0),), *models)
-                digests.add(rule.layout_digest)
-                assert len(rule.pieces[0]) == 5
+    for models in ((first, second), (second, first)):
+        rule = Quadrature.build((Band(390.0, 710.0),), *models)
+        digests.add(rule.layout_digest)
+        assert len(rule.pieces[0]) == 5
     assert len(digests) == 1
 
 
-def test_linear_table_integral_matches_trapezoid(precision):
+def test_linear_table_integral_matches_trapezoid():
     """Closed-form basis (test e).
 
     A linear table integrated through its table-kind operator equals the
     trapezoid integral. Tolerance 1e-12 relative in x64 (rounding of a sum of
-    order 100 terms); 5e-6 in x32 (a few float32 ULPs times the conditioning
-    of the weights).
+    order 100 terms).
     """
     knots = np.linspace(480.0, 620.0, 71)
     values = 1.0 + 0.5 * np.sin(knots / 7.0)
@@ -173,16 +170,14 @@ def test_linear_table_integral_matches_trapezoid(precision):
     integral, kind = band_integral(rule, Resolution.build(rule, table), table)
     assert kind == "table"
     truth = trapezoid(knots, values, band.low_nm, band.high_nm)
-    np.testing.assert_allclose(
-        integral, truth, rtol=1e-12 if precision == np.float64 else 5e-6
-    )
+    np.testing.assert_allclose(integral, truth, rtol=1e-12)
 
 
-def test_twin_coarse_tables_keep_the_identity_kind(precision):
+def test_twin_coarse_tables_keep_the_identity_kind():
     """Closed-form basis (test g).
 
     The float64 table and its float32 copy, both declared as breaks: each
-    reduction is the identity kind in x32 and x64, and in x64 the float32
+    reduction is the identity kind and the float32
     table's integral equals its own trapezoid to 1e-11 relative (the edge
     guard bounds the error at 1e-12; measured near 1e-15). Fails if the
     identity test compares knots and piece edges exactly.
@@ -195,16 +190,12 @@ def test_twin_coarse_tables_keep_the_identity_kind(precision):
     for table in tables:
         integral, kind = band_integral(rule, resolution, table)
         assert kind == "identity"
-    if precision == np.float64:
-        truth = trapezoid(
-            np.asarray(copy, float), [2.0, 1.0, 3.0, 0.5], band.low_nm, band.high_nm
-        )
-        np.testing.assert_allclose(integral, truth, rtol=1e-11)
+    truth = trapezoid(
+        np.asarray(copy, float), [2.0, 1.0, 3.0, 0.5], band.low_nm, band.high_nm
+    )
+    np.testing.assert_allclose(integral, truth, rtol=1e-11)
 
 
-@pytest.mark.float64_only(
-    reason="near-knot integral verification resolves a 2e-8 relative mutation"
-)
 def test_fine_table_near_another_grid_is_integrated_exactly():
     """Closed-form basis (test k).
 
@@ -258,7 +249,6 @@ def test_float32_micron_table_ends_at_the_band_edge():
         Reduction.build(past, table.knots, degree=1)
 
 
-@pytest.mark.float64_only(reason="finite-difference gradient reference")
 def test_transmission_has_one_leaf_and_a_true_gradient():
     """Finite-difference basis (test j).
 
@@ -301,24 +291,18 @@ def _width_where_nodes_collapse(order, edge=450.0):
     return bad, good
 
 
-def test_quadrature_refuses_nodes_that_collide_at_float32_in_both_precisions():
+def test_quadrature_refuses_nodes_that_collide_at_float32():
     """Bitwise bracket basis.
 
     A 16-node piece wide enough to pass the tolerance but too narrow for its
-    nodes to stay distinct as float32 is refused with one message in x32 and
-    x64; the adjacent wider float64 edge is accepted in both. The bracket is
-    found by bisection on the independent float32 predicate. Fails if the
-    refusal is left to ``Reduction`` (x32 only).
+    nodes to stay distinct as float32 is refused at construction. The
+    adjacent wider float64 edge is accepted. Bisection on the independent
+    float32 predicate supplies the bracket.
     """
     bad, good = _width_where_nodes_collapse(16)
-    messages = []
-    for flag in (False, True):
-        with jax.enable_x64(flag):
-            with pytest.raises(ValueError, match="not distinct at float32") as error:
-                Quadrature.build((Band(450.0, bad),), order=16)
-            messages.append(str(error.value))
-            Quadrature.build((Band(450.0, good),), order=16)
-    assert messages[0] == messages[1]
+    with pytest.raises(ValueError, match="not distinct at float32"):
+        Quadrature.build((Band(450.0, bad),), order=16)
+    Quadrature.build((Band(450.0, good),), order=16)
 
 
 def test_merge_refuses_a_chain_longer_than_one_tolerance():

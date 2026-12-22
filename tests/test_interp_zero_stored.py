@@ -1,4 +1,4 @@
-"""Stored outputs of the two zero-extended table reads, in both lanes.
+"""Stored outputs of the two zero-extended table reads in float64.
 
 The reads are ``Detector.quantum_efficiency`` and ``Transmission.__call__``.
 Each is evaluated on tables whose knots are exact in float32 and on tables
@@ -9,13 +9,12 @@ the private zero-extending interpolator that the reads used before they moved
 to the shared interpolation module.
 
 Bound. The Mac and the Linux runner both reproduce every key bit for bit (largest
-Linux difference 0 in both lanes, from the first CI run of this file). Four times
+Linux difference 0, from the first CI run of this file). Four times
 zero is zero, which breaks on any library update that moves a last bit, so the
 bound is the larger of that and four rounding operations at the stored peak:
 ``PeakUlps(4)``.
 
-Regenerate one lane's values by running this file under that lane with
-``OPTIXSTUFF_INTERP_REGEN=1``; the other lane's keys stay as they are.
+Regenerate by running this file with ``OPTIXSTUFF_INTERP_REGEN=1``.
 """
 
 from pathlib import Path

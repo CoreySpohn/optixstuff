@@ -8,7 +8,6 @@ from optixstuff.grids import Image, Measure, PixelGrid
 from optixstuff.radial import radial_profile
 
 
-@pytest.mark.float64_only(reason="stored float64 reference values")
 def test_centered_mean_matches_previous_profile():
     """Fails if the default rings or the centered square mean change.
 

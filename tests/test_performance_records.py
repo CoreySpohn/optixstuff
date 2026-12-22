@@ -75,7 +75,7 @@ def test_source_centre_exact_coverage_and_quadrature(displaced_gaussian_source):
     subpixel coordinates reach 400 (measured 340 float32 eps on macOS, 293
     float64 eps on the Linux runner).
     Equal physical subpixel pitch (0.02 lod) also preserves throughput to
-    256 lane operations across two detector pitches for the sampled Gaussian
+    256 float64 operations across two detector pitches for the sampled Gaussian
     intensity, Fourier reconstruction and weighted sums; alias error <1e-18.
     Fixed detector pitch with factors 5,10,20 retains a finite quadrature
     residual: require refinement toward the independent offset integral,
@@ -139,7 +139,7 @@ def test_record_interpolation_spaces():
     The two-point midpoint is exactly an arithmetic or geometric mean.
     Allow 48 operations for the log-space polynomial, powers of ten and
     their analytic tangents at the record's dtype, which every read takes. Compare the
-    tiny radial tangent of the log floor to its correctly rounded lane value.
+    tiny radial tangent of the log floor to its correctly rounded value.
     """
     rtol = float(ulps(48, 1.0))
     record = PerformanceCurves(
@@ -280,8 +280,8 @@ def test_record_supported_also_needs_the_aperture_inside_the_extent():
     """Fails if the extent test is dropped when the samples run to the edge.
 
     The samples end at 4.0, the extent is 4.5 and the radius is 0.7.
-    The aperture fits up to 3.8 at float32 coordinate resolution in either
-    lane. One float32 spacing past that boundary is outside the extent.
+    The aperture fits up to 3.8 at float32 coordinate resolution.
+    One float32 spacing past that boundary is outside the extent.
     """
     record = _short_record(Circular(0.7), last=4.0, extent=4.5)
     beyond = np.nextafter(np.float32(3.8), np.float32(np.inf))
@@ -371,7 +371,7 @@ def test_geometric_rules_preserve_primitive_curves():
     """Fails if the record moves a core or renormalizes its planet flux.
 
     Compare the host record with retained low-level measurements. Allow
-    128 lane operations for the coordinate map, Fourier sampling or cubic
+    128 float64 operations for the coordinate map, Fourier sampling or cubic
     weights, and pairwise sums of the subpixels. The ring mean uses the
     parent's spatial reader divided by pixel area.
     """
@@ -426,14 +426,11 @@ def test_geometric_rules_preserve_primitive_curves():
             )
             # This primitive is the host measurement path (binary64).
             psf = source(sep)
-            with jax.enable_x64():
-                fine, coverage, _, _, factor = _rule_samples(rule, psf, (sep, 0.0))
-                assert record.throughput[i] == float(
-                    jnp.sum(fine * coverage) / factor**2
-                )
-                assert record.core_area_lod2[i] == (
-                    float(jnp.sum(coverage)) * grid.pixel_area / factor**2
-                )
+            fine, coverage, _, _, factor = _rule_samples(rule, psf, (sep, 0.0))
+            assert record.throughput[i] == float(jnp.sum(fine * coverage) / factor**2)
+            assert record.core_area_lod2[i] == (
+                float(jnp.sum(coverage)) * grid.pixel_area / factor**2
+            )
         for mean, variance in (
             ("throughput", "throughput_variance"),
             ("core_area_lod2", "core_area_variance_lod2"),
@@ -1022,7 +1019,6 @@ def test_record_of_one_profile_serves_only_its_own_star():
             np.asarray(evaluate(asarray(outside)))
 
 
-@pytest.mark.float64_only(reason="finite-difference gradient reference")
 def test_record_gradient_in_the_stellar_diameter():
     """Fails if the diameter read is not differentiable, or its slope is wrong.
 
@@ -1130,8 +1126,8 @@ def test_aperture_weights_follow_the_image_dtype(
 ):
     """Fails if the weights are not computed at the image's dtype.
 
-    A lane image gives weights of the lane dtype, with x64 disabled in the
-    float32 lane. A circle covers pi R**2 to 512 roundings of its area.
+    A float64 image gives float64 weights.
+    A circle covers pi R**2 to 512 roundings of its area.
     """
     source, _ = displaced_gaussian_source(0.2)
     psf = source(0.375)
@@ -1319,7 +1315,6 @@ def test_record_read_takes_the_record_dtype_and_compiles_once(precision):
     assert len(traces) == 1
 
 
-@pytest.mark.float64_only(reason="closure and float32 floor against float64")
 def test_record_read_is_dtype_closed_at_the_owner_precision():
     """Fails if a read follows the query's precision instead of the record's.
 
@@ -1343,7 +1338,6 @@ def test_record_read_is_dtype_closed_at_the_owner_precision():
     )
 
 
-@pytest.mark.float64_only(reason="float32 floor against float64")
 @pytest.mark.parametrize(
     "name,bound,scale",
     [("throughput", 4, None), ("raw_contrast", 32, 0.0)],

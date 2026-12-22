@@ -129,9 +129,6 @@ LAYOUTS = {
 }
 
 
-@pytest.mark.float64_only(
-    reason="verifies the high-order analytic remainder below float32 roundoff"
-)
 @pytest.mark.parametrize("layout", LAYOUTS)
 def test_reduction_is_exact_below_the_order_and_misses_by_the_remainder(layout):
     """Fails if a node-effective value is not the source's moment on its node.
@@ -191,9 +188,6 @@ def test_reduction_is_exact_below_the_order_and_misses_by_the_remainder(layout):
                 assert abs(estimate[w] - truth + remainder) < 1e-12 * abs(truth)
 
 
-@pytest.mark.float64_only(
-    reason="verifies exactness at a resolution that distinguishes the wrong order"
-)
 def test_fine_kind_integrates_a_product_of_two_tables():
     """Fails if the fine rule under-integrates a source of degree two between knots.
 
@@ -401,9 +395,8 @@ def airy(separation_lod, center_nm):
     return response
 
 
-@pytest.mark.float64_only(reason="float64 baseline for the float32 comparison")
 def test_traced_contract_of_the_operator(phoenix):
-    """Fails if jit, vmap, grad, float32 or a band slice break the operator.
+    """Fails if jit, vmap, grad or a band slice break the operator.
 
     Two PHOENIX bands, 540 to 570 and 570 to 630 nm, read out to 10 lambda/D
     (orders 6 and 8, so the first row is padded), through an Airy pixel at 6
@@ -414,8 +407,7 @@ def test_traced_contract_of_the_operator(phoenix):
     shared edge and one on the outer edge. jit equals eager and vmap equals a
     loop (floating-point, 1e-14); a new table and scale reuse one trace; the
     rows of one band carried from the full rule integrate to that band's
-    value, and a lookup on the band slice raises. In float32 the value holds
-    to 1e-5 of the float64 value (spike: 1.1e-6 on this layout).
+    value, and a lookup on the band slice raises.
     """
     knots, values = phoenix
     bands = (Band(540.0, 570.0), Band(570.0, 630.0))
@@ -458,7 +450,6 @@ def test_traced_contract_of_the_operator(phoenix):
         )
         with pytest.raises(LookupError, match="band slice"):
             resolution.rule(row, table)
-    f32_truth = float(eager.sum())
     for j in (
         int(np.searchsorted(knots, 555.0)),
         int(np.searchsorted(knots, 570.0)),
@@ -484,15 +475,6 @@ def test_traced_contract_of_the_operator(phoenix):
                     )
                     expected += np.sum(wx * shape * lagrange(x))
         np.testing.assert_allclose(gradient[j], expected, rtol=1e-10)
-    with jax.enable_x64(False):
-        table32 = Tabulated(knots, values)
-        rule32, resolution32 = build(bands, table32, order=4, field_lod=10.0)
-        assert rule32.weights_nm.dtype == jnp.float32
-        node_values = resolution32.rule(rule32, table32).apply(table32.values)
-        weights32 = rule32.weights_nm * response(np.asarray(rule32.nodes_nm))
-        np.testing.assert_allclose(
-            float(jnp.sum(weights32 * node_values)), f32_truth, rtol=1e-5
-        )
 
 
 def test_resolution_finds_rules_by_digest_and_refuses_the_rest(phoenix):

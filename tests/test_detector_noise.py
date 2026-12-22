@@ -144,7 +144,7 @@ def test_frame_occupancy(detector_cls):
 
 @pytest.mark.parametrize("detector_cls", (ox.IdealDetector, ox.Detector))
 def test_moment_contract(detector_cls):
-    """Fails if detector terms or band reduction are misplaced; 16 float32 eps.
+    """Fails if detector terms or band reduction are misplaced; 16 float64 eps.
 
     The full detector has every term nonzero; the ideal has source only.
     """
@@ -210,7 +210,7 @@ def test_moment_contract(detector_cls):
         expected = f2 * poisson + pixels * rn**2 * 4
         np.testing.assert_array_equal(mean, jnp.sum(old_mean, axis=0))
         np.testing.assert_allclose(
-            variance, expected.sum(axis=0), rtol=16 * np.finfo(np.float32).eps
+            variance, expected.sum(axis=0), rtol=16 * np.finfo(np.float64).eps
         )
     compiled = eqx.filter_jit(lambda d, r, p: d.mean_and_variance(r, p))(
         det, rates, plan
@@ -218,19 +218,19 @@ def test_moment_contract(detector_cls):
     for actual in [eager, compiled]:
         for got, expected in zip(actual, [expected_mean, expected_var], strict=True):
             np.testing.assert_allclose(
-                got, expected, rtol=16 * np.finfo(np.float32).eps
+                got, expected, rtol=16 * np.finfo(np.float64).eps
             )
     reduced = det.mean_and_variance(rates, plan, sum_bands=True)
     for got, expected in zip(reduced, [expected_mean, expected_var], strict=True):
         np.testing.assert_allclose(
-            got, expected.sum(axis=0), rtol=16 * np.finfo(np.float32).eps
+            got, expected.sum(axis=0), rtol=16 * np.finfo(np.float64).eps
         )
 
 
 def test_noise_terms_independently():
     """Fails if a noise term changes another budget term.
 
-    Floating-point: 16 float32 eps relative, plus 2e-6 absolute for
+    Floating-point: 16 float64 eps relative, plus 2e-13 absolute for
     cancellation when subtracting count budgets of order 100.
     """
     det = ox.Detector(pixel_scale_arcsec=0.01, shape=(1, 1))
@@ -254,8 +254,8 @@ def test_noise_terms_independently():
             np.testing.assert_allclose(
                 observed - original,
                 expected,
-                rtol=16 * np.finfo(np.float32).eps,
-                atol=2e-6,
+                rtol=16 * np.finfo(np.float64).eps,
+                atol=2e-13,
             )
 
 
@@ -318,7 +318,7 @@ def test_draw_moments(detector_cls, f2):
     ],
 )
 def test_high_count_draw_moments(detector_cls, cic):
-    """Fails if float32 rejection sampling distorts bright source or CIC draws.
+    """Fails if rejection sampling distorts bright source or CIC draws.
 
     Isolate each Poisson term. Six standard errors use the Poisson fourth
     cumulant (equal to the mean) for the unbiased sample variance.
@@ -416,7 +416,7 @@ def test_detector_noise_fields_are_strong_leaves_of_the_active_dtype(precision):
 
     Truth source: definitional (the leaf rule: every float leaf is a strong array of
     the active dtype). The six noise fields and the scalar quantum efficiency are set
-    from Python floats under each precision. Tolerance basis: exact. Fails if any
+    from Python floats in float64. Tolerance basis: exact. Fails if any
     field keeps a weak type or a dtype other than the active one.
     """
     from hwoutils.leaves import check_tree

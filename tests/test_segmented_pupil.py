@@ -61,11 +61,11 @@ class TestSegmentedPupil:
         )
 
     def test_is_pytree_jittable(self):
-        """One float32 rounding of the host-computed segment area."""
+        """One float64 rounding of the host-computed segment area."""
         p = _pupil()
         area = eqx.filter_jit(lambda q: q.collecting_area_m2)(p)
         np.testing.assert_allclose(
-            area, 37 * 6 * np.sqrt(3) / 4 * 0.825**2, rtol=2 * np.finfo(np.float32).eps
+            area, 37 * 6 * np.sqrt(3) / 4 * 0.825**2, rtol=2 * np.finfo(np.float64).eps
         )
 
     def test_non_hexagon_centers_raise(self):

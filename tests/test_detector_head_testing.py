@@ -66,7 +66,6 @@ class BrokenDetector(ToyDetector):
         return super().draw(key, rates, plan, **kwargs).sum()
 
 
-@pytest.mark.float64_only(reason="observation binding and likelihood use float64")
 def test_downstream_detector_contract():
     """Discover a downstream class and identify a draw with the wrong shape."""
     classes = testing.check_detector_set(

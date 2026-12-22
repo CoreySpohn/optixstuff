@@ -101,7 +101,6 @@ def test_snr_is_detector_statistics_plus_residual_squares():
             ox.PostProcessing(0, bad, background_variance_factor=1.0)
 
 
-@pytest.mark.float64_only(reason="finite-difference gradient reference")
 def test_exposure_time_inverts_snr_and_flags_unreachable_targets():
     """Fails if the solved time misses the target or an unreachable one looks valid.
 

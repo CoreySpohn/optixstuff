@@ -46,11 +46,6 @@ def _offsets(step, n=24):
     ]
 
 
-def _lane_dtypes():
-    """The dtypes this precision lane can run: float32 always, float64 under x64."""
-    return (np.float32, np.float64) if jax.config.jax_enable_x64 else (np.float32,)
-
-
 @pytest.mark.parametrize(("shape", "step", "radius"), GEOMETRIES)
 def test_compiled_weights_match_the_op_by_op_body(shape, step, radius):
     """Fails if compiling the source-centred body changes the weights.
@@ -61,13 +56,12 @@ def test_compiled_weights_match_the_op_by_op_body(shape, step, radius):
     weight. The float32 bound is 2e-4 (observed 5e-5): the primitive differences
     cancel near the circle edge, so the float32 weights themselves are only that
     close to the float64 ones, and the compiled body is no further from them than the
-    op-by-op body (checked below against float64). Each lane runs the dtypes it
-    supports, so no lane skips.
+    op-by-op body (checked below against float64).
     """
     rule = Circular(radius)
-    for dtype in _lane_dtypes():
+    for dtype in (np.float32, np.float64):
         image = _image(shape, step, dtype)
-        truth = _image(shape, step, np.float64 if jax.config.jax_enable_x64 else dtype)
+        truth = _image(shape, step, np.float64)
         bound = BOUND[np.dtype(dtype)]
         worst = worst_truth_compiled = worst_truth_eager = 0.0
         for position in _offsets(step):
@@ -188,7 +182,6 @@ def test_aperture_noise_and_angular_scale():
         rule.weights_on(grid, (0,))
 
 
-@pytest.mark.float64_only(reason="central differences on subpixel displacements")
 def test_aperture_weights_continuous_in_centre():
     """Fails if saturated square roots poison the moving boundary gradient.
 

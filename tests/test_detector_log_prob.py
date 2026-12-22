@@ -7,7 +7,6 @@ import mpmath as mp
 import numpy as np
 import pytest
 from hwoutils.leaves import canonical
-from hwoutils.precision import PrecisionError
 from hwoutils.testing import ulps
 from scipy import stats
 from test_detector_head_moments import compound_poisson_fourth_cumulant
@@ -20,7 +19,6 @@ from optixstuff.spectral import Band
 
 BANDS = (Band(450, 500),)
 PLAN = ox.FramePlan(3.0, 4.0)
-FLOAT64 = pytest.mark.float64_only(reason="detector log density requires float64")
 
 
 def _rates(values):
@@ -38,7 +36,6 @@ def _noisy():
     )
 
 
-@pytest.mark.float64_only(reason="float64 likelihood reference")
 @pytest.mark.parametrize("forward_dtype", [np.float32, np.float64])
 def test_gaussian_form_matches_photomancy_gaussian_loglike(forward_dtype):
     """Fails if the noisy form drifts from the normalized per-pixel Gaussian.
@@ -75,7 +72,6 @@ def test_gaussian_form_matches_photomancy_gaussian_loglike(forward_dtype):
         np.testing.assert_allclose(result.sum(), expected, rtol=1e-12)
 
 
-@pytest.mark.float64_only(reason="float64 likelihood reference")
 def test_poisson_form_matches_scipy():
     """Fails if the photon-counting form is not the Poisson pmf, constants included."""
     det = ox.IdealDetector(pixel_scale_arcsec=0.01, shape=(2, 3))
@@ -91,7 +87,7 @@ def test_poisson_form_matches_scipy():
 def test_poisson_mass_and_derivatives(precision):
     """Fails if cancellation loses the mass or its slope near a bright mode.
 
-    Use the actual lane's representable inputs for a 50-digit reference.
+    Use the representable inputs for a 50-digit reference.
     Include both sides of the Stirling cutoff, the zero-count boundary,
     tails and one representable step off the mode. Allow 32 rounding steps
     for the mass and 8 for the score and curvature.
@@ -137,7 +133,6 @@ def test_poisson_mass_and_derivatives(precision):
         np.testing.assert_array_max_ulp(second, curvature.astype(precision), maxulp=8)
 
 
-@pytest.mark.float64_only(reason="float64 likelihood reference")
 @pytest.mark.parametrize("dark", [0.0, 0.1])
 def test_poisson_form_normalizes_at_low_counts(dark):
     """Fails if the pmf over observed counts of a 2-pixel frame does not sum to one."""
@@ -155,7 +150,6 @@ def test_poisson_form_normalizes_at_low_counts(dark):
     np.testing.assert_allclose(total, 1.0, rtol=1e-10)
 
 
-@pytest.mark.float64_only(reason="float64 likelihood reference")
 def test_gaussian_form_normalizes():
     """Fails if the noisy form does not integrate to one over a pixel."""
     det = ox.Detector(pixel_scale_arcsec=0.01, shape=(1, 1), read_noise_e_rms=1.5)
@@ -174,7 +168,6 @@ def test_gaussian_form_normalizes():
 @pytest.mark.parametrize(
     "make", [_noisy, lambda: ox.IdealDetector(pixel_scale_arcsec=0.01, shape=(2, 3))]
 )
-@pytest.mark.float64_only(reason="detector log density requires float64")
 def test_gradient_finite_including_zero_rate(make):
     """Fails if a gradient is NaN or infinite, also at zero rate with zero counts."""
     det = make()
@@ -187,7 +180,6 @@ def test_gradient_finite_including_zero_rate(make):
     assert np.all(np.isfinite(grad))
 
 
-@pytest.mark.float64_only(reason="detector log density requires float64")
 def test_elementwise_shape_vmap_and_jit():
     """The Gaussian score has the broadcast shape in eager, vmap and jit.
 
@@ -213,7 +205,6 @@ def test_elementwise_shape_vmap_and_jit():
     np.testing.assert_allclose(jitted, loop[0], rtol=rtol, atol=0)
 
 
-@pytest.mark.float64_only(reason="detector log density requires float64")
 def test_zero_variance_gaussian_edges():
     """Zero model variance gives a wall even at the predicted mean."""
     det = ox.Detector(pixel_scale_arcsec=0.01, shape=(1, 2))
@@ -223,7 +214,6 @@ def test_zero_variance_gaussian_edges():
     np.testing.assert_array_equal(out, [[[-jnp.inf, -jnp.inf]]])
 
 
-@FLOAT64
 @pytest.mark.parametrize(
     "datum, rate, upstream, wall",
     [
@@ -268,7 +258,6 @@ def test_gaussian_extreme_residual_score_and_gradient(datum, rate, upstream, wal
             assert status == 0
 
 
-@FLOAT64
 def test_gaussian_extreme_delivered_variance_pixel_wall():
     """An overflowing neighbor zeros the joint gradient and preserves pixel slopes."""
     det = make_detector(ox.DeliveredVarianceDetector, shape=(1, 3))
@@ -301,7 +290,6 @@ def test_gaussian_extreme_delivered_variance_pixel_wall():
     np.testing.assert_allclose(slope, 1e250, rtol=float(ulps(16, 1.0)))
 
 
-@FLOAT64
 def test_gaussian_extreme_joint_sum_wall():
     """A joint sum outside float64 retains both finite per-pixel densities."""
     det = make_detector(ox.GaussianDetector, shape=(1, 2))
@@ -319,7 +307,6 @@ def test_gaussian_extreme_joint_sum_wall():
     np.testing.assert_array_equal(gradient, 0.0)
 
 
-@pytest.mark.float64_only(reason="detector log density requires float64")
 def test_impossible_observation_is_minus_inf():
     """Fails if excess noise above one, zero rate and 5 electrons is finite."""
     det = ox.Detector(pixel_scale_arcsec=0.01, shape=(1, 1), excess_noise_factor_sq=1.5)
@@ -351,7 +338,6 @@ def _frame(negative, peak=1.0):
 
 
 @pytest.mark.parametrize("name", FLOOR_DETECTORS)
-@pytest.mark.float64_only(reason="detector log density requires float64")
 def test_log_prob_and_draw_share_the_rate_floor(name):
     """Fails if the likelihood and the draws treat a negative rate differently.
 
@@ -410,7 +396,7 @@ def _saturated_edge(hostile):
 def test_draw_floors_round_off_and_raises_beyond_it(precision):
     """Fails if a draw samples a negative rate or refuses integration error.
 
-    Exact, in float32 and float64. A saturated edge read through a smooth
+    Exact. A saturated edge read through a smooth
     response passes; a response that sees only the negative node raises,
     under ``filter_jit``, ``vmap`` and ``grad``. A total at half the
     tolerance is drawn as exactly zero by both detectors, and twice it
@@ -469,7 +455,6 @@ def test_poisson_hardware_contract():
         )
 
 
-@pytest.mark.float64_only(reason="detector log density requires float64")
 def test_poisson_form_matches_draw_frequencies():
     """Fails if exp(log_prob) differs from the empirical frequencies of draw."""
     det = ox.IdealDetector(pixel_scale_arcsec=0.01, shape=(1, 1))
@@ -574,7 +559,6 @@ def _root(det, theta, name):
     return det.fisher_root(_rates(theta * _template(name)), PLAN)
 
 
-@pytest.mark.float64_only(reason="Fisher information reference")
 @pytest.mark.parametrize("name", DETECTORS)
 def test_fisher_root_matches_score_variance(name):
     """Fails if J^T J of the root is not the variance of the score.
@@ -623,7 +607,6 @@ def test_fisher_root_matches_score_variance(name):
     assert se / fisher < 0.02
 
 
-@pytest.mark.float64_only(reason="Fisher information requires float64")
 @pytest.mark.parametrize("name", DETECTORS)
 def test_fisher_root_zero_outside_the_law_and_finite(name):
     """Fails if the root is NaN or nonzero where the law has no support.
@@ -650,7 +633,6 @@ def test_fisher_root_zero_outside_the_law_and_finite(name):
     assert np.all(np.isfinite(grad))
 
 
-@pytest.mark.float64_only(reason="Fisher information requires float64")
 @pytest.mark.parametrize("name", DETECTORS)
 def test_fisher_root_jit_equals_eager(name):
     """JIT preserves the float64 Fisher root and its Jacobian.
@@ -690,15 +672,3 @@ def test_fisher_root_of_an_unknown_law_raises():
 
     with pytest.raises(NotImplementedError, match="Robust"):
         Robust(**_kw()).fisher_root(_rates(TEMPLATE), PLAN)
-
-
-@pytest.mark.float32_only(reason="checks inference refusal without x64")
-def test_detector_inference_requires_float64():
-    """Both score and curvature refuse before evaluation, including under jit."""
-    det = ox.IdealDetector(pixel_scale_arcsec=0.01, shape=(2, 3))
-    for root in (det.fisher_root, eqx.filter_jit(det.fisher_root)):
-        with pytest.raises(PrecisionError, match=r"Fisher information.*Enable x64"):
-            root(_rates(TEMPLATE), PLAN)
-    for score in (det.log_prob, eqx.filter_jit(det.log_prob)):
-        with pytest.raises(PrecisionError, match=r"log density.*Enable x64"):
-            score(None, _rates(TEMPLATE))

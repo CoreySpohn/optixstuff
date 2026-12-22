@@ -40,10 +40,6 @@ from optixstuff.radial import radial_profile
 from optixstuff.rates import floor_rate, rate_below_floor
 from optixstuff.spectral import Knots, Transmission, trapezoid_weights
 
-pytestmark = pytest.mark.float64_only(
-    reason="Traces float32 forwards with x64 enabled."
-)
-
 
 class _UpstreamPrecisionFailure(Exception):
     """Only a reproduced dependency failure qualifies for strict xfail."""
@@ -803,7 +799,7 @@ def test_forward_precision_closed(group, entry, monkeypatch):
     polynomials, Keys adds 16, and the spline adds 27 for its quartic and
     nine-term prefilter. Double those counts for width differences at both
     ends of a 25/32-pixel footprint and signed weights on the positive ramp.
-    Both lanes compile the grid comparisons.
+    The grid comparisons compile for both input widths.
 
     Coronagraph reads allow 64 to 80 for two DFT sums and analytic PSF
     evaluation, and 24 for the intensive sky lookup. Profile reads allow
@@ -873,7 +869,7 @@ def test_approximate_poisson_precision_closed():
     """Fails if the float32 sampler widens even with a 32-bit count output.
 
     JAX chooses the computation width from both the mean and the output.
-    Request the float32 lane's int32 output explicitly under x64. Inline
+    Request int32 counts explicitly. Inline
     nested jits so the trace sees the arithmetic after type promotion.
     JAX passes weak float64 literals to jnp.where and casts them to float32
     inside it. The draw tests above exercise the compiled sampler.

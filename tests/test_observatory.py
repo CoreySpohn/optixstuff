@@ -586,7 +586,7 @@ def test_t14_empty_train_dtype_follows_the_wavelength():
 
 
 @vv.case("observatory", "code-verification")
-def test_t15_pupil_diameters_and_identifier(precision):
+def test_t15_pupil_diameters_and_identifier():
     """Fails if a pupil frame carries another diameter than its convention.
 
     Truth: closed forms. A simple pupil returns the two diameters as given; a
@@ -709,19 +709,16 @@ def test_t18_element_names_are_optional_and_unique_when_given():
 
 
 @vv.case("observatory", "code-verification")
-def test_t19_thermal_dtype_is_the_same_with_and_without_emission(precision):
+def test_t19_thermal_dtype_is_the_same_with_and_without_emission():
     """Fails if zero emission and nonzero emission differ in dtype.
 
-    Exact dtype basis, asserted in each lane: float32 operands, and where x64 is
-    available also float64 wavelengths and a float32 wavelength against a strong
-    float64 area (the mixed operands that decide the joint dtype). The area is a
-    working-precision leaf of the pupil, so the joint dtype is that of the
-    wavelength and the stored area. The host field radius is computed eagerly
-    as a float.
+    Exact dtype basis: both wavelength widths and a float32 wavelength
+    against a strong float64 area (the mixed operands that decide the joint dtype).
+    The area is a working-precision leaf of the pupil, so the joint dtype is that of
+    the wavelength and the stored area. The host field radius is computed eagerly as
+    a float.
     """
-    cases = [(np.float32, AREA)]
-    if precision == np.float64:
-        cases += [(np.float64, AREA), (np.float32, np.float64(AREA))]
+    cases = [(np.float32, AREA), (np.float64, AREA), (np.float32, np.float64(AREA))]
     warm = ox.WarmEmission(290.0, 0.5)
     for dtype, area in cases:
         wavelength = np.asarray([800.0, 1200.0], dtype=dtype)

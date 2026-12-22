@@ -417,7 +417,7 @@ target has `valid` False and a time of NaN; round a reachable time with `frames_
 ## Reference
 
 The sections below are the details a maintainer or an integrator needs: file formats, the
-meaning of every field of a record, and the conventions that keep two precisions consistent.
+meaning of every field of a record, and the conventions for handling mixed inputs.
 
 ### When an exposure collects
 
@@ -456,16 +456,15 @@ assert float(plan.collection_midpoint_s(read_time_s=4.0, overlaps_read=False)) =
 assert float(plan.collection_midpoint_s(read_time_s=4.0, overlaps_read=True)) == 10.0
 ```
 
-The result is an offset in seconds. Add it to an elapsed-seconds value, never to `time_d` in days, so that narrow execution keeps its resolution. An event with no plan is an instant, and its offset is zero. Zero frames have no midpoint and give NaN. The caller states the gates: a simulation may pass its detector's values, and archived data passes the values it recorded. A fitted `detector.read_time_s` is never the clock of archived data.
+The result is an offset in seconds. Add it to an elapsed-seconds value, never to `time_d` in days, to retain the time resolution. An event with no plan is an instant, and its offset is zero. Zero frames have no midpoint and give NaN. The caller states the gates: a simulation may pass its detector's values, and archived data passes the values it recorded. A fitted `detector.read_time_s` is never the clock of archived data.
 
 A scene states times on its own epoch. `exposure.on_epoch(scene.epoch).time_d` restates the event on that epoch: the difference of the two epochs is formed on the host and added in binary64, or refused. A float32 `time_d` cannot carry a nonzero shift, so `on_epoch` raises `hwoutils.PrecisionError` for it, and the remedy is to build the event on the target epoch from the original host date. Hardware is not a scene. A speckle field has its own `epoch`, and a caller passes `exposure.on_epoch(field.epoch).time_d` to `field.elapsed_s`.
 
-One visit can serve two scenes on different epochs. The event is built once, on one epoch, and restated for each scene. Where the working precision is float32, the second restatement is refused and the event is rebuilt from the host date:
+One visit can serve two scenes on different epochs. The event is built once, on one epoch, and restated for each scene. Enable JAX x64 before building the event.
 
 ```python
 import optixstuff as ox
 from hwoutils.epoch import Epoch
-from hwoutils.precision import PrecisionError
 
 plan = ox.FramePlan(10.0, 2)
 first_scene, second_scene = Epoch(2460000.5), Epoch(2461000.5)
@@ -479,17 +478,7 @@ visit = ox.Exposure(
     bands=(ox.Band(500.0, 600.0),),
 )
 assert visit.on_epoch(first_scene) is visit
-try:
-    on_second = visit.on_epoch(second_scene)
-except PrecisionError:
-    on_second = ox.Exposure(
-        second_scene.days(jd=host_jd),
-        visit.pointing,
-        visit.plan,
-        epoch=second_scene,
-        instrument=visit.instrument,
-        bands=visit.bands,
-    )
+on_second = visit.on_epoch(second_scene)
 assert on_second.epoch == second_scene
 ```
 
@@ -505,7 +494,7 @@ displaces a PSFlet by 0.3 pixel in positive x, its `centroids` entry is
 `(0.3, 0)` and its template is centered on zero. Regenerate version 1 packs
 before loading them with `load_psflet_pack`. Offset coordinates must form a
 finite, strictly ascending, uniform axis both on input and after rounding to
-float32. This lets either precision lane write a pack that both lanes can read.
+float32. This preserves distinct offsets in single-precision tables.
 
 External writers must declare `template_origin = "centroid"` as a string in
 the format 2 archive. `load_psflet_pack` refuses packs from earlier format 2
@@ -618,8 +607,7 @@ The leakage fields and `raw_contrast` carry one profile per stellar diameter of
 the product (`stellar_diameters_lod`, in the record's lambda/D, shape `(K, S)`),
 so a star's size is part of the read: `evaluate` interpolates the log profile
 between diameters with a cubic spline on the measured diameter axis. Range
-checks, knot matches, and interval selection use float32 coordinate resolution
-in both lanes. The measured diameters must remain distinct on that grid.
+checks, knot matches, and interval selection use float32 coordinate resolution. The measured diameters must remain distinct on that grid.
 A query matching a knot uses that row and its separation slope. Between knots
 the polynomial uses the query at working precision.
 
@@ -731,9 +719,8 @@ reconstructions of finite reach.
 `epoch_d` is a static host float64 origin, never a leaf. `elapsed_s(time_d)`
 subtracts a nonzero epoch in binary64. Python numbers, NumPy float64 or
 integer arrays, and concrete float64 JAX arrays can reach the host with their
-original precision. With x64 disabled, the host differences those times before
-converting elapsed seconds to float32. Traced absolute subtraction requires
-x64. A reduced-precision floating time at a nonzero epoch raises
-`hwoutils.PrecisionError` in either lane. Use the original data to form elapsed
+original precision.
+A reduced-precision floating time at a nonzero epoch raises
+`hwoutils.PrecisionError`. Use the original data to form elapsed
 seconds on the host or to reconstruct the binary64 absolute time. Deep-contrast calculations also require
 float64/complex128 arrays.
