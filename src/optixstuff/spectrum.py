@@ -2,71 +2,473 @@
 
 ``Spectrum`` holds what a fit of an atmosphere needs and nothing of how it was measured,
 so a lenslet spectrograph, a slit and a set of filters all give one. Photometry is a
-spectrum with few channels.
+spectrum with few channels. ``SourceResponse`` is what the maker of the frames hands to
+whoever measures one: what a source and the levels beside it add to an exposure.
+
+**What the data expect from a model spectrum is formed by the record**, by
+``Spectrum.expected`` and ``Spectrum.likelihood``. A camera sees neither the values of a
+spectrum at the nodes of its wavelength rule nor its means in the channels: a line that
+is narrower than the spacing of the nodes counts by where it falls between them.
+
+A model spectrum is the flux of the source in photons/s/m^2/nm at the telescope, given
+as a function of wavelength in nm or as ``(wavelength_nm, flux)`` on a fine grid.
 """
 
+import math
+from collections.abc import Callable
+
 import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
 from hwoutils.leaves import as_float_leaf
-from jaxtyping import Array
+from hwoutils.precision import require_float64
+from jaxtyping import Array, ArrayLike
 from priorities import Factor
 
-__all__ = ["Spectrum"]
+from optixstuff.light import BandRule, Image
+from optixstuff.spectral import Band, Quadrature, Reduction
+
+__all__ = ["Measurement", "SourceResponse", "Spectrum", "at_nodes"]
+
+_STEP_NM = 0.02  # tol: physical, a tenth of a line at a resolving power of 4000
+"""Spacing at which a model that is a function of wavelength is taken as linear."""
+
+
+def _as_levels(levels) -> dict[str, Array]:
+    return {name: as_float_leaf(value) for name, value in levels.items()}
+
+
+def at_nodes(rule: BandRule, model, knots_nm=None, degree: int = 1) -> Array:
+    """Return the values of a spectrum that the camera sees at the nodes of a rule.
+
+    They are its moments over each piece of the rule, not its values there. It is for
+    who makes a measurement: a fit asks the record.
+
+    Args:
+        rule: A rule with pieces.
+        model: A function of wavelength in nm, or ``(wavelength_nm, flux)``.
+        knots_nm: Wavelengths between which a function is a polynomial, or None for a
+            fine grid over the band.
+        degree: Its degree there.
+
+    Returns:
+        The values, shape (Q,).
+    """
+    if rule.pieces is None:
+        raise ValueError("a spectrum needs a rule with pieces, from BandRule.from_band")
+    low, high = rule.band.low_nm, rule.band.high_nm
+    if callable(model):
+        read = model
+        if knots_nm is None:
+            knots_nm = np.linspace(low, high, math.ceil((high - low) / _STEP_NM) + 1)
+    else:
+        wavelength, flux = model
+        knots_nm, flux = np.asarray(wavelength, float), jnp.asarray(flux)
+        if knots_nm.ndim != 1 or flux.shape != knots_nm.shape:
+            raise ValueError("a model on a grid is (wavelength_nm, flux), both (M,)")
+        if knots_nm[0] > low or knots_nm[-1] < high:
+            raise ValueError(f"the grid must cover {low:g} to {high:g} nm")
+        inside = (knots_nm[1:] > low) & (knots_nm[:-1] < high)
+        step, gap = np.diff(knots_nm)[inside].max(), np.diff(rule.nodes_nm).min()
+        if step > gap:
+            raise ValueError(
+                f"the model is sampled every {step:.3g} nm, and the camera tells "
+                f"wavelengths {gap:.3g} nm apart: give it on a finer grid, or as a "
+                "function of wavelength"
+            )
+
+        def read(at_nm):
+            return jnp.interp(at_nm, knots_nm, flux)
+
+    nodes, weights = rule.nodes_nm, rule.weights_nm
+    with jax.ensure_compile_time_eval():
+        quadrature = Quadrature(
+            (rule.band,), nodes[None], weights[None], (rule.pieces,)
+        )
+        reduction = Reduction.build(quadrature, knots_nm, degree=degree)
+    at_nm = nodes[None] if reduction.fine_nm is None else reduction.fine_nm
+    return reduction.apply(read(at_nm))[0]
+
+
+class SourceResponse(eqx.Module):
+    """What one exposure holds of a point source and of the levels beside it.
+
+    The maker of the frames fills it in, such as ``source_response`` of
+    ``coronagraphoto.observation``, so that nothing of it is typed again.
+
+    Attributes:
+        image: What 1 photon/s/m^2/nm at each node adds to the record, with the weight
+            of the node in it, with the axis ``"node"``.
+        rule: Wavelength rule of the instrument.
+        window_s: Start and stop of the light in seconds from the epoch of the scene,
+            shape (2,).
+        parent: Identity of the exposure.
+        star: Flux of the star in photons/s/m^2/nm as the camera sees it at the nodes,
+            shape (Q,).
+        held: The same for the light of this source that the mean of a law of the same
+            sky holds already, shape (Q,). Zero for a source that the sky does not have.
+        levels: What one level of the sky adds to the record, by name, each (ny, nx).
+            One unit is the whole level of the sky that the response was made from.
+    """
+
+    image: Image
+    rule: BandRule
+    window_s: Array = eqx.field(converter=as_float_leaf)
+    parent: str = eqx.field(static=True)
+    star: Array = eqx.field(converter=as_float_leaf)
+    held: Array = eqx.field(converter=as_float_leaf)
+    levels: dict[str, Array] = eqx.field(converter=_as_levels)
+
+    def __check_init__(self):
+        """Refuse parts that do not belong to the nodes and pixels of the image."""
+        nodes = self.rule.nodes_nm.size
+        if self.image.axes != ("node",) or self.image.data.shape[0] != nodes:
+            raise ValueError(f"the image needs the axis 'node' with {nodes} entries")
+        if self.star.shape != (nodes,) or self.held.shape != (nodes,):
+            raise ValueError(f"star and held must have shape ({nodes},)")
+        if self.window_s.shape != (2,):
+            raise ValueError("window_s must be start and stop")
+        shape = self.image.data.shape[1:]
+        if any(level.shape != shape for level in self.levels.values()):
+            raise ValueError(f"each level must be an image of shape {shape}")
+
+
+class Measurement(eqx.Module):
+    """What one set of exposures says about one source in the channels of one band.
+
+    The coordinates of ``factor`` are the fluxes in the channels, ``name.flux[i]``, and
+    after them the levels of the sky that are unknown. A flux is what the frames give
+    for the channel: a weighted sum of the spectrum that reaches into its neighbors and
+    is negative in parts, because the measurement removed the width of the spots. A
+    level counts as a fraction of its own value from the sky that the measurement was
+    made with: 0.1 is 10 percent more of it.
+
+    Attributes:
+        name: Name of the measurement, which the channels carry.
+        factor: What the data say about the coordinates.
+        edges_nm: Edges of the channels, shape (C + 1,). Their centers are
+            ``centers_nm``.
+        windows_s: Start and stop of the light of each exposure, shape (E, 2), in
+            seconds from the epoch of the scene.
+        parents: Identities of the exposures.
+        star: Flux of the star as the camera sees it at the nodes, shape (Q,). NaN
+            where it is not known.
+        assumed: What was taken for granted because it was not known, in words.
+    """
+
+    name: str = eqx.field(static=True)
+    factor: Factor
+    edges_nm: tuple[float, ...] = eqx.field(static=True)
+    windows_s: Array = eqx.field(converter=as_float_leaf)
+    parents: tuple[str, ...] = eqx.field(static=True, converter=tuple)
+    star: Array = eqx.field(converter=as_float_leaf)
+    assumed: tuple[str, ...] = eqx.field(static=True, converter=tuple)
+    _rule: BandRule
+    _responses: Array = eqx.field(converter=as_float_leaf)
+
+    def __init__(
+        self,
+        name: str,
+        factor: Factor,
+        rule: BandRule,
+        responses: ArrayLike,
+        edges_nm: ArrayLike,
+        windows_s: ArrayLike,
+        parents: tuple[str, ...],
+        star: ArrayLike,
+        assumed: tuple[str, ...] = (),
+    ):
+        """Store a measurement.
+
+        Args:
+            name: Name of the measurement.
+            factor: What the data say: channels first, then levels.
+            rule: Wavelength rule of the responses.
+            responses: Weight of the value at each node in each coordinate, (n, Q).
+            edges_nm: Edges of the channels, shape (C + 1,).
+            windows_s: Start and stop of each exposure, shape (E, 2).
+            parents: Identities of the exposures.
+            star: Flux of the star at the nodes, shape (Q,).
+            assumed: What was taken for granted.
+        """
+        self.name, self.factor, self._rule = name, factor, rule
+        self.edges_nm = tuple(float(edge) for edge in np.asarray(edges_nm))
+        self.windows_s, self.parents, self.star = windows_s, parents, star
+        self._responses, self.assumed = responses, assumed
+
+    def __check_init__(self):
+        """Refuse arrays that do not belong to the coordinates of the factor."""
+        if not self.name or "[" in self.name:
+            raise ValueError("a measurement needs a name without a bracket")
+        count, nodes = len(self.factor.names), self._rule.nodes_nm.size
+        channels = len(self.edges_nm) - 1
+        if self.factor.names[:channels] != self.channels:
+            raise ValueError(f"the factor must start with {list(self.channels)}")
+        if self._responses.shape != (count, nodes) or self.star.shape != (nodes,):
+            raise ValueError(
+                f"responses must be ({count}, {nodes}) and the star ({nodes},)"
+            )
+        if self.windows_s.ndim != 2 or self.windows_s.shape[1] != 2:
+            raise ValueError("windows_s must be start and stop of each exposure")
+        if not self.parents:
+            raise ValueError("parents must name the data that this came from")
+
+    @property
+    def channels(self) -> tuple[str, ...]:
+        """Names of the channels."""
+        return tuple(f"{self.name}.flux[{i}]" for i in range(len(self.edges_nm) - 1))
+
+    @property
+    def levels(self) -> tuple[str, ...]:
+        """Names of the unknown levels."""
+        return self.factor.names[len(self.edges_nm) - 1 :]
+
+    @property
+    def centers_nm(self) -> np.ndarray:
+        """Centers of the channels, shape (C,)."""
+        edges = np.asarray(self.edges_nm)
+        return (edges[:-1] + edges[1:]) / 2
 
 
 class Spectrum(eqx.Module):
-    """Fluxes in channels with everything that their errors share.
+    """One or more measurements of one source, with everything that their errors share.
 
-    **Do not compare a channel with the mean of a model in it.** A channel is a weighted
-    sum of the spectrum that reaches into its neighbors and is negative in parts,
-    because the measurement removed the width of the spots. Where the spectrum is flat
-    the two agree. A line of 4.7 nm that takes 80 percent of the light, seen in channels
-    of 13 nm, lifts the channel next to it by 8 percent of the continuum. More light
-    makes the error bars smaller, and this difference stays.
+    **Do not compare a channel with the mean of a model in it.** Where the spectrum is
+    flat the two agree. A line of 4.7 nm that takes 80 percent of the light, seen in
+    channels of 13 nm, lifts the channel next to it by 8 percent of the continuum. Ask
+    the record what a model gives::
 
-    For a source with the flux ``f`` at ``nodes_nm``, in photons/s/m^2/nm at the
-    telescope, the data expect ``responses @ f``. So a fit compares::
-
-        expected = spectrum.responses @ f          # (n,), one per name
-        misfit = factor.rows @ (expected - factor.point) - factor.rhs
-        log_likelihood = factor.constant - misfit @ misfit / 2
+        expected = spectrum.expected(model)     # one value per row of every factor
+        factor = spectrum.likelihood(model)     # over the unknown levels
+        log_likelihood = factor.marginalize(()).constant  # where there are levels
 
     That is unbiased for every spectrum, however narrow its lines are against the
     channels.
 
-    ``factor`` may name more than channels: what they share with other data, such as a
-    background, stays a coordinate, so that a later fit does not count it twice. **It
-    counts from the value that the law of the measurement held**, and not from zero. For
-    a background that the law had at 1 and the fit has at 1.1, add 0.1 to its own entry
-    of ``expected``.
+    Levels of the sky that are unknown stay coordinates, and measurements that name one
+    level share it. Two spectra are joined by ``add``, which keeps every channel and
+    refuses the same name or the same data twice.
 
-    For a plot, ``factor.gaussian()`` has the fluxes and a root of their covariance.
-    Neighboring channels are correlated, so error bars alone do not say what it holds.
+    Neighboring channels are correlated, so error bars alone do not say what a factor
+    holds. ``as_arrays`` gives the values with their covariance.
 
     Attributes:
-        factor: What the data say about the channels, and about shared unknowns.
-        responses: Weight of each node in each coordinate of the factor, shape (n, Q).
-        nodes_nm: Wavelengths of the responses in nm, shape (Q,).
-        windows_s: Start and stop of the light of each coordinate, in seconds from the
-            epoch of the scene, shape (n, 2). A planet changes between visits.
-        parents: Identities of the exposures that it was measured from. Two spectra
-            with a parent in common are not independent.
+        measurements: The measurements.
     """
 
-    factor: Factor
-    responses: Array = eqx.field(converter=as_float_leaf)
-    nodes_nm: Array = eqx.field(converter=as_float_leaf)
-    windows_s: Array = eqx.field(converter=as_float_leaf)
-    parents: tuple[str, ...] = eqx.field(static=True, converter=tuple)
+    measurements: tuple[Measurement, ...] = eqx.field(converter=tuple)
 
     def __check_init__(self):
-        """Refuse arrays that do not belong to the coordinates of the factor."""
-        count = len(self.factor.names)
-        nodes = self.nodes_nm
-        if nodes.ndim != 1 or self.responses.shape != (count, nodes.size):
-            raise ValueError(
-                "nodes_nm must have one axis (Q,), and responses one row of that "
-                f"length per coordinate, ({count}, Q): got {nodes.shape} and "
-                f"{self.responses.shape}"
+        """Refuse two measurements with one name, or with data in common."""
+        if not self.measurements:
+            raise ValueError("a spectrum needs a measurement")
+        for what, values in (
+            ("name", [one.name for one in self.measurements]),
+            ("data", [p for one in self.measurements for p in one.parents]),
+        ):
+            twice = sorted({value for value in values if values.count(value) > 1})
+            if twice:
+                raise ValueError(
+                    f"two measurements share the {what} {twice}: they cannot be "
+                    "joined as independent spectra"
+                )
+
+    @classmethod
+    def from_channels(
+        cls,
+        name: str,
+        edges_nm: ArrayLike,
+        flux: ArrayLike,
+        covariance: ArrayLike,
+    ) -> "Spectrum":
+        """Return a spectrum from published values in channels without a gap.
+
+        It does not know how the channels weigh a spectrum, which star was assumed or
+        when the light arrived. It takes each value as the plain mean over its channel,
+        holds NaN for the star and the window, and says so in ``assumed``.
+
+        Args:
+            name: Name of the measurement, which is also the name of its data.
+            edges_nm: Edges of the channels in nm, increasing, shape (C + 1,).
+            flux: Flux in each channel in photons/s/m^2/nm, shape (C,).
+            covariance: Covariance of the fluxes, shape (C, C).
+
+        Returns:
+            The spectrum.
+        """
+        require_float64("a spectrum")
+        edges = np.asarray(edges_nm, float)
+        flux, covariance = as_float_leaf(flux), np.asarray(covariance, float)
+        count = edges.size - 1
+        if flux.shape != (count,) or covariance.shape != (count, count):
+            raise ValueError(f"{count} channels need flux ({count},) and ({count},) sq")
+        rows = np.linalg.inv(np.linalg.cholesky(covariance))
+        constant = np.sum(np.log(np.diag(rows))) - count / 2 * math.log(2 * math.pi)
+        names = tuple(f"{name}.flux[{i}]" for i in range(count))
+        factor = Factor(names, flux, rows, jnp.zeros(count), constant)
+        rule = BandRule.from_band(Band(edges[0], edges[-1]), breaks_nm=edges[1:-1])
+        nodes, widths = rule.nodes_nm, np.diff(edges)
+        inside = (nodes >= edges[:-1, None]) & (nodes < edges[1:, None])
+        responses = inside * rule.weights_nm / widths[:, None]
+        assumed = (
+            "each value is the plain mean of the spectrum over its channel",
+            "the star is not known",
+            "the time of the light is not known",
+        )
+        one = Measurement(
+            name,
+            factor,
+            rule,
+            responses,
+            edges,
+            np.full((1, 2), np.nan),
+            (name,),
+            np.full(nodes.size, np.nan),
+            assumed,
+        )
+        return cls((one,))
+
+    def add(self, other: "Spectrum") -> "Spectrum":
+        """Join with independent data about the same source.
+
+        Args:
+            other: A spectrum with other names and other data.
+
+        Returns:
+            Both, with their shared levels as one unknown each.
+        """
+        return Spectrum((*self.measurements, *other.measurements))
+
+    @property
+    def channels(self) -> tuple[str, ...]:
+        """Names of all channels."""
+        return tuple(name for one in self.measurements for name in one.channels)
+
+    @property
+    def levels(self) -> tuple[str, ...]:
+        """Names of the unknown levels, each once."""
+        return tuple(
+            dict.fromkeys(name for one in self.measurements for name in one.levels)
+        )
+
+    def expected(self, model: Callable | tuple) -> Array:
+        """Return what the data expect from a model spectrum.
+
+        Args:
+            model: Flux of the source, as in the description of this module.
+
+        Returns:
+            One value for each coordinate of each factor, in the order of the
+            measurements, with the levels at the value that they were measured from.
+        """
+        return jnp.concatenate(
+            [one._responses @ at_nodes(one._rule, model) for one in self.measurements]
+        )
+
+    def likelihood(self, model: Callable | tuple) -> Factor:
+        """Return what the data say about the levels, given a model spectrum.
+
+        The constant and the misfit hold the likelihood of the model. With levels,
+        integrate over them (``marginalize(())``), add a prior first, or hand the
+        factor to a joint analysis that shares them.
+
+        Args:
+            model: Flux of the source, as in the description of this module.
+
+        Returns:
+            A factor in ``levels``, which count from the values that they had.
+        """
+        total = None
+        for one in self.measurements:
+            factor, channels = one.factor, len(one.edges_nm) - 1
+            flux = one._responses @ at_nodes(one._rule, model)
+            rest = factor.rhs - factor.rows @ (flux - factor.point)
+            part = Factor(
+                one.levels,
+                jnp.zeros(len(one.levels)),
+                factor.rows[:, channels:],
+                rest,
+                factor.constant,
             )
-        if self.windows_s.shape != (count, 2):
-            raise ValueError(f"windows_s must have shape ({count}, 2): start and stop")
+            total = part if total is None else total.add(part)
+        return total
+
+    def as_arrays(self, wavelength_nm: ArrayLike) -> dict[str, np.ndarray]:
+        """Return all that a code outside needs, as plain NumPy arrays.
+
+        The rows are the channels of all measurements, and after them the levels that
+        each measurement found. For a spectrum ``f`` on ``wavelength_nm`` and a
+        departure ``level`` of each level, the rows expect::
+
+            response_per_photon_per_s_m2_nm @ f + level_design @ level
+
+        and their errors are Gaussian with ``covariance``.
+
+        Args:
+            wavelength_nm: Fine grid of the other code, shape (M,), over all bands.
+
+        Returns:
+            ``row_names`` (N,); ``flux_photon_per_s_m2_nm`` (Nf,) and
+            ``level_fraction`` (N - Nf,), the values of the rows; ``covariance`` (N, N)
+            of both together, in their units; ``wavelength_nm`` (M,);
+            ``response_per_photon_per_s_m2_nm`` (N, M); ``level_names`` (K,) and
+            ``level_design`` (N, K); ``channel_edges_nm`` (Nf, 2) and
+            ``channel_center_nm`` (Nf,); ``star_flux_photon_per_s_m2_nm`` (Nf,) as
+            each channel sees it; ``window_s`` (N, 2), from the first start to the last
+            stop of the measurement of the row; ``parents`` and ``assumed``. A value
+            that the data leave open, or that is not known, is NaN.
+        """
+        grid = np.asarray(wavelength_nm, float)
+        levels = self.levels
+        flux_rows, level_rows = [], []
+        for one in self.measurements:
+            belief = one.factor.gaussian()
+            matrix = one._responses @ jax.jacrev(
+                lambda f, rule=one._rule: at_nodes(rule, (grid, f))
+            )(jnp.zeros(grid.size))
+            channels = len(one.edges_nm) - 1
+            edges = np.asarray(one.edges_nm)
+            window = [one.windows_s[:, 0].min(), one.windows_s[:, 1].max()]
+            covariance = np.asarray(belief.root @ belief.root.T)
+            star = np.asarray(one._responses[:channels] @ one.star)
+            for i, name in enumerate(one.factor.names):
+                row = {
+                    "name": name if i < channels else f"{one.name}:{name}",
+                    "value": float(belief.mean[i]),
+                    "block": (one.name, i, covariance),
+                    "response": np.asarray(matrix[i]),
+                    "design": [float(i >= channels and name == x) for x in levels],
+                    "window": np.asarray(window),
+                }
+                if i < channels:
+                    row |= {"edges": edges[i : i + 2], "star": star[i]}
+                    flux_rows.append(row)
+                else:
+                    level_rows.append(row)
+        rows = flux_rows + level_rows
+        covariance = np.zeros((len(rows), len(rows)))
+        for i, a in enumerate(rows):
+            for j, b in enumerate(rows):
+                (name, at, block), (other, to, _) = a["block"], b["block"]
+                if name == other:  # measurements are independent of each other
+                    covariance[i, j] = block[at, to]
+        edges = np.array([row["edges"] for row in flux_rows])
+        return {
+            "row_names": np.array([row["name"] for row in rows]),
+            "flux_photon_per_s_m2_nm": np.array([row["value"] for row in flux_rows]),
+            "level_fraction": np.array([row["value"] for row in level_rows]),
+            "covariance": covariance,
+            "wavelength_nm": grid,
+            "response_per_photon_per_s_m2_nm": np.array([r["response"] for r in rows]),
+            "level_names": np.array(levels, dtype=str),
+            "level_design": np.array([row["design"] for row in rows]),
+            "channel_edges_nm": edges,
+            "channel_center_nm": edges.mean(axis=1),
+            "star_flux_photon_per_s_m2_nm": np.array([r["star"] for r in flux_rows]),
+            "window_s": np.array([row["window"] for row in rows]),
+            "parents": np.array([p for one in self.measurements for p in one.parents]),
+            "assumed": np.array(
+                [a for one in self.measurements for a in one.assumed], dtype=str
+            ),
+        }

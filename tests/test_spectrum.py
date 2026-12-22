@@ -1,22 +1,187 @@
-"""The record of a measured spectrum refuses parts that do not belong together."""
+"""The record of a measured spectrum: what it expects, joins, hands on and refuses."""
 
 import jax.numpy as jnp
+import numpy as np
 import pytest
 from priorities import Factor
 
-from optixstuff.spectrum import Spectrum
+from optixstuff.grids import PixelGrid
+from optixstuff.light import BandRule, Image
+from optixstuff.spectral import Band
+from optixstuff.spectrum import Measurement, SourceResponse, Spectrum, at_nodes
 
 pytestmark = pytest.mark.float64_only(reason="a factor holds 64-bit rows")
 
+BAND = Band(600.0, 640.0)
+RULE = BandRule.from_band(BAND, breaks_nm=[620.0])
 
-def test_every_coordinate_needs_its_response_and_its_window():
-    """Fails if a transposed response, a table of nodes or one window is stored."""
-    factor = Factor(("a", "b"), jnp.zeros(2), jnp.eye(2), jnp.zeros(2), 0.0)
-    good = dict(responses=jnp.ones((2, 3)), nodes_nm=jnp.arange(3.0))
-    windows = jnp.zeros((2, 2))
-    Spectrum(factor, **good, windows_s=windows, parents=["one"])
-    for responses, nodes in (((3, 2), (3,)), ((2, 2, 3), (2, 3))):
-        with pytest.raises(ValueError, match="nodes_nm must have one axis"):
-            Spectrum(factor, jnp.ones(responses), jnp.ones(nodes), windows, ())
-    with pytest.raises(ValueError, match="start and stop"):
-        Spectrum(factor, **good, windows_s=jnp.zeros(2), parents=())
+
+def measurement(name, parents, levels=(), seed=0):
+    """Two channels and some levels, with responses and rows drawn at random."""
+    rng = np.random.default_rng(seed)
+    names = (f"{name}.flux[0]", f"{name}.flux[1]", *levels)
+    n = len(names)
+    rows = rng.normal(size=(n, n)) + 3 * np.eye(n)
+    factor = Factor(names, rng.normal(size=n), rows, rng.normal(size=n), -1.0)
+    return Measurement(
+        name,
+        factor,
+        RULE,
+        rng.normal(size=(n, RULE.nodes_nm.size)) / 8,
+        [600.0, 620.0, 640.0],
+        [[0.0, 10.0]],
+        parents,
+        jnp.full(RULE.nodes_nm.size, 5.0),
+    )
+
+
+def line(center, width=0.2):
+    """A flux of 2 with a Gaussian line that takes 80 percent of it."""
+    sigma = width / 2.355
+
+    def flux(nm):
+        return 2 * (1 - 0.8 * jnp.exp(-((nm - center) ** 2) / (2 * sigma**2)))
+
+    return flux
+
+
+def test_a_model_counts_by_its_moments_and_not_by_its_values_at_the_nodes():
+    """Fails if a line far narrower than the nodes are apart is read at the nodes.
+
+    A line of 0.2 nm between nodes 3 nm and more apart takes 0.34 photons/s/m^2, seen
+    or not by a node. Against polynomials of degree below four on a piece, the sum over
+    the nodes must give its integral, and the two forms of a model must agree.
+    """
+    fine = np.linspace(600, 640, 4001)
+    scaled, nodes = (fine - 620) / 20, (RULE.nodes_nm - 620) / 20
+    for center in (603.3, 611.0, 617.7):
+        model = line(center)
+        values = at_nodes(RULE, model)
+        due = [
+            np.trapezoid(np.asarray(model(fine)) * scaled**p, fine) for p in (0, 1, 2)
+        ]
+        got = [RULE.weights_nm * nodes**p @ values for p in (0, 1, 2)]
+        np.testing.assert_allclose(got, due, rtol=1e-4)
+        table = at_nodes(RULE, (fine, model(fine)))
+        np.testing.assert_allclose(table, values, rtol=1e-3)
+    one = measurement("a", ("x",))
+    expected = Spectrum((one,)).expected(line(611.0))
+    np.testing.assert_allclose(expected, one._responses @ at_nodes(RULE, line(611.0)))
+
+
+def test_a_model_at_the_nodes_is_refused():
+    """Fails if a table of values at the nodes, or a coarse one, is taken as a model."""
+    spectrum = Spectrum((measurement("a", ("x",)),))
+    for grid in (np.r_[600.0, RULE.nodes_nm, 640.0], np.linspace(600, 640, 9)):
+        with pytest.raises(ValueError, match="finer grid"):
+            spectrum.expected((grid, np.ones_like(grid)))
+    with pytest.raises(ValueError, match="cover"):
+        fine = np.linspace(601, 640, 400)
+        spectrum.expected((fine, np.ones_like(fine)))
+
+
+def test_joined_spectra_keep_every_channel_and_share_a_level():
+    """Fails if a channel is lost, a level counts twice or data come twice."""
+    a = Spectrum((measurement("a", ("x",), ("dust",), 1),))
+    b = Spectrum((measurement("b", ("y",), ("dust",), 2),))
+    both = a.add(b)
+    assert both.channels == ("a.flux[0]", "a.flux[1]", "b.flux[0]", "b.flux[1]")
+    assert both.levels == ("dust",)
+    model = line(611.0)
+    factor, parts = both.likelihood(model), [a.likelihood(model), b.likelihood(model)]
+    for level in (-0.3, 0.7):
+        at = jnp.array([level])
+        score = [
+            f.constant - np.sum((f.rows @ (at - f.point) - f.rhs) ** 2) / 2
+            for f in (factor, *parts)
+        ]
+        np.testing.assert_allclose(score[0], score[1] + score[2], rtol=1e-12)
+    for other, what in ((measurement("a", ("z",)), "name"), ("x", "data")):
+        if isinstance(other, str):
+            other = measurement("c", (other,))
+        with pytest.raises(ValueError, match=f"share the {what}"):
+            a.add(Spectrum((other,)))
+
+
+def test_the_arrays_hold_the_same_likelihood():
+    """Fails if a response, a level, the covariance or the order of rows is wrong."""
+    a = Spectrum((measurement("a", ("x",), ("dust", "sky"), 1),))
+    b = Spectrum((measurement("b", ("y",), ("dust",), 2),))
+    both = a.add(b)
+    grid = np.linspace(600, 640, 2001)
+    out = both.as_arrays(grid)
+    assert list(out["level_names"]) == ["dust", "sky"]
+    values = np.r_[out["flux_photon_per_s_m2_nm"], out["level_fraction"]]
+    precision = np.linalg.inv(out["covariance"])
+    at = np.array([0.4, -0.2])
+
+    def chi2(model):
+        expected = out["response_per_photon_per_s_m2_nm"] @ np.asarray(model(grid))
+        miss = values - expected - out["level_design"] @ at
+        factor = both.likelihood(model)
+        theirs = factor.rows @ (at - factor.point) - factor.rhs
+        return miss @ precision @ miss, theirs @ theirs
+
+    mine, theirs = zip(chi2(line(611.0)), chi2(line(630.0, 5.0)), strict=True)
+    np.testing.assert_allclose(mine, theirs, rtol=1e-6)
+    star = out["star_flux_photon_per_s_m2_nm"]
+    responses = np.concatenate(
+        [np.asarray(m._responses[:2]) for m in both.measurements]
+    )
+    np.testing.assert_allclose(star, 5 * responses.sum(1), rtol=1e-12)
+    np.testing.assert_array_equal(out["channel_center_nm"], [610, 630, 610, 630])
+
+
+def test_a_published_spectrum_says_what_it_does_not_know():
+    """Fails if the channels are not means, or the covariance is not the one given."""
+    covariance = np.array([[0.04, -0.01], [-0.01, 0.09]])
+    spectrum = Spectrum.from_channels("old", [600, 625, 640], [1.0, 2.0], covariance)
+    model = line(624.0, 3.0)
+    fine = np.linspace(600, 640, 4001)
+    means = [
+        np.mean(np.asarray(model(fine))[(fine >= lo) & (fine < hi)])
+        for lo, hi in ((600, 625), (625, 640))
+    ]
+    np.testing.assert_allclose(spectrum.expected(model), means, rtol=3e-3)
+    one = spectrum.measurements[0]
+    belief = one.factor.gaussian()
+    np.testing.assert_allclose(belief.mean, [1.0, 2.0], rtol=1e-12)
+    np.testing.assert_allclose(belief.root @ belief.root.T, covariance, rtol=1e-12)
+    assert len(one.assumed) == 3 and np.isnan(one.star).all()
+    assert np.isnan(one.windows_s).all()
+
+
+def test_parts_that_do_not_belong_together_are_refused():
+    """Fails if a response, a level or a star of another size is stored."""
+    grid = PixelGrid.regular((3, 4), 1.0, "arcsec")
+    nodes = RULE.nodes_nm.size
+    image = Image(np.ones((nodes, 3, 4)), 0, grid, ("node",), "total")
+    good = dict(
+        image=image,
+        rule=RULE,
+        window_s=(0.0, 1.0),
+        parent="x",
+        star=np.ones(nodes),
+        held=np.zeros(nodes),
+        levels={"dust": np.ones((3, 4))},
+    )
+    SourceResponse(**good)
+    for name, value in (
+        ("held", np.zeros(nodes - 1)),
+        ("levels", {"dust": np.ones((4, 3))}),
+        ("window_s", (0.0,)),
+    ):
+        with pytest.raises(ValueError):
+            SourceResponse(**good | {name: value})
+    one = measurement("a", ("x",))
+    with pytest.raises(ValueError, match="must start with"):
+        Measurement(
+            "b",
+            one.factor,
+            RULE,
+            one._responses,
+            one.edges_nm,
+            one.windows_s,
+            one.parents,
+            one.star,
+        )
