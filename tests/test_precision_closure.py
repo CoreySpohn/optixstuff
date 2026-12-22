@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 from conftest import make_instrument, make_linear_speckle, synthetic_coronagraph
 from hwoutils.leaves import canonical
+from hwoutils.random import poisson
 from hwoutils.testing import assert_precision_closed, precision_pair, ulps
 from test_disperser import _lenslet
 
@@ -694,10 +695,10 @@ def test_forward_precision_closed(group, entry, monkeypatch):
         precision_pair(compare, args, bound=bound)
         detector, key, rates, plan = args
         source_key = jax.random.split(key, 4)[0] if entry == "draw" else key
-        expected = jax.random.poisson(source_key, jnp.array([12.0]))
+        expected = poisson(source_key, jnp.array([12.0]))
         assert np.all(np.asarray(expected) > 0)
         np.testing.assert_array_equal(compare(detector, key, rates, plan), expected)
-        monkeypatch.setattr(jax.random, "poisson", _deterministic_poisson)
+        monkeypatch.setattr("optixstuff.detector.poisson", _deterministic_poisson)
     try:
         assert_precision_closed(fn, *canonical(args, precision="float32"))
     except TypeError as error:
@@ -746,7 +747,7 @@ def test_exact_poisson_precision_closed():
 
 def test_noisy_draw_after_poisson(monkeypatch):
     """Check the nonzero gamma gain and Gaussian read term with separate keys."""
-    monkeypatch.setattr(jax.random, "poisson", _deterministic_poisson)
+    monkeypatch.setattr("optixstuff.detector.poisson", _deterministic_poisson)
     detector = ox.Detector(
         shape=(2, 2),
         pixel_scale_arcsec=0.01,
