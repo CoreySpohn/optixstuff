@@ -14,6 +14,7 @@ import numpy as np
 from hwoutils.constants import two_pi
 from hwoutils.leaves import as_float_leaf, is_concrete, require_range
 from hwoutils.precision import float_dtype, require_float64
+from hwoutils.random import poisson
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
@@ -952,11 +953,8 @@ def coadded_draw(
     )
     key_source, key_cic, key_gain, key_read = jax.random.split(key, 4)
     source_mean = (rate + dark) * live_time
-    # JAX's default float32 rejection test distorts variance at high counts.
-    source = jax.random.poisson(key_source, source_mean, method="approximate")
-    cic_counts = jax.random.poisson(
-        key_cic, cic * frames, shape=source.shape, method="approximate"
-    )
+    source = poisson(key_source, source_mean)
+    cic_counts = poisson(key_cic, cic * frames, source.shape)
     counts = (source + cic_counts).astype(source_mean.dtype)
 
     def amplified(counts):
@@ -1654,7 +1652,7 @@ class IdealDetector(AbstractPoissonDetector):
             raise ValueError("variance is supplied by this detector's model")
         rate = per_pixel_rate(self._pixel_rates(rates))
         live_time, _ = plan._for_bands(rates.bands, rate.ndim, rate)
-        counts = jax.random.poisson(key, rate * live_time, method="approximate")
+        counts = poisson(key, rate * live_time)
         return offset_mean(counts, offset)
 
     def __repr__(self) -> str:
@@ -1788,7 +1786,7 @@ class PoissonDetector(AbstractPoissonDetector):
         mean, _ = self.mean_and_variance(
             self._draw_rates(rates), plan, variance=variance
         )
-        return offset_mean(jax.random.poisson(key, mean, method="approximate"), offset)
+        return offset_mean(poisson(key, mean), offset)
 
 
 @final

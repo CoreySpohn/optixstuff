@@ -11,6 +11,7 @@ import jax.scipy.special as jsp
 import numpy as np
 from hwoutils.leaves import as_float_leaf, require_range
 from hwoutils.precision import float_dtype, require_float64
+from hwoutils.random import poisson
 from jaxtyping import Array
 
 from optixstuff.detector import (
@@ -576,7 +577,7 @@ class EMCCDDetector(AbstractFrameDetector):
             self.threshold_e,
         )
         input_key, gain_key, read_key = jax.random.split(key, 3)
-        electrons = jax.random.poisson(input_key, lam, method="approximate")
+        electrons = poisson(input_key, lam)
         output = (
             jax.random.gamma(gain_key, jnp.maximum(electrons, 1), dtype=lam.dtype)
             * gain
