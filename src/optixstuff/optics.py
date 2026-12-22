@@ -169,7 +169,7 @@ class AbstractOptics(eqx.Module):
         ``grid`` by the radius of the support. A sum over cells no wider than the
         shortest wavelength over the pupil's width samples the optic well enough. The
         light may need smaller cells, and the optic cannot know that. Who has such
-        light divides the cells and calls :meth:`sum_cells`.
+        light gives its own cells to :meth:`apply`.
 
         Args:
             grid: Points on which the image will be sampled.
@@ -185,11 +185,14 @@ class AbstractOptics(eqx.Module):
         grid: PixelGrid,
         wavefront: Wavefront | None = None,
         pose: Pose | None = None,
+        cells: PixelGrid | None = None,
     ) -> Image:
         """Return the image of a map of light, summed over the wavelengths.
 
-        It is the sum of ``columns`` over the cells, as :meth:`sum_cells` does it. A
-        cell that the optic cannot place marks the image even when it is dark.
+        It is the sum of ``columns`` over the cells, one at a time, so memory does not
+        grow with their number and time does. A cell that the optic cannot place marks
+        the image even when it is dark. An override that is made for some cells hands
+        all others to this method.
 
         The sum over wavelengths belongs to the optic, which can do it first when its
         image is the same at every node. A detector whose response depends on the
@@ -203,46 +206,19 @@ class AbstractOptics(eqx.Module):
             images = dataclasses.replace(images, axes=("node",))
 
         Args:
-            light: Light in each cell, shape (Q, *cells(grid).shape), with the
-                weights of the wavelength rule in it.
-            nodes_nm: Wavelengths in nm, shape (Q,).
-            grid: Points on which to sample the image, in arcsec.
-            wavefront: As for :meth:`columns`.
-            pose: As for :meth:`columns`.
-
-        Returns:
-            A density per square arcsec without named axes.
-        """
-        return self.sum_cells(light, self.cells(grid), nodes_nm, grid, wavefront, pose)
-
-    def sum_cells(
-        self,
-        light: ArrayLike,
-        cells: PixelGrid,
-        nodes_nm: ArrayLike,
-        grid: PixelGrid,
-        wavefront: Wavefront | None = None,
-        pose: Pose | None = None,
-    ) -> Image:
-        """Return the image of light at the centers of any cells.
-
-        It adds ``columns`` one cell at a time, so memory does not grow with their
-        number. Every optic has it, also one whose ``apply`` holds only for its own
-        cells. Its time grows with the number of cells.
-
-        Args:
             light: Light in each cell, shape (Q, *cells.shape), with the weights of the
                 wavelength rule in it.
-            cells: Cells in arcsec, on the axes and with the origin of ``grid``, such
-                as ``self.cells(grid).refined(2)``.
             nodes_nm: Wavelengths in nm, shape (Q,).
             grid: Points on which to sample the image, in arcsec.
             wavefront: As for :meth:`columns`.
             pose: As for :meth:`columns`.
+            cells: Cells in arcsec, on the axes and with the origin of ``grid``, such
+                as ``self.cells(grid).refined(2)``. None means ``self.cells(grid)``.
 
         Returns:
             A density per square arcsec without named axes.
         """
+        cells = self.cells(grid) if cells is None else cells
         light, nodes_nm = _as_float64(light), _as_float64(nodes_nm)
         if light.shape != (nodes_nm.size, *cells.shape):
             raise ValueError(

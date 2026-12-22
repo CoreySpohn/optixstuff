@@ -144,11 +144,11 @@ def test_the_toy_adds_a_wavefront_to_its_own():
 
 
 def test_light_in_any_cells_is_summed_at_their_centers():
-    """Fails if ``sum_cells`` puts the light on the cells of the optic instead."""
+    """Fails if ``apply`` puts the light on the cells of the optic instead."""
     cells = PixelGrid.regular((1, 2), 0.3 * LOD, "arcsec", center=(-9.0, 4.0))
     x, y = (np.asarray(axis)[0] for axis in cells.coordinates())
     light = np.array([[[2.0, 0.5]], [[1.0, 3.0]]])
-    image = TOY.sum_cells(light, cells, RULE.nodes_nm, GRID, None, POSE)
+    image = TOY.apply(light, RULE.nodes_nm, GRID, None, POSE, cells)
     parts = [
         TOY.columns([x[i], y[i]], None, RULE.nodes_nm, GRID, None, POSE).data
         for i in (0, 1)
@@ -156,7 +156,7 @@ def test_light_in_any_cells_is_summed_at_their_centers():
     expected = np.einsum("qyi,iqab->ab", light, np.stack(parts))
     np.testing.assert_allclose(image.data, expected, rtol=1e-12)
     with pytest.raises(ValueError, match="one value per node and cell"):
-        TOY.sum_cells(light[:, :, :1], cells, RULE.nodes_nm, GRID)
+        TOY.apply(light, RULE.nodes_nm, GRID)
 
 
 class Delivered(AbstractOptics):
@@ -484,9 +484,16 @@ class EdgeCopy(ToyColumns):
 
 
 class FixedOperator(Bare):
-    def apply(self, light, nodes_nm, grid, wavefront=None, pose=None):
+    def apply(self, light, nodes_nm, grid, wavefront=None, pose=None, cells=None):
         pose = jax.lax.stop_gradient(pose)
-        return super().apply(light, nodes_nm, grid, wavefront, pose)
+        return super().apply(light, nodes_nm, grid, wavefront, pose, cells)
+
+
+class CellsNextToThose(Bare):
+    def apply(self, light, nodes_nm, grid, wavefront=None, pose=None, cells=None):
+        if cells is not None:
+            cells = replace(cells, center_x=cells.center_x + 1)
+        return super().apply(light, nodes_nm, grid, wavefront, pose, cells)
 
 
 class SkyTotals(Bare):
@@ -525,6 +532,7 @@ class WrongSign(ToyColumns):
     [
         (SwappedCells, "apply is not the sum"),
         (ClipsLight, "not linear"),
+        (CellsNextToThose, "into the cells that it is given"),
         (SkyPerSquareArcsec, "uniform is not apply"),
         (Flipped, "has its peak at"),
         (PerLod, "of the light"),

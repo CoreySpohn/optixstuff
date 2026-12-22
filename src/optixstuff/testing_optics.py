@@ -506,23 +506,40 @@ def _check_light(case, sky_rtol) -> None:
     """``apply`` is linear and the sum of ``columns``, and ``uniform`` applies ones."""
     optics, rest, count = case.optics, case.rest, case.nodes.size
     cells = optics.cells(case.grid)
-    x, y = (jnp.ravel(axis) for axis in cells.coordinates())
     rng = np.random.default_rng(0)
     one, two = jnp.asarray(rng.uniform(0.0, 1.0, (2, count, *cells.shape)))
 
     @eqx.filter_jit
-    def sum_columns(optics, light, rest):
+    def sum_columns(optics, light, cells, rest):
         def image(cell):
             offset, values = cell
             return optics.columns(offset, None, *rest).weigh("node", values)
 
-        parts = jax.lax.map(image, (jnp.stack([x, y], axis=-1), light.T))
-        return replace(parts, axes=("source",)).weigh("source", jnp.ones(x.size))
+        offsets = jnp.stack([jnp.ravel(axis) for axis in cells.coordinates()], axis=-1)
+        parts = jax.lax.map(image, (offsets, light.reshape(count, -1).T))
+        parts = replace(parts, axes=("source",))
+        return parts.weigh("source", jnp.ones(len(offsets)))
 
-    total = sum_columns(optics, one.reshape(count, -1), rest)
+    total = sum_columns(optics, one, cells, rest)
     first = _image(optics, "apply", one, *rest)
     _require(not np.all(is_unknown(first.status)), "apply knows no sample of the grid")
     _require_same(first, total, case.rtol, "apply is not the sum of columns")
+    # Six cells of half the width, inside those of the optic and away from the middle.
+    half = cells.refined(2)
+    left, down = (n // 3 for n in cells.shape[::-1])
+    few = replace(
+        half,
+        shape=(2, 3),
+        center_x=half.center_x - left,
+        center_y=half.center_y - down,
+    )
+    light = jnp.asarray(rng.uniform(0.0, 1.0, (count, 2, 3)))
+    _require_same(
+        _image(optics, "apply", light, *rest, few),
+        sum_columns(optics, light, few, rest),
+        case.rtol,
+        "apply does not put the light into the cells that it is given",
+    )
     second = _values(optics, "apply", two, *rest)
     mixed = _image(optics, "apply", one - 0.5 * two, *rest)
     apart = replace(first, data=first.data - 0.5 * second)
