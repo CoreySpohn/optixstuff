@@ -66,7 +66,6 @@ def test_density_evaluates_centers_without_area_or_box_factors():
         )
 
 
-@pytest.mark.float64_only(reason="finite-difference gradient reference")
 def test_transmission_support_moments_band_integrals_and_transforms():
     """Fails if interpolation clamps, knots go missing or band edges are ignored.
 

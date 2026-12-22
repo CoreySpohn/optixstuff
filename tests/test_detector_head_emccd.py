@@ -19,7 +19,6 @@ import optixstuff as ox
 from optixstuff import testing
 
 pytestmark = [
-    pytest.mark.float64_only(reason="EMCCD likelihood uses float64"),
     vv.case("detector-readout", "code-verification"),
 ]
 FRAME_DECISIONS = {

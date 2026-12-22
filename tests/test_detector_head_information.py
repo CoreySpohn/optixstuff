@@ -19,7 +19,6 @@ from test_detector_head_support import (
 import optixstuff as ox
 from optixstuff import testing
 
-pytestmark = pytest.mark.float64_only(reason="expected information uses float64")
 NAMES = sorted(DOCUMENTED - PENDING)
 
 

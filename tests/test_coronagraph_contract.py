@@ -224,13 +224,13 @@ def test_image_contract(table):
 
 @pytest.mark.parametrize("ratio", [0.5, 1.7])
 def test_flux_resampling(table, ratio):
-    """Integer refinement / deposition conserve flux to 16 float32 eps with coverage."""
+    """Integer refinement / deposition conserve flux to 16 float64 eps with coverage."""
     g = table.grid
     target = PixelGrid.regular((64, 64), g.step * ratio, "lod", frame=g.frame)
     native = table.off_axis_psf(500.0, 1.0, g)
     fine = table.off_axis_psf(500.0, 1.0, target)
     np.testing.assert_allclose(
-        fine.data.sum(), native.data.sum(), rtol=16 * np.finfo(np.float32).eps
+        fine.data.sum(), native.data.sum(), rtol=16 * np.finfo(np.float64).eps
     )
 
 
@@ -320,7 +320,7 @@ def test_capability_selection(table):
 
 
 def test_jit_and_gradient(table):
-    """32 float32 eps JIT roundoff; h=.002 central difference agrees within 0.2%."""
+    """32 float64 eps JIT roundoff; h=1e-5 central difference agrees within 1e-6."""
 
     def image(x):
         return table.source_psfs(
@@ -330,18 +330,18 @@ def test_jit_and_gradient(table):
     np.testing.assert_allclose(
         eqx.filter_jit(image)(jnp.array(1.2)),
         image(1.2),
-        rtol=32 * np.finfo(np.float32).eps,
-        atol=1e-8,
+        rtol=32 * np.finfo(np.float64).eps,
+        atol=1e-14,
     )
 
     def f(s):
         return table.curves(Circular(0.7)).evaluate("throughput", s)
 
-    s, h = jnp.array(1.4), 0.002
-    np.testing.assert_allclose(jax.jit(f)(s), f(s), rtol=8 * np.finfo(np.float32).eps)
+    s, h = jnp.array(1.4), 1e-5
+    np.testing.assert_allclose(jax.jit(f)(s), f(s), rtol=8 * np.finfo(np.float64).eps)
     derivative = jax.grad(f)(s)
     assert np.isfinite(derivative)
-    np.testing.assert_allclose(derivative, (f(s + h) - f(s - h)) / (2 * h), rtol=0.002)
+    np.testing.assert_allclose(derivative, (f(s + h) - f(s - h)) / (2 * h), rtol=1e-6)
 
 
 def test_for_telescope_returns_the_same_product_or_refuses():

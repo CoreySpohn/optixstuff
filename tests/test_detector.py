@@ -6,7 +6,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.precision import PrecisionError
 
 from optixstuff import (
     HEAD_ACCURACY,
@@ -26,7 +25,7 @@ from optixstuff import (
 
 
 @vv.case("detector-readout", "code-verification")
-def test_statistics_require_band_integration(precision):
+def test_statistics_require_band_integration():
     """Truth is the band-integrated electron input contract and zero-count law.
 
     Unit rejection, finite score after integration, and the zero-variance
@@ -59,10 +58,6 @@ def test_statistics_require_band_integration(precision):
     malformed = eqx.tree_at(lambda r: r.thermal, rates, jnp.ones(3))
     with pytest.raises(ValueError, match="band-integrat"):
         detector.log_prob(observation, malformed)
-    if precision == np.float32:
-        with pytest.raises(PrecisionError, match="log density"):
-            detector.log_prob(observation, rates.integrate())
-        return
     score = detector.log_prob(observation, rates.integrate())
     assert score.shape == () and np.isfinite(score)
     ideal = IdealDetector(pixel_scale_arcsec=0.01, shape=(1, 1))

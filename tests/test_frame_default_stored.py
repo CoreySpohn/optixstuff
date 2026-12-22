@@ -1,4 +1,4 @@
-"""Stored outputs of the default detector-frame path, in both lanes.
+"""Stored outputs of the default detector-frame path in float64.
 
 The S/N and exposure-time
 calculator, the detector yield, ``SelectedInstrument.detector_frame`` and the
@@ -7,16 +7,14 @@ a frame tag. The values were stored from optixstuff 4e97d1c, the commit before
 the tag, by running this file against that commit with
 ``OPTIXSTUFF_FRAME_REGEN=1``; the code under test never produced them.
 
-Bound. The Mac reproduces every key bit for bit, in both lanes. On the Linux
-runner the float32 lane does too, and the float64 lane differs by 1.6 ulps at the
-peak of ``electrons/exozodi`` (0.404 of a four-ulp bound, first CI run of this
-file): the spectral integral rounds differently there. Four times the larger
-maximum gives ``PeakUlps(7)``.
+Bound. The Mac reproduces every key bit for bit. The Linux runner
+differs by 1.6 ulps at the peak of ``electrons/exozodi`` (0.404 of a
+four-ulp bound on the first CI run). Allow four times that maximum, rounded
+up to ``PeakUlps(7)``, for platform differences in the spectral integral.
 """
 
 from pathlib import Path
 
-import jax.numpy as jnp
 import numpy as np
 from conftest import make_telescope
 from hwoutils.testing import PeakUlps, stored_reference
@@ -91,9 +89,8 @@ def _score_values():
 def test_default_frame_path_matches_stored_base(precision):
     """Fails if the default path leaves the stored base output by more than ``BOUND``.
 
-    The scores are float64-only, so the float32 lane stores the calculator keys.
+    Both calculator outputs and detector scores must match.
     """
     values = _calculator_values()
-    if precision == jnp.float64:
-        values |= _score_values()
+    values |= _score_values()
     stored_reference(STORED, precision, values, BOUND, REGEN)

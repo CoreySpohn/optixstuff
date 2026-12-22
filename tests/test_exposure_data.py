@@ -34,8 +34,6 @@ from optixstuff.grids import (
     resample,
 )
 
-FLOAT64 = pytest.mark.float64_only(reason="requires a float64 standard deviation")
-
 
 @pytest.fixture(scope="module")
 def measurement(precision):
@@ -97,7 +95,6 @@ def test_exposure_data_construction(measurement):
         ExposureData(replace(image, leading_axes=("wavelength",)), exposure)
 
 
-@FLOAT64
 @pytest.mark.parametrize(
     "deviation",
     [2.0**64 * (1 - 3 * 2.0**-27), np.nextafter(2.0**-75, np.inf)],

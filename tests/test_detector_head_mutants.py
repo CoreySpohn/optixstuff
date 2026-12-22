@@ -11,10 +11,6 @@ from test_detector_head_testing import ToyDetector
 import optixstuff as ox
 from optixstuff import testing
 
-pytestmark = pytest.mark.float64_only(
-    reason="observation binding and likelihood use float64"
-)
-
 
 class WrongNormalization(ToyDetector):
     """Add a constant to every score."""

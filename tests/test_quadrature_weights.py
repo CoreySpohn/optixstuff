@@ -132,9 +132,6 @@ def hosts():
     return Hosts()
 
 
-@pytest.mark.float64_only(
-    reason="quadrature convergence reference resolves residuals below float32 roundoff"
-)
 def test_accuracy_ladder_on_a_half_width_band(hosts):
     """Fails if the rule loses the accuracy measured before the build.
 

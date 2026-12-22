@@ -384,7 +384,6 @@ def test_dark_hole_model_matches_its_closed_form(dark_hole_cases):
         assert p95 < 1.2e-3
 
 
-@pytest.mark.float64_only(reason="float64 baseline for the float32 comparison")
 def test_dark_hole_model_float32(dark_hole_cases):
     """Fails if a float32 table loses the hole to rounding in the read.
 
@@ -507,7 +506,6 @@ def _check_speckle(model, image, pitch, offset):
     assert p95 < 7e-3
 
 
-@pytest.mark.float64_only(reason="finite-difference gradient reference")
 def test_gradient_with_respect_to_pitch_and_offset():
     """Fails if the derivative is wrong where a pixel edge lies on a sample.
 

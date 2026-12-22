@@ -15,6 +15,7 @@ from conftest import (
 )
 from hwoutils.constants import d2s, s2d
 from hwoutils.epoch import Epoch
+from hwoutils.leaves import canonical
 from hwoutils.precision import PrecisionError
 from hwoutils.testing import ulps
 
@@ -239,35 +240,30 @@ def test_broadened_node_integral(linear_speckle):
 _EPOCHS_D = (60000.123, 60000.125)
 
 
-@pytest.mark.float32_only(reason="checks float32 epoch conditioning and traced refusal")
-def test_elapsed_s_conditions_absolute_times_before_narrowing():
-    """Fails if an absolute time is rounded before subtracting the epoch.
+def test_elapsed_s_conditions_host_and_device_times():
+    """Fails if time is rounded before subtraction, including big-endian input.
 
-    The float64 reference subtracts before converting days to seconds.
-    The only float32 rounding is storage of the offset, so compare exactly
-    to the correctly rounded reference. A float64 JAX array retains the
-    input when it leaves its construction scope; a trace still requires x64.
+    Subtract the epoch before converting the offset to seconds. Both inputs
+    are binary64, and both paths use the same subtraction and product.
     """
     elapsed_under_jit = eqx.filter_jit(lambda field, time: field.elapsed_s(time))
     for epoch in _EPOCHS_D:
         field = make_linear_speckle(epoch_d=epoch)
         time = epoch + 10 * s2d
-        reference = np.float32((np.float64(time) - epoch) * d2s)
-        with jax.enable_x64():
-            carried = jnp.asarray(time)
+        reference = (np.float64(time) - epoch) * d2s
+        carried = jnp.asarray(time)
         for concrete in (time, np.asarray(time, ">f8"), carried):
             elapsed = field.elapsed_s(concrete)
-            assert elapsed.dtype == jnp.float32
+            assert elapsed.dtype == jnp.float64
             np.testing.assert_array_equal(elapsed, reference)
-        with pytest.raises(PrecisionError, match=r"pass elapsed_s.*Enable x64"):
-            elapsed_under_jit(field, carried)
+        np.testing.assert_array_equal(elapsed_under_jit(field, carried), reference)
 
 
 def test_elapsed_s_refuses_reduced_precision_at_a_nonzero_epoch(precision):
     """Subtracting a nonzero epoch requires the original absolute time.
 
-    Host, device and traced float32 absolute times are refused in either
-    lane. Complex values are refused even when they occupy eight bytes.
+    Host, device and traced float32 absolute times are refused.
+    Complex values are refused even when they occupy eight bytes.
     At epoch zero, one day is exactly 86400 seconds in both output dtypes.
     """
     anchored = make_linear_speckle(epoch_d=_EPOCHS_D[0])
@@ -283,8 +279,7 @@ def test_elapsed_s_refuses_reduced_precision_at_a_nonzero_epoch(precision):
         anchored.elapsed_s(np.complex64(time))
 
     zero = make_linear_speckle()
-    with jax.enable_x64():
-        carried = jnp.asarray(np.float64(1.0))
+    carried = jnp.asarray(np.float64(1.0))
     assert carried.dtype == np.float64
     for days in (np.float32(1), jnp.asarray(1.0, dtype=precision), carried):
         for elapsed in (zero.elapsed_s(days), compiled(zero, days)):
@@ -295,7 +290,6 @@ def test_elapsed_s_refuses_reduced_precision_at_a_nonzero_epoch(precision):
             np.testing.assert_array_equal(elapsed, 86400)
 
 
-@pytest.mark.float64_only(reason="absolute epoch must retain the sub-day offset")
 def test_elapsed_s_eager_equals_jit_under_x64():
     """Fails if the host, device and traced paths of the kernel disagree.
 
@@ -340,7 +334,7 @@ def test_coefficients_eager_equals_jit(precision):
     """Fails if ``coefficients(elapsed_s=)`` branches on the argument's type.
 
     Truth: the eager call, against ``eqx.filter_jit`` for Python floats, NumPy
-    arrays and JAX arrays, in each precision. Tolerance basis floating-point:
+    arrays and JAX arrays, in float64. Tolerance basis floating-point:
     the compiled program contracts ``offset + amplitude * sin`` into one fused
     multiply-add, which drops one rounding, so the two agree to 4 eps of the
     term scale ``|offset| + |amplitude|`` (0.08 nm), not bitwise. A branch that
@@ -473,7 +467,6 @@ def test_image_geometry_jit_and_time_batching(linear_speckle, precision):
     )
 
 
-@pytest.mark.float64_only(reason="finite-difference gradient reference")
 def test_coefficient_gradient(linear_speckle):
     """Fails if eps is detached or the interference derivative is incorrect.
 
@@ -764,26 +757,24 @@ def test_wavelength_status_accepts_single_plane_domain(linear_speckle, law):
 
 def test_wavelength_status_matches_rounded_nodes(precision):
     """Fails if a nearby node or slice is rejected, or a distant one matches."""
-    with jax.enable_x64(False):
-        nodes = jnp.array([500.1, 600.1], dtype=jnp.float32)
-        response = make_linear_speckle().response
-        record = replace(_bounded_record(), wavelength_domain_nm=nodes)
-        table = replace(
-            response,
-            e_nom=jnp.repeat(response.e_nom, 2, axis=0),
-            G=jnp.repeat(response.G, 2, axis=0),
-            input_energy=jnp.repeat(response.input_energy, 2),
-            wavelength_law=None,
-            remainder=record,
-            wavelengths_nm=nodes,
-        )
-        sample = table.at_wavelength(nodes[0])
-        interpolated = table.at_wavelength(jnp.mean(nodes))
+    nodes = jnp.array([500.1, 600.1], dtype=jnp.float32)
+    response, base = canonical(
+        (make_linear_speckle().response, _bounded_record()), precision="float32"
+    )
+    record = replace(base, wavelength_domain_nm=nodes)
+    table = replace(
+        response,
+        e_nom=jnp.repeat(response.e_nom, 2, axis=0),
+        G=jnp.repeat(response.G, 2, axis=0),
+        input_energy=jnp.repeat(response.input_energy, 2),
+        wavelength_law=None,
+        remainder=record,
+        wavelengths_nm=nodes,
+    )
+    sample = table.at_wavelength(nodes[0])
+    interpolated = table.at_wavelength(jnp.mean(nodes))
 
     near = jnp.asarray(500.1, dtype=precision)
-    if precision == np.dtype(np.float32):
-        # One ULP below the endpoint exercises the slack with float32 alone.
-        near = jnp.nextafter(near, -jnp.inf)
     # At 500 nm, 1e-3 nm is more than four float32 ULPs.
     wavelengths = jnp.stack([near, near + 1e-3, nodes[1].astype(precision)])
     status = eqx.filter_jit(ox.FocalResponse.wavelength_status)

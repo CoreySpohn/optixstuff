@@ -30,8 +30,6 @@ from optixstuff.status import (
     OUT_OF_LINEAR_RANGE,
 )
 
-pytestmark = pytest.mark.float64_only(reason="detector likelihood uses float64")
-
 
 def _emccd(**kwargs):
     return make_detector(ox.EMCCDDetector, **kwargs)

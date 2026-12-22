@@ -70,7 +70,7 @@ def test_electrons_from_primitives(spatial, precision):
 
 @pytest.mark.parametrize("detector_cls", (ox.IdealDetector, ox.Detector))
 def test_yield_contract(detector_cls):
-    """Fails if constant QE is scalar or yield is applied twice; 8 float32 eps."""
+    """Fails if constant QE is scalar or yield is applied twice; 8 float64 eps."""
     det = detector_cls(pixel_scale_arcsec=0.01, shape=(2, 3), survival_fraction=0.9)
     quad = Quadrature(
         (Band(450, 650),),
@@ -82,16 +82,16 @@ def test_yield_contract(detector_cls):
     result = det.electrons(rates)
     expected = jnp.sum(quad.weights() * det.quantum_efficiency(quad.nodes_nm)) * 0.9
     np.testing.assert_allclose(
-        result.total(), expected, rtol=8 * np.finfo(np.float32).eps
+        result.total(), expected, rtol=8 * np.finfo(np.float64).eps
     )
     mean, _ = det.mean_and_variance(result, ox.FramePlan(1.0, 1.0))
-    np.testing.assert_allclose(mean, result.total(), rtol=8 * np.finfo(np.float32).eps)
+    np.testing.assert_allclose(mean, result.total(), rtol=8 * np.finfo(np.float64).eps)
     assert result.star_leakage.shape == (1, 2, 3)
     assert det.grid == ox.grids.PixelGrid.regular((2, 3), 0.01, "arcsec")
 
 
 def test_linear_qe():
-    """Fails if interpolation or zero extrapolation changes; 8 float32 eps."""
+    """Fails if interpolation or zero extrapolation changes; 8 float64 eps."""
     det = ox.Detector(
         pixel_scale_arcsec=0.01,
         shape=(1, 1),
@@ -104,13 +104,13 @@ def test_linear_qe():
         eqx.filter_jit(lambda d, w: d.quantum_efficiency(w))(det, wavelengths),
     ]:
         np.testing.assert_allclose(
-            result, expected, rtol=8 * np.finfo(np.float32).eps, atol=0
+            result, expected, rtol=8 * np.finfo(np.float64).eps, atol=0
         )
     constant = ox.Detector(pixel_scale_arcsec=0.01, shape=(1, 1), qe=0.7)
     np.testing.assert_allclose(
         constant.quantum_efficiency(wavelengths),
         0.7,
-        rtol=8 * np.finfo(np.float32).eps,
+        rtol=8 * np.finfo(np.float64).eps,
         atol=0,
     )
     # Quadrature breakpoints: the table points, none for a constant QE (exact).

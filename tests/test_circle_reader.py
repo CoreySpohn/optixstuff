@@ -16,7 +16,6 @@ _circle_mean = jax.jit(azimuthal_mean_profile)
 _selectable_circle_mean = eqx.filter_jit(azimuthal_mean_profile)
 
 
-@pytest.mark.float64_only(reason="stored float64 reference values")
 def test_keys_bit_identical():
     """Pin float64 CPU values captured before adding the quintic reader.
 
@@ -107,9 +106,6 @@ def test_partial_circle_normalizes_only_in_image_arcs():
         "airy",
         pytest.param(
             "gaussian",
-            marks=pytest.mark.float64_only(
-                reason="analytic Gaussian convergence residual below float32 resolution"
-            ),
         ),
     ],
 )
@@ -204,7 +200,6 @@ def _gaussian_image():
     return np.exp(-((x - 10) ** 2 + (y - 6) ** 2) / 20)
 
 
-@pytest.mark.float64_only(reason="finite-difference gradient reference")
 @pytest.mark.parametrize("interpolation", ["keys", "quintic"])
 @pytest.mark.parametrize("radii", [[2.3, 4.1], [8.5, 9.4]])
 def test_coordinate_gradients(interpolation, radii):

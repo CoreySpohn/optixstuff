@@ -41,7 +41,7 @@ def test_traced_weights_match_host(source, target, shift, precision):
         source: Grid supplying the integrated pixels.
         target: Grid collecting their flux.
         shift: Target-center displacement in (dy, dx) order.
-        precision: Float dtype selected by the precision lane.
+        precision: Floating-point dtype.
     """
     traced = jax.jit(lambda s: footprint_overlap(source, target, center_shift=s).axes)
     actual = traced(jnp.asarray(shift, dtype=precision))
@@ -74,7 +74,6 @@ def _interval_weights_and_slopes(size, width, shift):
     return lengths, width * (at_lo.astype(float) - at_hi)
 
 
-@pytest.mark.float64_only(reason="resolve roundoff in the central difference")
 def test_integrated_pixel_shift_gradient():
     """The pixel integral and its two slopes follow the moving edges.
 
@@ -115,7 +114,7 @@ def test_zero_shift_preserves_aligned_block_integrals(precision):
     """A traced zero integrates the same 4x4 tiles as the host block path.
 
     Args:
-        precision: Float dtype selected by the precision lane.
+        precision: Floating-point dtype.
     """
     source = PixelGrid.regular((12, 12), 0.25, "pixel")
     target = PixelGrid.regular((3, 3), 1, "pixel")
@@ -230,15 +229,14 @@ def test_traced_shift_keeps_flat_output_for_one_grid_sequence():
     assert collect(jnp.zeros(2)).shape == (4,)
 
 
-@pytest.mark.float32_only(reason="host edges near 500 are rounded at 1e-13 in float64")
 def test_traced_weights_stay_accurate_on_a_large_grid(precision):
     """Edge-to-center distances come from the host, so weights keep unit accuracy.
 
-    Rounding absolute edge positions near 500 to float32 would cost about 6e-5
-    per weight, hundreds of ulps. The binary64 host build is the reference.
+    The binary64 host build rounds absolute edge positions near 500 before
+    subtraction. Allow two roundings at the grid extent for the two edges.
 
     Args:
-        precision: Float dtype selected by the precision lane.
+        precision: Floating-point dtype.
     """
     source = PixelGrid.regular((512, 512), 1, "pixel")
     target = PixelGrid.regular((128, 128), 4, "pixel")
@@ -248,7 +246,7 @@ def test_traced_weights_stay_accurate_on_a_large_grid(precision):
     expected = footprint_overlap(source, target, center_shift=shift).axes
     for weights, reference in zip(actual, expected, strict=True):
         np.testing.assert_allclose(
-            weights, reference, rtol=0, atol=ulps(8, precision.type(1))
+            weights, reference, rtol=0, atol=ulps(2, precision.type(512))
         )
 
 
@@ -314,7 +312,7 @@ def test_traced_weights_follow_the_requested_dtype(precision):
     """The requested storage dtype is honored, and an unsupported one raises.
 
     Args:
-        precision: Float dtype selected by the precision lane.
+        precision: Floating-point dtype.
     """
     source = PixelGrid.regular((5, 5), 1, "pixel")
     target = PixelGrid.regular((3, 3), 0.75, "pixel")

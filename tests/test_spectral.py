@@ -45,7 +45,7 @@ def test_band_operations_preserve_supplied_edges(precision, lo, hi):
                 float(row.weights()[0, 0]).hex()
                 == float(precision.type(channel.width_nm)).hex()
             )
-    # Host support is preserved in both lanes.
+    # Host support is preserved.
     hat = Transmission.from_band(band)
     assert float(hat.low_nm).hex() == lo.hex()
     assert float(hat.high_nm).hex() == hi.hex()
@@ -136,9 +136,6 @@ def test_split_quadrature_weights_and_piecewise_linear_integral():
         )
 
 
-@pytest.mark.float64_only(
-    reason="order-four convergence reference is below float32 resolution"
-)
 def test_smooth_integrand_converges_over_three_orders():
     """Fails if order is ignored or weights have the wrong normalization.
 

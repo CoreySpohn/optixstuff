@@ -15,7 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.precision import PrecisionError, float_dtype
+from hwoutils.precision import PrecisionError
 from hwoutils.testing import assert_precision_closed, ulps
 
 from optixstuff.coronagraph import on_grid
@@ -66,10 +66,6 @@ def _render(image, grid, shift):
     return resample(image, grid, shift_pix=shift).data
 
 
-def _tol(dtype, f64, f32):
-    return f64 if dtype == np.float64 else f32
-
-
 @pytest.fixture(scope="module")
 def frame():
     return Frame(550, 7.2, "circumscribed")
@@ -93,7 +89,6 @@ def test_none_and_zero_shift_are_the_unshifted_read(read):
     )
 
 
-@pytest.mark.float64_only(reason="finite-difference gradient reference")
 @pytest.mark.parametrize("read", READS[:2], ids=lambda r: r[1])
 def test_shift_gradient_matches_central_difference(read):
     """Fails if the derivative with respect to the shift is wrong.
@@ -118,7 +113,6 @@ def test_shift_gradient_matches_central_difference(read):
         np.testing.assert_allclose(gradient[axis], fd, rtol=1e-6)
 
 
-@pytest.mark.float64_only(reason="finite-difference gradient reference")
 def test_linear_kernel_gradient_between_knots():
     """Fails if the local-kernel shift derivative is wrong.
 
@@ -139,7 +133,6 @@ def test_linear_kernel_gradient_between_knots():
         np.testing.assert_allclose(gradient[axis], fd, rtol=1e-8)
 
 
-@pytest.mark.float64_only(reason="finite-difference gradient reference")
 @pytest.mark.parametrize("at", [0.0, 2.0], ids=["zero", "integer"])
 @pytest.mark.parametrize(
     "read",
@@ -228,7 +221,7 @@ def test_whole_pixel_shift_is_an_integer_roll_and_moves_toward_plus_x(read, rati
     pitch, of twice and of half the target pitch. The partition of unity of
     each read makes a whole target-pixel shift an exact permutation of the
     interpolation matrices there, so the tolerance is 2e-12 of the peak in
-    float64 and 2e-5 in float32 (rounding of the matrix build). A shift that
+    float64 (rounding of the matrix build). A shift that
     ignored the source/target pitch ratio would move the image by two source
     pixels instead, and the roll would fail at ratio 2 and 1/2. Sign anchor:
     the peak column grows by two for a +x shift.
@@ -237,7 +230,7 @@ def test_whole_pixel_shift_is_an_integer_roll_and_moves_toward_plus_x(read, rati
     base = np.asarray(resample(image, grid).data)
     shifted = np.asarray(_render(image, grid, jnp.array([2.0, -1.0])))
     peak = base.max()
-    tol = _tol(base.dtype, 2e-12, 2e-5) * peak
+    tol = 2e-12 * peak
     rolled = np.roll(base, (-1, 2), axis=(0, 1))
     inner = (slice(MARGIN, -MARGIN),) * 2
     np.testing.assert_allclose(shifted[inner], rolled[inner], rtol=0, atol=tol)
@@ -255,16 +248,15 @@ def test_whole_pixel_shift_conserves_flux_with_a_blob_near_the_edge(read):
     of the flux. Truth: the shifted sum equals the unshifted sum minus the two
     outgoing columns of the unshifted read (the new columns on the left sample
     zero beyond the array). The tolerance is 1e-8 of the flux in float64, a
-    few times the measured agreement of the edge reconstruction, and 5e-5 of
-    it in float32 (summing 1600 values); a read that dropped, doubled or
-    zeroed an edge column is off by 1e-5 or more.
+    few times the measured agreement of the edge reconstruction. A read that
+    dropped, doubled or zeroed an edge column is off by 1e-5 or more.
     """
     image, grid = _setup(read, x0=6.0)
     unshifted = np.asarray(resample(image, grid).data)
     shifted = float(jnp.sum(_render(image, grid, jnp.array([2.0, 0.0]))))
     outgoing = unshifted[:, -2:].sum()
     assert outgoing > 1e-5 * unshifted.sum()
-    tol = _tol(unshifted.dtype, 1e-8, 5e-5)
+    tol = 1e-8
     assert abs(shifted - (unshifted.sum() - outgoing)) < tol * unshifted.sum()
 
 
@@ -272,8 +264,8 @@ def test_on_grid_lod_target_reads_pixels_of_the_target(frame):
     """Fails if a lod target reads the shift in a unit other than its own pixels.
 
     Truth: np.roll of the unshifted read by two columns, interior, agreement
-    1e-5 of the peak; the conversions agree to 1e-6 (float32 rounding of the
-    wavelength scale). The shift is two pixels of the lod grid, converted with
+    2e-12 of the peak. The conversions agree to 1e-12 for the
+    wavelength scale. The shift is two pixels of the lod grid, converted with
     ``shift_to_pixels`` from two pixels of arcsec: the same displacement
     through an arcsec target and a lod target of the same pixels.
     """
@@ -290,14 +282,14 @@ def test_on_grid_lod_target_reads_pixels_of_the_target(frame):
     detector = PixelGrid.regular((N, N), 0.2 * lod, "arcsec")
     target = detector.to_lod(550.0, frame)
     pixels = target.shift_to_pixels(jnp.array([2 * 0.2, 0.0]))
-    np.testing.assert_allclose(pixels, [2.0, 0.0], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(pixels, [2.0, 0.0], rtol=1e-12, atol=1e-12)
     out = on_grid(image, target, shift_pix=pixels).data
     ref = np.roll(on_grid(image, target).data, 2, axis=1)
     inner = (slice(MARGIN, -MARGIN),) * 2
     peak = float(np.max(ref))
-    np.testing.assert_allclose(out[inner], ref[inner], rtol=0, atol=1e-5 * peak)
+    np.testing.assert_allclose(out[inner], ref[inner], rtol=0, atol=2e-12 * peak)
     arcsec = detector.shift_to_pixels(jnp.array([2 * 0.2 * lod, 0.0]))
-    np.testing.assert_allclose(arcsec, [2.0, 0.0], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(arcsec, [2.0, 0.0], rtol=1e-12, atol=1e-12)
 
 
 def test_shift_composes_with_an_offset_source():
@@ -305,7 +297,7 @@ def test_shift_composes_with_an_offset_source():
 
     Truth: an image whose blob sits two pixels toward +x, read unshifted,
     against the centred blob read with a two pixel shift; they are the same
-    field, agreement 1e-9 of the peak in float64 (1e-5 in float32).
+    field, agreement 1e-9 of the peak in float64.
     """
     grid = PixelGrid.regular((N, N), STEP, "arcsec")
     kw = dict(measure=Measure.integral(), quantity="x", reconstruction="band_limited")
@@ -315,7 +307,7 @@ def test_shift_composes_with_an_offset_source():
     a = resample(both, grid, shift_pix=jnp.array([1.0, 0.0])).data
     b = resample(moved, grid).data
     c = resample(centred, grid, shift_pix=jnp.array([2.0, 0.0])).data
-    tol = _tol(a.dtype, 1e-9, 1e-5) * float(jnp.max(b))
+    tol = 1e-9 * float(jnp.max(b))
     np.testing.assert_allclose(a, b, rtol=0, atol=tol)
     np.testing.assert_allclose(c, b, rtol=0, atol=tol)
     assert replace(centred, data=c).grid == grid
@@ -329,7 +321,7 @@ def test_measured_cells_shift_collects_covered_fractions(frame):
     rolls the columns, and the central difference of the sum of squares is
     exact between knots (the read is piecewise linear in the shift); roundoff
     bound 8 ulp of the peak, difference step 1e-3 pixel, tolerance 1e-9 in
-    float64 only. With either zero shift, a traced half-pitch read collects
+    float64. With either zero shift, a traced half-pitch read collects
     one quarter of the central cell, allowing 16 ulps for conversion and overlap.
     """
     grid = PixelGrid.regular((12, 12), STEP, "arcsec")
@@ -342,18 +334,17 @@ def test_measured_cells_shift_collects_covered_fractions(frame):
     whole = on_grid(image, grid, shift_pix=jnp.array([0.0, 2.0])).data
     np.testing.assert_allclose(whole[2:], data[:-2], rtol=0, atol=atol)
     np.testing.assert_allclose(whole[:2], 0.0, atol=atol)
-    if data.dtype == np.float64:
 
-        def total(shift):
-            read = on_grid(image, grid, shift_pix=shift).data
-            return jnp.sum(read**2)
+    def total(shift):
+        read = on_grid(image, grid, shift_pix=shift).data
+        return jnp.sum(read**2)
 
-        shift = jnp.array([0.3, 0.2])
-        h = 1e-3
-        for axis in range(2):
-            step = jnp.zeros(2).at[axis].set(h)
-            fd = (total(shift + step) - total(shift - step)) / (2 * h)
-            np.testing.assert_allclose(jax.grad(total)(shift)[axis], fd, rtol=1e-9)
+    shift = jnp.array([0.3, 0.2])
+    h = 1e-3
+    for axis in range(2):
+        step = jnp.zeros(2).at[axis].set(h)
+        fd = (total(shift + step) - total(shift - step)) / (2 * h)
+        np.testing.assert_allclose(jax.grad(total)(shift)[axis], fd, rtol=1e-9)
 
     source = PixelGrid.regular((1, 3), 1.0, "lod", frame=frame)
     cells = replace(image, data=jnp.array([[0.0, 4.0, 0.0]]), grid=source)
@@ -400,7 +391,7 @@ def test_rotated_target_whole_pixel_shift_rolls_the_target_lattice():
     target pixel indices, so a whole target-pixel shift is a roll whatever the
     basis; a pixel map used transposed in the sampling shift (or the shift
     applied in source pixels) would break it. Tolerance 2e-12 of the peak in
-    float64, 2e-5 in float32 (the linear kernel's weights).
+    float64 (the linear kernel's weights).
     """
     source = PixelGrid.regular((N, N), STEP, "arcsec")
     image = Image(
@@ -410,7 +401,7 @@ def test_rotated_target_whole_pixel_shift_rolls_the_target_lattice():
     base = np.asarray(resample(image, target).data)
     shifted = np.asarray(_render(image, target, jnp.array([2.0, -1.0])))
     inner = (slice(MARGIN, -MARGIN),) * 2
-    tol = _tol(base.dtype, 2e-12, 2e-5) * base.max()
+    tol = 2e-12 * base.max()
     rolled = np.roll(base, (-1, 2), axis=(0, 1))
     np.testing.assert_allclose(shifted[inner], rolled[inner], rtol=0, atol=tol)
     assert np.abs(shifted - base).max() > 0.1 * base.max()
@@ -460,7 +451,6 @@ def test_coverage_follows_the_shifted_footprint_and_may_be_traced():
     assert isinstance(coverage(grid, grid, shift_pix=np.array([3.0, 0.0])), np.ndarray)
 
 
-@pytest.mark.float64_only(reason="a float32 shift in an x64 process")
 @pytest.mark.parametrize("read", READS, ids=lambda r: r[1])
 def test_float32_shift_stays_float32_in_an_x64_process(read):
     """Fails if a traced float32 shift widens the coverage or the read to float64.
@@ -514,8 +504,8 @@ def test_support_decision_agrees_across_precisions_and_traces():
     the corners of whole columns exactly on the source edge. Truth: the
     support in exact rational arithmetic with the closed footprint, against
     which every read must agree, exactly (booleans): the host read of the
-    exact shift and of its float32 value, and the traced read at the lane's
-    precision and, in an x64 process, at float32 and float64. The float32
+    exact shift and of its float32 value, and the traced read at
+    float32 and float64. The float32
     value of 1/3 sits 1e-8 column past the exact edge, below float32
     resolution of the corner, so it is on the edge too.
     """
@@ -531,16 +521,13 @@ def test_support_decision_agrees_across_precisions_and_traces():
         "host float32 value": coverage(
             source, target, shift_pix=shift.astype(np.float32)
         ),
-        "traced": traced(jnp.asarray(shift, dtype=float_dtype())),
+        "traced float64": traced(jnp.asarray(shift, dtype=jnp.float64)),
         "traced float32": traced(jnp.asarray(shift, dtype=jnp.float32)),
     }
-    if float_dtype() == np.float64:
-        reads["traced float64"] = traced(jnp.asarray(shift, dtype=jnp.float64))
     for name, support in reads.items():
         np.testing.assert_array_equal(np.asarray(support), expected, err_msg=name)
 
 
-@pytest.mark.float64_only(reason="a float32 shift on a float64 image")
 @pytest.mark.parametrize("read", READS, ids=lambda r: r[1])
 def test_float32_shift_on_a_float64_image_reads_at_the_image_precision(read):
     """Fails if a float32 shift lowers the precision of a float64 image's read.
@@ -556,7 +543,6 @@ def test_float32_shift_on_a_float64_image_reads_at_the_image_precision(read):
         np.testing.assert_array_equal(traced(shift), traced(shift.astype(jnp.float64)))
 
 
-@pytest.mark.float64_only(reason="two traced precisions in one process")
 def test_coverage_refuses_a_shift_and_a_map_of_different_traced_precisions():
     """Fails if coverage promotes a mixed-precision traced pair instead of refusing.
 

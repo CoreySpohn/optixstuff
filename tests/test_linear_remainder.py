@@ -95,7 +95,7 @@ def test_pointwise_taylor_bound(precision):
     Taylor bound. The complex and pure imaginary cases allow eight ulps.
 
     Args:
-        precision: Active floating-point test lane.
+        precision: Floating-point dtype.
     """
     real, imag = jnp.meshgrid(
         jnp.array([-3.0, 0.0, 0.25, 2.0, 12.0], dtype=precision),
@@ -130,7 +130,7 @@ def test_pointwise_bound_uses_nonzero_field_support(precision):
     """Kills underflow in the reference norm or overflow at a dark input pixel.
 
     Args:
-        precision: Active floating-point test lane.
+        precision: Floating-point dtype.
     """
     small = jnp.sqrt(jnp.asarray(jnp.finfo(precision).tiny, dtype=precision)) / 4
     large_exponent = 2 * np.log(np.finfo(precision).max)
@@ -146,7 +146,7 @@ def test_small_command_scale_retains_a_nonzero_bound(precision):
     """Kills underflow of a nonzero basis or Gaussian root gain when squared.
 
     Args:
-        precision: Active floating-point test lane.
+        precision: Floating-point dtype.
     """
     field = jnp.ones(1, dtype=precision)
     scale = field * (jnp.sqrt(jnp.finfo(precision).tiny) / 4)
@@ -165,9 +165,9 @@ def test_large_path_gain_keeps_a_small_phase_bound(precision):
     accepting a bound that overflows to infinity at an infinite tolerance.
 
     Args:
-        precision: Active floating-point test lane.
+        precision: Floating-point dtype.
     """
-    gain, phase = (1e30, 1e-23) if precision == jnp.float32 else (1e300, 1e-170)
+    gain, phase = 1e300, 1e-170
     field = jnp.ones(1, dtype=precision)
     eps = jnp.full((1,), phase, dtype=precision)
     record = _record(field, field[None], field, path_gain=gain)
@@ -197,7 +197,7 @@ def test_propagated_residual_is_bounded(pure_phase, precision):
 
     Args:
         pure_phase: Whether the perturbation is imaginary or real.
-        precision: Active floating-point test lane.
+        precision: Floating-point dtype.
     """
     rng = np.random.default_rng(0)
     y, x = np.indices((16, 16)) * (tau / 16)
@@ -222,8 +222,8 @@ def test_propagated_residual_is_bounded(pure_phase, precision):
     )
     factor = 1j if pure_phase else 1.0
 
-    # Use a wider host reference so subtraction at the smallest commands
-    # resolves the quadratic residual in either lane.
+    # Use a binary64 host reference so subtraction at the smallest commands
+    # resolves the quadratic residual.
     eps_host = np.asarray(eps, dtype=float)
     z = factor * np.einsum("ni,ixy->nxy", eps_host, basis_host)
     field_host = np.asarray(field, dtype=complex)
@@ -281,7 +281,7 @@ def test_diagnostic_radius_misses_an_unsampled_direction(precision):
     """Kills using a successful diagnostic radius to license a trial.
 
     Args:
-        precision: Active floating-point test lane.
+        precision: Floating-point dtype.
     """
     n_probes, n_modes = 3, 7
     all_directions = np.concatenate(
@@ -331,7 +331,7 @@ def test_small_phase_bound_is_sharp(precision, vv_record):
     the relative gap to the true residual at all three command amplitudes.
 
     Args:
-        precision: Active floating-point test lane.
+        precision: Floating-point dtype.
         vv_record: Evidence recorder for the 20-mode bound.
     """
     field = jnp.array(
@@ -385,7 +385,7 @@ def test_exact_requires_bounded_affine_command_law(
         command_law: Command-law branch to exercise.
         bounded: Whether a complete path bound is declared.
         exact: Expected exactness for this record.
-        precision: Active floating-point test lane.
+        precision: Floating-point dtype.
     """
     field = jnp.ones(1, dtype=precision)
     record = _record(
@@ -425,7 +425,7 @@ def test_stochastic_tail_bracket(precision):
     brackets a two-sided Hoeffding interval from 20,000 exact draws (seed 0).
 
     Args:
-        precision: Active floating-point test lane.
+        precision: Floating-point dtype.
     """
     field = jnp.zeros((8, 8), dtype=precision).at[0, :2].set(jnp.array([1.0, -1.0]))
     field = field / jnp.linalg.norm(field)
@@ -483,7 +483,7 @@ def test_intensity_error_bound_in_dark_and_bright_pixels(precision):
     A collinear perturbation saturates the inequality to eight ulps.
 
     Args:
-        precision: Active floating-point test lane.
+        precision: Floating-point dtype.
     """
     field = jnp.ones(1, dtype=precision)
     record = _record(field, field[None], field)
@@ -504,7 +504,7 @@ def test_measurement_uses_physical_probes_and_a_holdout(precision):
     with a separate one-sided Clopper-Pearson calculation for the holdout.
 
     Args:
-        precision: Active floating-point test lane.
+        precision: Floating-point dtype.
     """
     n_probes = 3
     scale = jnp.array([2.0, 1.0], dtype=precision)
@@ -577,7 +577,7 @@ def test_status_and_bound_transformations(precision):
     quadratic compares to eight ulps for an interior proposal.
 
     Args:
-        precision: Active floating-point test lane.
+        precision: Floating-point dtype.
     """
     field = jnp.ones(2, dtype=precision)
     basis = jnp.array([[1.0, 0.0], [0.0, 2.0]], dtype=precision)
@@ -612,7 +612,7 @@ def test_l2_norm_keeps_range_at_extreme_magnitudes(precision):
     to zero. Two rounding operations allowed.
 
     Args:
-        precision: Active floating-point test lane.
+        precision: Floating-point dtype.
     """
     info = np.finfo(precision)
     scales = np.array([2.0 ** (info.maxexp - 3), 2.0**info.minexp], dtype=precision)

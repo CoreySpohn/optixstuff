@@ -84,10 +84,10 @@ def test_noncommuting_transforms_at_a_noncentral_pivot(shear, precision):
     eigendecomposition of the shear, an independent route to the exponential;
     it takes the rounded parameters. The tolerance is ``ulps(4, extent)`` at
     the largest coordinate (basis: the spec; the measured reference error is
-    at most 0.5 of ``ulps(1, extent)`` in both lanes). The two mutants, the
+    at most 0.5 of ``ulps(1, extent)``). The two mutants, the
     shift applied before the linear part and the shear and clock matrices
-    swapped, miss by at least 10^5 ``ulps(1, extent)`` (float32) and 10^14
-    (float64), and the test requires 10^3 tolerances; the swap is the same map
+    swapped, miss by at least 10^14 ``ulps(1, extent)``,
+    and the test requires 10^3 tolerances; the swap is the same map
     at zero shear.
 
     Args:

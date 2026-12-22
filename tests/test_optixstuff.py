@@ -234,7 +234,7 @@ def test_pointing_detector_pixel_sign(
 
 
 def test_pointing_float_leaves(precision):
-    """Roll and offset trace as strong floats in the active precision lane."""
+    """Roll and offset trace as strong floats in the working dtype."""
     pointing = ox.Pointing(15, (1, -2))
     roll, offset = jax.tree.leaves(pointing)
     assert roll.shape == ()
@@ -331,11 +331,10 @@ def test_instrument_declares_the_detector_half_diagonal_as_its_field():
     half-diagonal of 0.2 * 80 = 16 lambda/D at 550 nm, and the same angle is
     16 * 550 / 450 lambda/D at the center of a 450 nm band. The result holds
     with a coronagraph (its frame) and without one (the pupil). Tolerance 1e-12
-    relative, basis floating-point arithmetic on a few products, in both
-    precisions: the field sizes a quadrature, so it is read from the float64
-    diameter, and 7.2 m is not a float32 number (a float32 diameter misses by
-    3e-8). The half-width (12.8 lambda/D at 550 nm) is 20 percent smaller, far
-    outside it.
+    relative, basis floating-point arithmetic on a few products. The field sizes a
+    quadrature, so it is read from the float64 diameter, and 7.2 m is not a float32
+    number (a float32 diameter misses by 3e-8). The half-width (12.8 lambda/D at 550
+    nm) is 20 percent smaller, far outside it.
     """
     from conftest import table_coronagraph
 

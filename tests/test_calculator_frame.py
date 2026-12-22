@@ -21,10 +21,7 @@ def test_default_snr_bytes(precision, selected):
         precision: Active floating-point dtype.
         selected: Whether to use a selected instrument.
     """
-    expected = {
-        "float64": [3.601642203604335, 3.5441586996942407, 2.880068670588018],
-        "float32": [3.60164213180542, 3.544158697128296, 2.880068778991699],
-    }
+    expected = [3.601642203604335, 3.5441586996942407, 2.880068670588018]
     rates, detector = _rates(), _detector()
     hardware = detector
     if selected:
@@ -53,7 +50,7 @@ def test_default_snr_bytes(precision, selected):
     # differently; the selected route must still equal the bare route bitwise.
     np.testing.assert_allclose(
         results,
-        np.array(expected[precision.name], dtype=precision)[:, None],
+        np.array(expected, dtype=precision)[:, None],
         rtol=ulps(4, 1.0),
         atol=0,
     )

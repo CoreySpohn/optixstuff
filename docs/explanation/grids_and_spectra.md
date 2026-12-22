@@ -367,10 +367,10 @@ Every piece of every band must lie inside each table, from its first knot to
 its last: a band that leaves a table, or straddles its end, is refused when the
 rule is built. End the band at the table end, or load the table over the band.
 Two wavelengths from different sources are compared with `same_wavelength`,
-which is true within four float32 ULPs (`merge_tolerance_nm`) in x32 and x64
-alike: breaks that close merge, a break that close to a band edge is dropped,
-and a table end that close to a band edge is at the edge. The layout, its
-digest and every operator are therefore the same in both precisions. A table
+which is true within four float32 ULPs (`merge_tolerance_nm`).
+Breaks that close merge, a break that close to a band edge is dropped,
+and a table end that close to a band edge is at the edge.
+A table
 whose own adjacent knots are that close is refused by `Knots`, which caps a
 table's resolving power at about 2e6 to 4e6.
 A table whose knots are all piece edges takes the `"identity"` kind, which
@@ -386,7 +386,7 @@ A band or a piece narrower than the wavelength tolerance is refused, because
 two edges that close are one wavelength to every comparison above and a rule
 on them would hold coincident nodes. The refusal does not depend on the
 precision: `Quadrature.build` also refuses a piece whose nodes at the
-requested order collide at float32 resolution, whether or not x64 is on. The
+requested order collide at float32 resolution. The
 refusal is not monotonic in width, because float32 spacing at 450 nm is about a
 quarter of the tolerance: a piece starting at 450 nm and a few tolerances wide
 may or may not be refused. Scanned in steps of 0.01 tolerances above one
@@ -617,7 +617,7 @@ coronagraph stellar map. On a pupil-limited speckle field with power up to the
 band edge, read between 3 and 26 lambda/D from a table at 0.25 lambda/D, the
 read is wrong by about 0.05 percent of the pixel value at the median and 0.3
 percent at the 95th percentile, over pixel pitches from 0.125 to 0.75 lambda/D.
-In float32 the read moves by less than 1e-6 of the pixel value, both when the
+With float32 tables the read moves by less than 1e-6 of the pixel value, both when the
 matrices are built on the host in float64 and cast, and when a traced pixel
 scale (a wavelength node) builds them with JAX in float32.
 
