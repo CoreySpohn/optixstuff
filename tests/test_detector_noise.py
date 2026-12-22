@@ -307,6 +307,25 @@ def test_draw_moments(detector_cls, f2):
 
 
 @pytest.mark.parametrize("detector_cls", ox.AbstractDetector.__subclasses__())
+def test_a_bright_pixel_scatters_as_its_light(detector_cls):
+    """Fails if a draw loses the scatter of many electrons.
+
+    Light alone: its variance is its mean. 100000 draws at 1e7 and 1e9 electrons give
+    the scatter to 0.22 percent, and five of these are allowed. A sampler that accepts
+    its draws in 32 bits is off by 11 and 32 percent.
+    """
+    det = detector_cls(pixel_scale_arcsec=0.01, shape=(1, 1))
+    light = np.array([1e7, 1e9]).reshape(2, 1, 1)
+    rates = ox.Rates(BANDS, "electron", planet=jnp.asarray(light, jnp.result_type(1.0)))
+    n = 100_000
+    keys = jax.random.split(jax.random.key(0), n)
+    samples = np.asarray(_samples(det, rates, ox.FramePlan(1.0, 1.0), keys), float)
+    miss = (samples - light) / light**0.5
+    assert np.all(np.abs(miss.mean(axis=0)) < 5 / n**0.5)
+    assert np.all(np.abs(miss.std(axis=0) - 1) < 5 / (2 * n) ** 0.5)
+
+
+@pytest.mark.parametrize("detector_cls", ox.AbstractDetector.__subclasses__())
 def test_draw_key_contract(detector_cls):
     """Fails for key reuse/nondeterminism or batch-dependent sampling; bitwise."""
     kwargs = (

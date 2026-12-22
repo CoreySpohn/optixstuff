@@ -11,6 +11,7 @@ import jax.scipy.special as jsp
 import numpy as np
 from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import float_dtype, require_float64
+from hwoutils.random import poisson
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
@@ -490,11 +491,11 @@ class AbstractDetector(eqx.Module):
         )
         key_source, key_cic, key_gain, key_read = jax.random.split(key, 4)
         source_mean = (rate + self.dark_current_e_per_pixel_s) * live_time
-        source = jax.random.poisson(key_source, source_mean)
-        cic = jax.random.poisson(
+        source = poisson(key_source, source_mean)
+        cic = poisson(
             key_cic,
             self.clock_induced_charge_e_per_pixel_frame * frames,
-            shape=source.shape,
+            source.shape,
         )
         counts = (source + cic).astype(source_mean.dtype)
 
@@ -586,7 +587,7 @@ class IdealDetector(AbstractDetector):
         """
         rate = _per_pixel_rate(rates)
         live_time, _ = plan._for_bands(rates.bands, rate.ndim, rate)
-        return jax.random.poisson(key, rate * live_time)
+        return poisson(key, rate * live_time)
 
     def __repr__(self) -> str:
         """Summarize detector geometry and ideal yield.
