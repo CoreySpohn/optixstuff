@@ -1,0 +1,419 @@
+"""Records of sampled light: status, axis names, band rules, modes and the pose."""
+
+from dataclasses import replace
+
+import equinox as eqx
+import ineedvalidation as vv
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from hwoutils.testing import ulps
+from jax.test_util import check_grads
+
+from optixstuff import light
+from optixstuff.grids import Image as Samples
+from optixstuff.grids import Measure, PixelGrid, resample
+from optixstuff.light import BandRule, Image, Pose, Wavefront
+from optixstuff.spectral import Band
+
+GRID = PixelGrid.regular((4, 5), 0.1, "arcsec")
+BAND = Band(500.0, 560.0)
+
+
+def _same(actual, expected, n_ops=8):
+    """Compare at the roundoff of a sum of ``n_ops`` terms."""
+    peak = np.max(np.abs(expected), initial=0.0)
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=ulps(n_ops, peak))
+
+
+def _random(shape, seed=0):
+    """Values and status words, about half of them zero, on GRID."""
+    rng = np.random.default_rng(seed)
+    data = rng.normal(size=(*shape, *GRID.shape))
+    words = rng.integers(0, 1 << 20, size=data.shape) * rng.integers(0, 2, data.shape)
+    return data, words.astype(np.int32)
+
+
+@vv.case("image-registration", "code-verification")
+def test_an_image_must_say_what_is_known():
+    """Fails if an image can be built without a status, or with a mask as one."""
+    data = np.ones(GRID.shape, np.float32)
+    with pytest.raises(TypeError, match="status"):
+        Image(data=data, grid=GRID, axes=(), measure="total")
+    for wrong in (None, np.ones(GRID.shape, bool), 0.0):
+        with pytest.raises((TypeError, ValueError)):
+            Image(data, wrong, GRID, (), "total")
+    image = Image(data, 0, GRID, (), "total")
+    assert image.data.dtype == jnp.float64
+    assert image.status.dtype == jnp.int32
+    assert image.status.shape == GRID.shape
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (dict(axes=("node",)), "one name per axis"),
+        (dict(axes=("node", "node")), "one name per axis|repeat"),
+        (dict(axes=("source", "node"), data=np.ones((2, 5, 4))), "grid's shape"),
+        (dict(measure="integral"), "measure"),
+        (dict(cutoff=1.0), "only a density"),
+        (dict(measure="density", cutoff=0.0), "positive"),
+        (dict(status=np.zeros((2, *GRID.shape), int)), "broadcast|Incompatible"),
+    ],
+)
+def test_an_image_refuses_a_false_description(change, message):
+    """Fails if an unnamed axis, a wrong measure or a cutoff of totals is accepted."""
+    parts = dict(
+        data=np.ones((2, 3, *GRID.shape)),
+        status=0,
+        grid=GRID,
+        axes=("source", "node"),
+        measure="total",
+    )
+    Image(**parts)
+    with pytest.raises(ValueError, match=message):
+        Image(**{**parts, **change})
+
+
+def test_an_image_refuses_a_traced_pitch():
+    """Fails if a traced pitch leaves its transformation as static data."""
+
+    def draw(step):
+        grid = PixelGrid.regular(GRID.shape, step, "arcsec")
+        return Image(jnp.ones(GRID.shape), 0, grid, (), "total").data
+
+    with pytest.raises(ValueError, match="not traced"):
+        jax.jit(draw)(0.1)
+
+
+def test_the_two_kinds_of_status():
+    """Fails if a left-out source stops a read, or an unnamed bit has no kind."""
+    words = [light.SOURCE_UNKNOWN, light.PIXEL_UNKNOWN, light.SOURCE_LEFT_OUT]
+    np.testing.assert_array_equal(
+        light.is_unknown(jnp.array([0, *words])), [0, 1, 1, 0]
+    )
+    np.testing.assert_array_equal(
+        light.is_left_out(jnp.array([0, *words])), [0, 0, 0, 1]
+    )
+    every = jnp.left_shift(jnp.int32(1), jnp.arange(32, dtype=jnp.int32))
+    unknown, left_out = light.is_unknown(every), light.is_left_out(every)
+    np.testing.assert_array_equal(unknown, ~left_out)
+    assert np.flatnonzero(left_out).tolist() == list(range(16, 31))
+    # Both kinds in one word stay readable.
+    both = light.PIXEL_UNKNOWN | light.SOURCE_LEFT_OUT
+    assert light.is_unknown(both) and light.is_left_out(both)
+
+
+@vv.case("image-registration", "code-verification")
+@pytest.mark.parametrize("run", ["plain", "compiled", "mapped"])
+def test_sums_match_dense_ones_and_keep_every_status(run):
+    """Every operation against numpy sums and bitwise or, in three ways of running.
+
+    Fails if a sum runs along the wrong axis, a word is dropped, added instead
+    of combined, or hidden by a weight of zero.
+    """
+    batch = 3
+    a, a_words = _random((batch, 2, 4), 0)
+    b, b_words = _random((batch, 2, 4), 1)
+    w_node, w_component = np.array([0.5, 0.0, -2.0, 3.0]), np.array([1.5, 4.0])
+
+    def reads(a, a_words, b, b_words):
+        axes = ("component", "node")
+        first = Image(a, a_words, GRID, axes, "density", 2.0)
+        second = Image(b, b_words, GRID, axes, "density", 2.0)
+        return (
+            first + second,
+            first.weigh("node", w_node),
+            first.weigh("component", w_component),
+            first.weigh("exposure", w_node),
+            (first + second).weigh("node", w_node).weigh("component", w_component),
+        )
+
+    parts = (a, a_words, b, b_words)
+    if run == "mapped":
+        got = jax.vmap(reads)(*parts)
+    else:
+        fn = eqx.filter_jit(reads) if run == "compiled" else reads
+        rows = [fn(*(x[i] for x in parts)) for i in range(batch)]
+        got = jax.tree.map(lambda *x: jnp.stack(x), *rows)
+
+    either = np.bitwise_or.reduce
+    expected = [
+        (a + b, a_words | b_words, ("component", "node")),
+        (np.einsum("ecnij,n->ecij", a, w_node), either(a_words, 2), ("component",)),
+        (np.einsum("ecnij,c->enij", a, w_component), either(a_words, 1), ("node",)),
+        (a * w_node.sum(), a_words, ("component", "node")),
+        (
+            np.einsum("ecnij,n,c->eij", a + b, w_node, w_component),
+            either(a_words | b_words, (1, 2)),
+            (),
+        ),
+    ]
+    for image, (data, words, axes) in zip(got, expected, strict=True):
+        assert image.axes == axes
+        assert (image.measure, image.cutoff) == ("density", 2.0)
+        _same(image.data, data, 32)
+        np.testing.assert_array_equal(image.status, words)
+
+
+@vv.case("image-registration", "code-verification")
+def test_names_stay_true_under_vmap():
+    """Fails if a mapped axis takes a name from an axis that has one.
+
+    The three axis lengths differ, so a sum along the wrong one has another shape.
+    """
+    data, words = _random((2, 3, 4))
+    weights = np.array([1.0, 2.0, 3.0, 4.0])
+
+    def one(data, words):
+        return Image(data, words, GRID, ("node",), "total")
+
+    twice = jax.vmap(jax.vmap(one))(data, words)
+    assert twice.axes == ("node",)
+    outside = twice.weigh("node", weights)
+    inside = jax.vmap(jax.vmap(lambda *x: one(*x).weigh("node", weights)))(data, words)
+    for image in (outside, inside):
+        assert image.axes == ()
+        _same(image.data, np.einsum("epnij,n->epij", data, weights))
+        np.testing.assert_array_equal(image.status, np.bitwise_or.reduce(words, 2))
+    # A batch adds to an image without one.
+    shifted = twice + one(data[0, 0], words[0, 0])
+    _same(shifted.data, data + data[0, 0])
+    np.testing.assert_array_equal(shifted.status, words | words[0, 0])
+
+    # The caller names the mapped axes, and drops a name before mapping over it.
+    named = replace(twice, axes=("exposure", "planet", "node"))
+    _same(
+        named.weigh("planet", weights[:3]).data,
+        np.einsum("epnij,p->enij", data, [1, 2, 3]),
+    )
+
+    def drop(image):
+        return replace(image, axes=image.axes[1:]).weigh("node", weights)
+
+    _same(jax.vmap(drop)(named).data, np.einsum("epnij,n->epij", data, weights))
+    with pytest.raises(ValueError, match="mapped away"):
+        jax.vmap(lambda image: image.weigh("node", weights))(named)
+
+
+def test_sums_refuse_what_would_make_the_image_false():
+    """Fails if unequal images add, or weights of a wrong length broadcast."""
+    image = Image(np.ones((3, *GRID.shape)), 0, GRID, ("node",), "density", 2.0)
+    moved = PixelGrid.regular(GRID.shape, 0.1, "arcsec", center=(0.0, 0.0))
+    others = {
+        "axes": replace(image, axes=("source",)),
+        "measure": replace(image, measure="total", cutoff=None),
+        "cutoff": replace(image, cutoff=3.0),
+        "grids": replace(image, grid=moved),
+    }
+    for message, other in others.items():
+        with pytest.raises(ValueError, match=message):
+            image + other
+    with pytest.raises(TypeError):
+        image + 1.0
+    for wrong in (np.ones(1), np.ones(4)):
+        with pytest.raises(ValueError, match="weights for 3"):
+            image.weigh("node", wrong)
+    with pytest.raises(ValueError, match="one axis"):
+        image.weigh("node", 2.0)
+
+
+@vv.case("image-registration", "code-verification")
+def test_components_of_a_small_scene_sum_by_name():
+    """Star, two planets and sky over three nodes against one dense sum.
+
+    One planet lies beyond the data of the optics: the pixels near it are
+    unknown and the whole image reports it. Fails if the flux of a component
+    meets the spot of another, or if either report is lost on the way.
+    """
+    rule = BandRule.from_band(BAND, order=3)
+    offsets = np.array([[0.0, 0.0], [0.1, -0.1], [0.2, 0.1]])
+    flux = np.array([[5.0, 6.0, 7.0], [0.5, 0.4, 0.3], [0.2, 0.2, 0.1]])
+    sky = np.array([0.01, 0.02, 0.03])
+    reach = 0.15
+    x, y = map(np.asarray, GRID.coordinates())
+
+    def spot(offset, nm, xp):
+        square = (x - offset[0]) ** 2 + (y - offset[1]) ** 2
+        return xp.exp(-square / (2 * (1e-4 * nm) ** 2))
+
+    def columns(offset):
+        data = jax.vmap(lambda nm: spot(offset, nm, jnp))(rule.nodes_nm)
+        placed = jnp.max(jnp.abs(offset)) < reach
+        near = jnp.hypot(x - offset[0], y - offset[1]) < 0.12
+        words = jnp.where(near, light.SOURCE_UNKNOWN, 0) | light.SOURCE_LEFT_OUT
+        return Image(
+            data * placed, jnp.where(placed, 0, words), GRID, ("node",), "total"
+        )
+
+    @jax.jit
+    def expected(offsets, flux, sky):
+        one = jax.vmap(lambda o, f: columns(o).weigh("node", rule.weights_nm * f))
+        sources = replace(one(offsets, flux), axes=("source",))
+        flat = Image(jnp.ones(GRID.shape), 0, GRID, (), "total")
+        lit = flat.weigh("node", rule.weights_nm * sky)
+        return sources.weigh("source", jnp.ones(len(offsets))) + lit
+
+    image = expected(offsets, flux, sky)
+    nodes, weights = np.asarray(rule.nodes_nm), np.asarray(rule.weights_nm)
+    dense = np.zeros(GRID.shape)
+    for q in range(3):
+        lit = [flux[s, q] * spot(offsets[s], nodes[q], np) for s in range(2)]
+        dense += weights[q] * (sky[q] + sum(lit))
+    _same(image.data, dense, 32)
+    near = np.hypot(x - 0.2, y - 0.1) < 0.12
+    assert 0 < near.sum() < near.size
+    np.testing.assert_array_equal(light.is_unknown(image.status), near)
+    assert np.all(light.is_left_out(image.status))
+
+
+@vv.case("image-registration", "code-verification")
+def test_an_image_can_be_a_carry_and_is_differentiated_through():
+    """Fails if a sum in a scan changes structure, or status blocks a derivative."""
+    data, words = _random((4,))
+
+    def total(weights):
+        def add(image, row):
+            values, word, weight = row
+            return image + Image(weight * values, word, GRID, (), "total"), None
+
+        dark = Image(jnp.zeros(GRID.shape), 0, GRID, (), "total")
+        return jax.lax.scan(add, dark, (data, words, weights))[0]
+
+    weights = jnp.array([0.3, -1.0, 2.0, 0.1])
+    image = total(weights)
+    _same(image.data, np.einsum("nij,n->ij", data, weights))
+    np.testing.assert_array_equal(image.status, np.bitwise_or.reduce(words, 0))
+
+    def weighed(weights):
+        return Image(data, words, GRID, ("node",), "total").weigh("node", weights)
+
+    check_grads(lambda w: weighed(w**2).data, (weights,), order=2, eps=1e-4)
+
+
+@vv.case("spectral-quadrature", "code-verification")
+@pytest.mark.parametrize("n", [1, 2, 3])
+def test_coarse_is_exact_for_a_polynomial_on_each_piece(n):
+    """Closed-form integrals of an integrand that jumps at the breaks.
+
+    A polynomial of degree 2n - 1 with its own coefficients on each piece is
+    integrated to roundoff, and one of degree 2n is not. Fails if a break is
+    lost, a piece gets a wrong width, or the claimed degree is too high.
+    """
+    breaks = (512.0, 530.0)
+    fine = BandRule.from_band(BAND, order=4, breaks_nm=breaks)
+    rule = fine.coarse(n)
+    assert (fine.nodes_nm.size, rule.nodes_nm.size) == (12, 3 * n)
+    edges = np.array([BAND.low_nm, *breaks, BAND.high_nm])
+    scales = np.array([1.0, -3.0, 0.5])
+    inside = np.searchsorted(edges, rule.nodes_nm) - 1
+
+    def errors(degree):
+        # Each piece has its own power of the distance from its lower edge.
+        reach = (np.asarray(rule.nodes_nm) - edges[inside]) / np.diff(edges)[inside]
+        terms = np.asarray(rule.weights_nm) * scales[inside] * reach**degree
+        exact = np.sum(scales * np.diff(edges)) / (degree + 1)
+        return abs(terms.sum() - exact), np.abs(terms).sum()
+
+    for degree in range(2 * n):
+        error, size = errors(degree)
+        assert error <= ulps(64, size)
+    error, size = errors(2 * n)
+    assert error > 1e-4 * size
+
+
+def test_coarse_runs_inside_a_compiled_function():
+    """Fails if a traced rule cannot give its coarse one, or gives another."""
+    rule = BandRule.from_band(BAND, order=4, breaks_nm=(512.0,), field_lod=20.0)
+    assert rule.nodes_nm.size > 8
+    nodes, weights = jax.jit(
+        lambda rule: (rule.coarse(2).nodes_nm, rule.coarse(2).weights_nm)
+    )(rule)
+    plain = rule.coarse(2)
+    np.testing.assert_array_equal(nodes, plain.nodes_nm)
+    np.testing.assert_array_equal(weights, plain.weights_nm)
+    assert plain.edges_nm == rule.edges_nm == (500.0, 512.0, 560.0)
+
+
+def test_a_rule_integrates_over_its_own_band_only():
+    """Fails if a throughput hides in the weights, or coarse adds nodes."""
+    rule = BandRule.from_band(BAND, order=2, breaks_nm=(512.0,))
+    with pytest.raises(ValueError, match="more than the 4 nodes"):
+        rule.coarse(3)
+    with pytest.raises(ValueError, match="throughput"):
+        BandRule(rule.nodes_nm, 0.4 * rule.weights_nm, rule.edges_nm)
+    with pytest.raises(ValueError, match="inside the band"):
+        BandRule(rule.nodes_nm + 60.0, rule.weights_nm, rule.edges_nm)
+    with pytest.raises(ValueError, match="shape"):
+        BandRule(rule.nodes_nm, 60.0, rule.edges_nm)
+
+
+@vv.case("image-registration", "code-verification")
+def test_modes_are_matched_by_name():
+    """Fails if a mode meets another's shape, or its row of the spread.
+
+    The optic sums three mode maps in its own order. The reference reads the
+    coefficients from dictionaries, for one wavefront and for a mapped stack.
+    """
+    names, own = ("focus", "tilt", "coma"), ("tilt", "coma", "focus")
+    maps = dict(zip(own, np.random.default_rng(0).normal(size=(3, 4, 5)), strict=True))
+    basis = jnp.stack([maps[name] for name in own])
+    mean = np.array([[1.0, 20.0, 300.0], [2.0, 30.0, 400.0]])
+    spread = np.arange(1.0, 7.0).reshape(3, 2)
+
+    def surface(mean, z, nm):
+        seen = Wavefront(names, mean, spread).match(own)
+        assert seen.names == own
+        coefficients = seen.mean_nm + seen.spread_nm @ z
+        return jnp.tensordot(coefficients, basis, axes=1) / nm
+
+    z, nodes = np.array([0.5, -2.0]), np.array([500.0, 560.0, 600.0])
+    over_nodes = jax.vmap(surface, in_axes=(None, None, 0))
+    got = jax.jit(jax.vmap(over_nodes, in_axes=(0, None, None)))(mean, z, nodes)
+    moved = mean + spread @ z
+    dense = sum(np.multiply.outer(moved[:, i], maps[n]) for i, n in enumerate(names))
+    _same(got, dense[:, None] / nodes[None, :, None, None], 32)
+    check_grads(lambda m: surface(m, z, 5.0), (mean[0] / 100,), order=1, eps=1e-4)
+    assert Wavefront(names, mean[0]).match(own).spread_nm is None
+
+
+def test_a_wavefront_the_optic_does_not_know_is_refused():
+    """Fails if a missing, unknown or repeated mode is dropped in silence."""
+    seen = Wavefront(("tilt", "focus"), [1.0, 2.0])
+    with pytest.raises(ValueError, match=r"lacks the optic's modes \['coma'\]"):
+        seen.match(("tilt", "focus", "coma"))
+    with pytest.raises(ValueError, match=r"modes \['focus'\] that"):
+        seen.match(("tilt",))
+    with pytest.raises(ValueError, match="repeat"):
+        seen.match(("tilt", "focus", "tilt"))
+    with pytest.raises(ValueError, match="mean_nm"):
+        Wavefront(("tilt", "focus"), [1.0])
+    with pytest.raises(ValueError, match="spread_nm"):
+        Wavefront(("tilt", "focus"), [1.0, 2.0], [1.0, 2.0])
+
+
+@vv.case("image-registration", "code-verification")
+def test_a_pose_moves_the_image_towards_its_shift():
+    """Sign anchor: a spot at (0.1, 0) moved by (0.2, -0.1) lands at (0.3, -0.1).
+
+    Read with the shift in pixels that every present read takes, on a grid with
+    another pitch than one. Fails if the sign, the axis order or the unit of the
+    shift differs from theirs.
+    """
+    grid = PixelGrid.regular((7, 9), 0.1, "arcsec")
+    spot = np.zeros(grid.shape)
+    spot[3, 5] = 1.0
+    samples = Samples(spot, grid, (), Measure.integral(), "photon")
+
+    @jax.jit
+    def read(pose):
+        shift = grid.shift_to_pixels(pose.shift_arcsec)
+        return resample(samples, grid, shift_xy_px=shift).data
+
+    moved = np.asarray(read(Pose([0.2, -0.1])))
+    assert np.unravel_index(moved.argmax(), grid.shape) == (2, 7)
+    x, y = grid.pixel_to_unit(7, 2)
+    _same(jnp.stack([x, y]), np.array([0.3, -0.1]))
+    with pytest.raises(ValueError, match="shape"):
+        Pose([0.2])
