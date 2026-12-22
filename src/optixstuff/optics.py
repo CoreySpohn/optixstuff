@@ -15,6 +15,9 @@ Every optic keeps to these conventions:
   a stated cutoff. The detector integrates it over pixels, never the optic.
 - A wavefront coefficient is optical path in nm that adds to the phase. One that
   grows toward +x moves the image toward +x, as a source at larger x does.
+- An optic can have a wavefront of its own. The one that a caller gives **adds** to it,
+  mode by mode, and a mode that the caller does not name stays where it is. So a
+  mirror's command and a drift may name different modes.
 """
 
 from abc import abstractmethod
@@ -45,51 +48,76 @@ class Support(eqx.Module):
     """An estimate of how much of a source's light falls far from the source.
 
     For a source of unit light, the image is about ``leak_estimate_per_arcsec2`` or
-    less at points farther than ``radius_arcsec`` from the place where the source
-    belongs. **It is not a bound.** An optic can only try some positions, wavelengths
-    and wavefronts, and a source just outside its data can be worse than all of them.
+    less at ``radius_arcsec`` from the place where the source belongs, and farther out
+    it falls as the distance to the power ``-falloff``. :meth:`density` is that curve.
+    **It is not a bound.** An optic can only try some positions, wavelengths and
+    wavefronts, and a source just outside its data can be worse than all of them.
 
     An optic uses it for a source that it cannot place: inside the radius the image
     is unknown, and outside it the light is left out. The flux of the source times the
-    leak times the area of a pixel is then the size of what a pixel may miss. A reader
-    reports it beside the noise. A reader that needs a guarantee treats everything that
-    is left out as unknown.
+    density times the area of a pixel is then the size of what a pixel may miss. A
+    reader reports it beside the noise. A reader that needs a guarantee treats
+    everything that is left out as unknown.
 
     A value that is not finite or is negative estimates nothing. It is refused, or, in
-    a compiled function, taken as infinite.
+    a compiled function, taken as infinite, and a falloff as zero.
 
     Attributes:
         radius_arcsec: Radius in arcsec inside which nothing is said.
-        leak_estimate_per_arcsec2: Density expected at most outside it, for unit light.
+        leak_estimate_per_arcsec2: Density expected at most at the radius, for unit
+            light.
         basis: How the estimate was made and what it covers, for a person to read: the
-            positions, wavelengths and wavefronts that were tried, and any margin.
+            positions, wavelengths and wavefronts that were tried, the reason for the
+            falloff, and any margin.
+        falloff: How fast the density falls. The rings of a clear round pupil fall with
+            3. At 0 it does not fall, and the leak is then the largest density anywhere
+            beyond the radius: far from the source that is a great overestimate.
     """
 
     radius_arcsec: Array
     leak_estimate_per_arcsec2: Array
     basis: str = eqx.field(static=True)
+    falloff: Array
 
-    def __init__(self, radius_arcsec, leak_estimate_per_arcsec2, basis):
+    def __init__(self, radius_arcsec, leak_estimate_per_arcsec2, basis, falloff=0.0):
         """Store an estimate and where it comes from.
 
         Args:
             radius_arcsec: Radius in arcsec.
-            leak_estimate_per_arcsec2: Density for unit light.
+            leak_estimate_per_arcsec2: Density at the radius for unit light.
             basis: How the estimate was made and what it covers.
+            falloff: Power of the distance with which the density falls.
         """
         if not isinstance(basis, str) or not basis.strip():
             raise ValueError("basis must say how the estimate was made")
         self.basis = basis
-        for name, value in (
-            ("radius_arcsec", radius_arcsec),
-            ("leak_estimate_per_arcsec2", leak_estimate_per_arcsec2),
+        for name, value, none in (
+            ("radius_arcsec", radius_arcsec, jnp.inf),
+            ("leak_estimate_per_arcsec2", leak_estimate_per_arcsec2, jnp.inf),
+            ("falloff", falloff, 0.0),
         ):
             value = _as_float64(value)
             if value.shape != ():
                 raise ValueError(f"{name} must be one number")
             if is_concrete(value) and not 0 <= float(value) < np.inf:
                 raise ValueError(f"{name} must be finite and not negative")
-            setattr(self, name, jnp.where(value >= 0, value, jnp.inf))
+            known = (value >= 0) & (value < jnp.inf)
+            setattr(self, name, jnp.where(known, value, none))
+
+    def density(self, distance_arcsec: ArrayLike) -> Array:
+        """Return the density expected at most at a distance from the source.
+
+        Args:
+            distance_arcsec: Distances in arcsec, of any shape.
+
+        Returns:
+            Density per square arcsec for unit light. Inside the radius it is the one
+            at the radius, where the estimate says nothing.
+        """
+        distance = _as_float64(distance_arcsec)
+        far = distance > self.radius_arcsec
+        ratio = jnp.where(far, self.radius_arcsec / jnp.where(far, distance, 1.0), 1.0)
+        return self.leak_estimate_per_arcsec2 * ratio**self.falloff
 
 
 class AbstractOptics(eqx.Module):
@@ -139,12 +167,15 @@ class AbstractOptics(eqx.Module):
 
         Args:
             offset_arcsec: Position (x, y) of the source, shape (2,).
-            diameter_arcsec: Diameter of a uniform disk, or None for a point.
+            diameter_arcsec: Diameter of a star, a uniform disk, or None for a point.
+                Zero is a star too: an optic with separate data for stars and for
+                points tells them by None alone.
             nodes_nm: Wavelengths in nm, shape (Q,). They may be traced.
             grid: Points on which to sample the image, in arcsec.
-            wavefront: Wavefront during the exposure, or None for the optic's own.
-                With a spread, the image is the average over its normal law. An optic
-                may approximate that for a small spread and says how well.
+            wavefront: What the exposure adds to the wavefront of the optic, or None.
+                A mode without a name in it stays where it is. With a spread, the
+                image is the average over its normal law. An optic may approximate
+                that for a small spread and says how well.
             pose: Where the detector sits, or None for no displacement. It moves the
                 image and leaves the source where it is on the masks.
 
@@ -160,7 +191,8 @@ class AbstractOptics(eqx.Module):
         Every cell counts as a point at its center. The cells should reach past
         ``grid`` by the radius of the support. A sum over cells no wider than the
         shortest wavelength over the pupil's width samples the optic well enough. The
-        light may need smaller cells, and the optic cannot know that.
+        light may need smaller cells, and the optic cannot know that. Who has such
+        light divides the cells and calls :meth:`sum_cells`.
 
         Args:
             grid: Points on which the image will be sampled.
@@ -179,9 +211,8 @@ class AbstractOptics(eqx.Module):
     ) -> Image:
         """Return the image of a map of light, summed over the wavelengths.
 
-        It is the sum of ``columns`` over the cells, one cell at a time, so memory
-        does not grow with their number. A cell that the optic cannot place marks the
-        image even when it is dark.
+        It is the sum of ``columns`` over the cells, as :meth:`sum_cells` does it. A
+        cell that the optic cannot place marks the image even when it is dark.
 
         The sum over wavelengths belongs to the optic, which can do it first when its
         image is the same at every node. A detector whose response depends on the
@@ -205,8 +236,37 @@ class AbstractOptics(eqx.Module):
         Returns:
             A density per square arcsec without named axes.
         """
+        return self.sum_cells(light, self.cells(grid), nodes_nm, grid, wavefront, pose)
+
+    def sum_cells(
+        self,
+        light: ArrayLike,
+        cells: PixelGrid,
+        nodes_nm: ArrayLike,
+        grid: PixelGrid,
+        wavefront: Wavefront | None = None,
+        pose: Pose | None = None,
+    ) -> Image:
+        """Return the image of light at the centers of any cells.
+
+        It adds ``columns`` one cell at a time, so memory does not grow with their
+        number. Every optic has it, also one whose ``apply`` holds only for its own
+        cells. Its time grows with the number of cells.
+
+        Args:
+            light: Light in each cell, shape (Q, *cells.shape), with the weights of the
+                wavelength rule in it.
+            cells: Cells in arcsec, on the axes and with the origin of ``grid``, such
+                as ``self.cells(grid).refined(2)``.
+            nodes_nm: Wavelengths in nm, shape (Q,).
+            grid: Points on which to sample the image, in arcsec.
+            wavefront: As for :meth:`columns`.
+            pose: As for :meth:`columns`.
+
+        Returns:
+            A density per square arcsec without named axes.
+        """
         light, nodes_nm = _as_float64(light), _as_float64(nodes_nm)
-        cells = self.cells(grid)
         if light.shape != (nodes_nm.size, *cells.shape):
             raise ValueError(
                 f"light must have shape {(nodes_nm.size, *cells.shape)}: one value "

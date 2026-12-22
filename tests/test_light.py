@@ -112,7 +112,7 @@ def test_the_two_kinds_of_status():
     every = jnp.left_shift(jnp.int32(1), jnp.arange(32, dtype=jnp.int32))
     unknown, left_out = light.is_unknown(every), light.is_left_out(every)
     np.testing.assert_array_equal(unknown, ~left_out)
-    assert np.flatnonzero(left_out).tolist() == list(range(16, 31))
+    assert np.flatnonzero(left_out).tolist() == list(range(16, 24))
     # Both kinds in one word stay readable.
     both = light.PIXEL_UNKNOWN | light.SOURCE_LEFT_OUT
     assert light.is_unknown(both) and light.is_left_out(both)
@@ -464,21 +464,33 @@ def test_coarse_of_a_rule_with_nodes_on_the_band_edges():
         assert rule.coarse(n).nodes_nm.size == n
 
 
-def test_coarse_runs_inside_a_compiled_function():
-    """Fails if a traced rule cannot give its coarse one, or gives another."""
-    rule = BandRule.from_band(BAND, order=4, breaks_nm=(512.0,), field_lod=20.0)
-    compiled = eqx.filter_jit(lambda rule: rule.coarse(3))(rule)
-    plain = rule.coarse(3)
-    _same(compiled.nodes_nm, plain.nodes_nm, 16)
-    _same(compiled.weights_nm, plain.weights_nm, 16)
-    assert compiled.band == BAND
+def test_a_rule_holds_fixed_numbers():
+    """Fails if a compiled function sees traced nodes, or takes one rule for another.
+
+    An equal rule built again shares the program. A traced node is refused.
+    """
+    traces = []
+
+    @eqx.filter_jit
+    def few(rule):
+        coarse = rule.coarse(3)
+        traces.append(coarse)
+        return coarse, jnp.sum(rule.weights_nm)
+
+    for order in (4, 4, 3):
+        rule = BandRule.from_band(BAND, order=order, breaks_nm=(512.0,))
+        coarse, width = few(rule)
+        assert coarse == rule.coarse(3) and jax.tree.leaves(coarse) == []
+        _same(width, 60.0)
+    assert len(traces) == 2 and traces[0] != traces[1]
+    with pytest.raises(TypeError, match="concrete"):
+        jax.jit(lambda nm: BandRule(nm, [60.0], BAND).nodes_nm)(jnp.array([530.0]))
 
 
 def test_a_subset_keeps_whole_nodes_and_the_whole_weight():
     """Fails if a node is moved by one bit, is not the one nearest the mean, or repeats.
 
-    An optic may look its maps up by the exact wavelength, also inside a compiled
-    function.
+    An optic may look its maps up by the exact wavelength.
     """
     nodes = np.array([501.0, 503.0, 510.0, 520.0, 535.0, 537.0, 558.0])
     weights = np.array([1.0, 1.0, 13.0, 15.0, 13.0, 2.0, 15.0])
@@ -488,9 +500,9 @@ def test_a_subset_keeps_whole_nodes_and_the_whole_weight():
         (2, [2, 5], [30.0, 30.0]),
         (3, [2, 3, 6], [15.0, 28.0, 17.0]),
     ):
-        for few in (rule.subset(n), eqx.filter_jit(lambda r: r.subset(n))(rule)):  # noqa: B023
-            np.testing.assert_array_equal(few.nodes_nm, nodes[places])
-            _same(few.weights_nm, np.array(totals))
+        few = rule.subset(n)
+        np.testing.assert_array_equal(few.nodes_nm, nodes[places])
+        _same(few.weights_nm, np.array(totals))
     np.testing.assert_array_equal(rule.subset(7).nodes_nm, nodes)
 
 
@@ -564,7 +576,7 @@ def test_a_rule_integrates_over_its_own_band_only():
         BandRule([500.0], [0.0], Band(500.0, 500.0))
     with pytest.raises(ValueError, match="throughput"):
         BandRule(rule.nodes_nm, 0.4 * rule.weights_nm, BAND)
-    beside = rule.nodes_nm.at[0].set(BAND.low_nm - 5e-5)
+    beside = np.concatenate([[BAND.low_nm - 5e-5], rule.nodes_nm[1:]])
     for nodes in (rule.nodes_nm + 60.0, rule.nodes_nm[::-1], beside):
         with pytest.raises(ValueError, match="inside the band"):
             BandRule(nodes, rule.weights_nm, BAND)
@@ -601,12 +613,29 @@ def test_modes_are_matched_by_name():
     assert Wavefront(names, mean[0]).match(own).spread_nm is None
 
 
+def test_wavefronts_with_other_modes_add():
+    """Fails if a mode that one of them lacks is lost, or the scatter is correlated.
+
+    A command to two modes and a drift in two, one of them the same.
+    """
+    command = Wavefront(("tilt", "focus"), [1.0, 2.0])
+    drift = Wavefront(("focus", "coma"), [30.0, 40.0], [[3.0], [4.0]])
+    both = command + drift
+    assert both.names == ("tilt", "focus", "coma")
+    np.testing.assert_array_equal(both.mean_nm, [1.0, 32.0, 40.0])
+    np.testing.assert_array_equal(both.spread_nm, [[0.0], [3.0], [4.0]])
+    assert (command + command).spread_nm is None
+    twice = drift + drift
+    np.testing.assert_array_equal(twice.spread_nm, [[3.0, 3.0], [4.0, 4.0]])
+
+
 def test_a_wavefront_the_optic_does_not_know_is_refused():
-    """Fails if a missing, unknown or repeated mode is dropped in silence."""
-    seen = Wavefront(("tilt", "focus"), [1.0, 2.0])
-    with pytest.raises(ValueError, match=r"lacks the optic's modes \['coma'\]"):
-        seen.match(("tilt", "focus", "coma"))
-    with pytest.raises(ValueError, match=r"modes \['focus'\] that"):
+    """Fails if an unknown or repeated mode is dropped, or a missing one is not zero."""
+    seen = Wavefront(("tilt", "focus"), [1.0, 2.0], [[3.0], [4.0]])
+    padded = seen.match(("focus", "coma", "tilt"))
+    np.testing.assert_array_equal(padded.mean_nm, [2.0, 0.0, 1.0])
+    np.testing.assert_array_equal(padded.spread_nm, [[4.0], [0.0], [3.0]])
+    with pytest.raises(ValueError, match=r"modes \['focus'\], and the optic has"):
         seen.match(("tilt",))
     with pytest.raises(ValueError, match="repeat"):
         seen.match(("tilt", "focus", "tilt"))

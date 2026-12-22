@@ -1,19 +1,11 @@
 """Sampled light: images that say what is unknown, and what an optic is told.
 
 ``Image`` holds values on a pixel grid together with a status word per value.
-``BandRule`` is the wavelength rule of one band, ``Wavefront`` the wavefront an
-optic sees during one exposure, and ``Pose`` where the detector sits.
+``BandRule`` is the wavelength rule of one band, ``Wavefront`` what an exposure adds
+to the wavefront of an optic, and ``Pose`` where the detector sits.
 
-Status 0 means known, and combining values combines their words bit by bit.
-There are two kinds of bits:
-
-- *Unknown*: the value of this pixel cannot be computed, so a read of the pixel
-  stops. Bits 0 to 15 are of this kind, and so is bit 31. A value that is not
-  finite always carries ``optixstuff.status.NONFINITE``, which is one of them.
-- *Left out*: the value is right for everything it includes, and something is
-  not included. A read goes on and reports it. Bits 16 to 30 are of this kind.
-
-A reason that nobody has named yet therefore still has a kind.
+The bits of a status word are those of ``hwoutils.status``, which also says which of
+them stop a read. A value that is not finite always carries ``NONFINITE``, which does.
 """
 
 from collections.abc import Iterable
@@ -25,14 +17,23 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import as_float_leaf, holds_tracer, is_concrete
+from hwoutils.leaves import HostGrid, HostTable, as_float_leaf, holds_tracer
 from hwoutils.numerics import same
 from hwoutils.precision import float_dtype, require_float64
+from hwoutils.status import (
+    LEFT_OUT_BITS,
+    NONFINITE,
+    PIXEL_UNKNOWN,
+    SOURCE_LEFT_OUT,
+    SOURCE_UNKNOWN,
+    as_status,
+    is_left_out,
+    is_unknown,
+)
 from jaxtyping import Array, ArrayLike
 
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature, SpectralBreaks
-from optixstuff.status import NONFINITE
 
 __all__ = [
     "AXES",
@@ -51,40 +52,6 @@ __all__ = [
 AXES = ("component", "source", "node", "exposure", "mode")
 """The names an axis of an image can have."""
 
-# Bits 0 to 5 have names in optixstuff.status, so the reasons here start above them.
-SOURCE_UNKNOWN = 1 << 8
-"""A source that the optics cannot place may put light on this pixel."""
-PIXEL_UNKNOWN = 1 << 9
-"""The data of the optics end before this pixel."""
-SOURCE_LEFT_OUT = 1 << 16
-"""The light of a source that the optics cannot place is missing from the image."""
-LEFT_OUT_BITS = 0x7FFF0000
-"""The bits, 16 to 30, that report something left out and do not stop a read."""
-
-
-def is_unknown(status: ArrayLike) -> Array:
-    """Return where a status word stops a read.
-
-    Args:
-        status: Status words of any shape.
-
-    Returns:
-        Boolean array of the shape of ``status``.
-    """
-    return (jnp.asarray(status) & ~LEFT_OUT_BITS) != 0
-
-
-def is_left_out(status: ArrayLike) -> Array:
-    """Return where a status word reports that something is not included.
-
-    Args:
-        status: Status words of any shape.
-
-    Returns:
-        Boolean array of the shape of ``status``.
-    """
-    return (jnp.asarray(status) & LEFT_OUT_BITS) != 0
-
 
 def _check_axes(names) -> None:
     """Refuse a name outside AXES: a misspelled one would pass as an absent axis."""
@@ -97,18 +64,6 @@ def _as_float64(value) -> Array:
     """Store a real value in 64 bits, widening a narrower one."""
     require_float64("sampled light")
     return as_float_leaf(value).astype(float_dtype())
-
-
-def _as_words(status) -> Array:
-    """Store integer status words in 32 bits, refusing one that does not fit."""
-    words = jnp.asarray(status)
-    if not jnp.issubdtype(words.dtype, jnp.integer):
-        raise TypeError("status must hold integer words, with 0 for known")
-    if is_concrete(words):
-        host = np.asarray(words)
-        if np.any((host < -(1 << 31)) | (host >= 1 << 32)):
-            raise ValueError("a status word must fit in 32 bits")
-    return words.astype(jnp.int32)
 
 
 def _nonfinite(data) -> Array:
@@ -173,7 +128,7 @@ class Image(eqx.Module):
                 unit, or None.
         """
         self.data = _as_float64(data)
-        words = jnp.broadcast_to(_as_words(status), self.data.shape)
+        words = jnp.broadcast_to(as_status(status), self.data.shape)
         self.status = words | _nonfinite(self.data)
         self.grid = grid
         self.axes = tuple(axes)
@@ -293,40 +248,53 @@ class BandRule(eqx.Module):
     The weights carry the width of the band and nothing else. Throughput and
     detector response are factors of the integrand, evaluated at the nodes.
 
-    The rule is fixed in a fit: derivatives in its nodes or weights are not
-    supported. Values are checked where they are concrete, so build a rule
-    outside a compiled function.
+    The rule holds fixed numbers and no traced ones. They are known inside a compiled
+    function, and another rule compiles another program.
 
     Attributes:
-        nodes_nm: Increasing wavelength nodes in nm, shape (Q,).
-        weights_nm: Integration weights in nm, shape (Q,). They sum to the
-            width of the band.
         band: The band.
         pieces: ``(low_nm, high_nm, order)`` of each Gauss-Legendre piece, in
             order, or None for a rule built from bare nodes and for a coarse one.
-        shares: For a coarse rule, how much of a value at each node of the full
-            rule goes to each of its own, shape (n, Q). Otherwise None. See
-            :meth:`condense`.
     """
 
-    nodes_nm: Array = eqx.field(converter=_as_float64)
-    weights_nm: Array = eqx.field(converter=_as_float64)
     band: Band = eqx.field(static=True)
-    pieces: tuple[tuple[float, float, int], ...] | None = eqx.field(
-        static=True, default=None
-    )
-    shares: Array | None = eqx.field(
-        default=None, converter=lambda x: None if x is None else _as_float64(x)
-    )
+    pieces: tuple[tuple[float, float, int], ...] | None = eqx.field(static=True)
+    _nodes: HostGrid = eqx.field(static=True)
+    _weights: HostGrid = eqx.field(static=True)
+    _shares: HostTable | None = eqx.field(static=True)
+
+    def __init__(
+        self,
+        nodes_nm: ArrayLike,
+        weights_nm: ArrayLike,
+        band: Band,
+        pieces: tuple[tuple[float, float, int], ...] | None = None,
+        shares: ArrayLike | None = None,
+    ):
+        """Store the numbers of a rule, which cannot be traced.
+
+        Args:
+            nodes_nm: Increasing wavelength nodes in nm, shape (Q,).
+            weights_nm: Integration weights in nm, shape (Q,). They sum to the width
+                of the band.
+            band: The band.
+            pieces: Layout of the Gauss-Legendre pieces, or None.
+            shares: For a coarse rule, its :attr:`shares`.
+        """
+        require_float64("a band rule")
+        if np.ndim(nodes_nm) != 1 or np.shape(nodes_nm) != np.shape(weights_nm):
+            raise ValueError("nodes_nm and weights_nm must both have shape (Q,)")
+        self.band, self.pieces = band, pieces
+        self._nodes, self._weights = HostGrid(nodes_nm), HostGrid(weights_nm)
+        self._shares = None if shares is None else HostTable(shares, np.float64)
 
     def __check_init__(self):
         """Refuse a rule that does not integrate over its own band."""
         low, high, width = self.band.low_nm, self.band.high_nm, self.band.width_nm
         if width == 0:
             raise ValueError("a band rule needs a band of positive width")
-        if self.nodes_nm.ndim != 1 or self.nodes_nm.shape != self.weights_nm.shape:
-            raise ValueError("nodes_nm and weights_nm must both have shape (Q,)")
-        size = self.nodes_nm.size
+        nodes, weights = self.nodes_nm, self.weights_nm
+        size = nodes.size
         if self.pieces is not None:
             edges = [low, *(piece[1] for piece in self.pieces)]
             starts = [*(piece[0] for piece in self.pieces), high]
@@ -334,16 +302,32 @@ class BandRule(eqx.Module):
                 raise ValueError("the pieces must span the band and hold every node")
         if self.shares is not None and self.shares.shape[:-1] != (size,):
             raise ValueError(f"shares must have shape ({size}, Q)")
-        if is_concrete(self.nodes_nm, self.weights_nm):
-            nodes, weights = np.asarray(self.nodes_nm), np.asarray(self.weights_nm)
-            inside = np.all((nodes >= low) & (nodes <= high))
-            if not (inside and np.all(np.diff(nodes) > 0)):
-                raise ValueError("the nodes must increase and lie inside the band")
-            if not np.all(weights >= 0) or not same(weights.sum(), width):
-                raise ValueError(
-                    f"the weights must be nonnegative and sum to {width} nm, the "
-                    "width of the band; a throughput does not belong in them"
-                )
+        inside = np.all((nodes >= low) & (nodes <= high))
+        if not (inside and np.all(np.diff(nodes) > 0)):
+            raise ValueError("the nodes must increase and lie inside the band")
+        if not np.all(weights >= 0) or not same(weights.sum(), width):
+            raise ValueError(
+                f"the weights must be nonnegative and sum to {width} nm, the width of "
+                "the band; a throughput does not belong in them"
+            )
+
+    @property
+    def nodes_nm(self) -> np.ndarray:
+        """Increasing wavelength nodes in nm, shape (Q,)."""
+        return self._nodes.values
+
+    @property
+    def weights_nm(self) -> np.ndarray:
+        """Integration weights in nm, shape (Q,). They sum to the width of the band."""
+        return self._weights.values
+
+    @property
+    def shares(self) -> np.ndarray | None:
+        """How much of a value at each node of the full rule goes to each of its own.
+
+        Shape (n, Q), or None for a rule that is not coarse. See :meth:`condense`.
+        """
+        return None if self._shares is None else self._shares.values
 
     @classmethod
     def from_band(
@@ -392,8 +376,7 @@ class BandRule(eqx.Module):
             n: Number of nodes, an integer from 1 to the size of this rule.
 
         Returns:
-            The coarse rule, or this rule itself at its full size. It can be built
-            inside a compiled function.
+            The coarse rule, or this rule itself at its full size.
         """
         n = self._count(n)
         if n == self.nodes_nm.size:
@@ -403,12 +386,12 @@ class BandRule(eqx.Module):
         # are Chebyshev polynomials times the root of the weights.
         center, half = self.band.center_nm, self.band.width_nm / 2
         scaled = (self.nodes_nm - center) / half
-        root = jnp.sqrt(self.weights_nm)
+        root = np.sqrt(self.weights_nm)
         columns = [root, scaled * root]
         for _ in range(2, n):
             columns.append(2 * scaled * columns[-1] - columns[-2])
-        basis, _ = jnp.linalg.qr(jnp.stack(columns[:n], axis=1))
-        nodes, vectors = jnp.linalg.eigh(basis.T @ (scaled[:, None] * basis))
+        basis, _ = np.linalg.qr(np.stack(columns[:n], axis=1))
+        nodes, vectors = np.linalg.eigh(basis.T @ (scaled[:, None] * basis))
         # Column i is the root of the weights times the polynomial that is zero at every
         # coarse node but the i-th, up to a factor, which its own sum removes.
         columns = basis @ vectors
@@ -432,22 +415,19 @@ class BandRule(eqx.Module):
             n: Number of nodes, an integer from 1 to the size of this rule.
 
         Returns:
-            The coarse rule. Its nodes equal nodes of this rule bit for bit. It can
-            be built inside a compiled function.
+            The coarse rule. Its nodes equal nodes of this rule bit for bit.
         """
         n = self._count(n)
         if n == self.nodes_nm.size:
             return self
-        nodes, weights = [], []
-        shares = jnp.zeros((n, self.nodes_nm.size))
+        nodes, weights = np.empty(n), np.empty(n)
+        shares = np.zeros((n, self.nodes_nm.size))
         for i, run in enumerate(np.array_split(np.arange(self.nodes_nm.size), n)):
             here, weight = self.nodes_nm[run], self.weights_nm[run]
-            total = jnp.sum(weight)
-            share = weight / jnp.where(total > 0, total, 1.0)
-            nodes.append(here[jnp.argmin(jnp.abs(here - share @ here))])
-            weights.append(total)
-            shares = shares.at[i, run].set(share)
-        nodes, weights = jnp.stack(nodes), jnp.stack(weights)
+            weights[i] = weight.sum()
+            share = weight / (weights[i] or 1.0)
+            nodes[i] = here[np.argmin(np.abs(here - share @ here))]
+            shares[i, run] = share
         return BandRule(nodes, weights, self.band, shares=self._chain(shares))
 
     def condense(self, values: ArrayLike, axis: int = 0) -> Array:
@@ -486,7 +466,7 @@ class BandRule(eqx.Module):
             return values
         return jnp.moveaxis(jnp.tensordot(self.shares, values, (1, axis)), 0, axis)
 
-    def _chain(self, shares) -> Array:
+    def _chain(self, shares) -> np.ndarray:
         """Return shares of the full rule for shares of this one."""
         return shares if self.shares is None else shares @ self.shares
 
@@ -499,13 +479,16 @@ class BandRule(eqx.Module):
 
 
 class Wavefront(eqx.Module):
-    """The wavefront during one exposure, as coefficients of named modes.
+    """What a mirror or a drift adds to an optic's own wavefront during one exposure.
 
-    The coefficients are ``mean_nm + spread_nm @ z``, where the entries of
-    ``z`` are independent standard normals. An image is the average over them. Light
-    is quadratic in the field, so another law with the same covariance gives another
-    image as soon as the spread is not small against a wave, or where a mask leaves a
-    deep null. Without a spread it is the wavefront of one instant.
+    An optic adds each coefficient to its own one of the same name, and a mode without
+    a name here stays where it is.
+
+    The coefficients are ``mean_nm + spread_nm @ z``, where the entries of ``z`` are
+    independent standard normals. An image is the average over them. Light is quadratic
+    in the field, so another law with the same covariance gives another image as soon
+    as the spread is not small against a wave, or where a mask leaves a deep null.
+    Without a spread it is the wavefront of one instant.
 
     Attributes:
         names: Names of the modes.
@@ -533,29 +516,48 @@ class Wavefront(eqx.Module):
             raise ValueError(f"spread_nm must have shape ({count}, R)")
 
     def match(self, names: Iterable[str]) -> "Wavefront":
-        """Put the modes in the order of an optic's own.
+        """Put the modes in the order of an optic's own, to be added to them.
 
         Args:
             names: The names of the optic's modes, in its order.
 
         Returns:
-            The same wavefront with its modes in that order.
+            The same wavefront with one coefficient per name, zero for a mode that this
+            wavefront does not name.
 
         Raises:
-            ValueError: If the optic lacks one of these modes, or this
-                wavefront lacks one of the optic's.
+            ValueError: If the optic lacks one of these modes.
         """
         names = tuple(names)
-        missing = [name for name in names if name not in self.names]
         unknown = [name for name in self.names if name not in names]
-        if missing or unknown:
+        if unknown:
             raise ValueError(
-                f"the wavefront lacks the optic's modes {missing} and has modes "
-                f"{unknown} that the optic does not know"
+                f"the wavefront has the modes {unknown}, and the optic has {names}"
             )
-        order = jnp.array([self.names.index(name) for name in names], dtype=jnp.int32)
-        spread = None if self.spread_nm is None else self.spread_nm[order]
-        return Wavefront(names, self.mean_nm[order], spread)
+        rows = np.array([names.index(name) for name in self.names], dtype=np.int32)
+
+        def fill(values):
+            return jnp.zeros((len(names), *values.shape[1:])).at[rows].set(values)
+
+        spread = None if self.spread_nm is None else fill(self.spread_nm)
+        return Wavefront(names, fill(self.mean_nm), spread)
+
+    def __add__(self, other: "Wavefront") -> "Wavefront":
+        """Add a wavefront that varies independently, such as a command to a drift.
+
+        Args:
+            other: A wavefront, which may name other modes.
+
+        Returns:
+            The sum, with the modes of both.
+        """
+        if not isinstance(other, Wavefront):
+            return NotImplemented
+        names = tuple(dict.fromkeys(self.names + other.names))
+        one, two = self.match(names), other.match(names)
+        spreads = [x.spread_nm for x in (one, two) if x.spread_nm is not None]
+        spread = jnp.concatenate(spreads, axis=1) if spreads else None
+        return Wavefront(names, one.mean_nm + two.mean_nm, spread)
 
 
 class Pose(eqx.Module):

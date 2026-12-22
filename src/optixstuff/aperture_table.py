@@ -11,6 +11,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from hwoutils.leaves import holds_tracer, is_concrete, require_range
+from hwoutils.status import as_status
 from jaxtyping import Array, ArrayLike
 
 from optixstuff.apertures import Circular
@@ -18,7 +19,6 @@ from optixstuff.grids import PixelGrid
 from optixstuff.light import (
     SOURCE_UNKNOWN,
     _as_float64,
-    _as_words,
     _nonfinite,
 )
 from optixstuff.status import INFEASIBLE_RATE
@@ -163,7 +163,7 @@ class ApertureTable(eqx.Module):
         self.cells = cells
         self._check_shapes()
         self._check_axes()
-        words = jnp.broadcast_to(_as_words(status), offsets_arcsec.shape)
+        words = jnp.broadcast_to(as_status(status), offsets_arcsec.shape)
         for name, at in self._position_axes().items():
             sums = getattr(self, name)
             rest = tuple(i for i in range(sums.ndim) if i not in (at, at + 1))

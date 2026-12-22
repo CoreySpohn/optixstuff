@@ -115,13 +115,13 @@ def test_status_bits_are_classified():
         assert bool(ox.status_ok(bit, unverified="allow")) == (name in unverified)
         assert not ox.status_ok(bit)
         assert ox.status_names(bit) == (name,)
-    unnamed = 1 << 6
+    unnamed = 1 << 30
     assert unnamed & ox.UNVERIFIED_BITS == 0
     assert not ox.status_ok(unnamed, unverified="allow")
     assert ox.status_names(unnamed | ox.NO_LINEAR_BOUND | ox.HEAD_ACCURACY) == (
         "HEAD_ACCURACY",
         "NO_LINEAR_BOUND",
-        "bit 6",
+        "bit 30",
     )
     assert ox.status_names(0) == ()
     with pytest.raises(ValueError, match="scalar"):

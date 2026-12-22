@@ -46,7 +46,13 @@ class ToyCoronagraph(AbstractOptics):
     a point at ``s`` gives the Airy pattern of the stop at ``s``, times the square of
     the mask at ``s``. A star on the axis disappears.
 
-    It places sources and samples up to :attr:`reach_arcsec` along x and y.
+    The modes are ``"tip"``, ``"defocus"`` and ``"astigmatism"``. Each has an rms of one
+    over the whole pupil: tip 2x, defocus sqrt(3)(2r^2 - 1) and astigmatism
+    sqrt(6)(x^2 - y^2), with x, y and r over the radius of the pupil. One nm of tip
+    moves the source by 4 nm over the diameter of the pupil, toward +x.
+
+    It places sources and samples up to :attr:`reach_arcsec` along x and y. A larger
+    ``order`` reaches farther, and an image takes longer with its square.
 
     Attributes:
         band: Wavelengths that the optic accepts.
@@ -54,23 +60,27 @@ class ToyCoronagraph(AbstractOptics):
         period_arcsec: Period of the mask in arcsec.
         stop: Diameter of the stop over that of the pupil. It has to stay inside all
             three copies of the pupil at every wavelength of the band.
-        order: Number of chords, and of points on each. More of them reach farther.
+        order: Number of chords, and of points on each.
+        wavefront_nm: Coefficients in nm of the wavefront that the optic has by itself,
+            in the order of ``MODES``. A wavefront of the exposure adds to them.
     """
 
     MODES: ClassVar[tuple[str, ...]] = ("tip", "defocus", "astigmatism")
-    """Modes of the wavefront, each with an rms of one over the pupil. One nm of
-    ``"tip"`` moves the source by 4 nm over the diameter of the pupil, toward +x."""
+    """Modes of the wavefront, each with an rms of one over the pupil."""
 
     band: Band = eqx.field(static=True)
     diameter_m: float = eqx.field(static=True)
     period_arcsec: Array = eqx.field(converter=_as_float64)
     stop: Array = eqx.field(default=0.8, converter=_as_float64)
     order: int = eqx.field(static=True, default=48)
+    wavefront_nm: Array = eqx.field(default=(0.0, 0.0, 0.0), converter=_as_float64)
 
     def __check_init__(self):
         """Refuse a stop that sees the edge of a displaced pupil, and too few points."""
         if self.order < 16:
             raise ValueError("order must be at least 16")
+        if self.wavefront_nm.shape != (len(self.MODES),):
+            raise ValueError(f"wavefront_nm needs one number for each of {self.MODES}")
         if is_concrete(self.period_arcsec, self.stop):
             shift = self._lod_arcsec(self.band.high_nm) / float(self.period_arcsec)
             if not 0 < float(self.stop) <= 1 - 2 * shift:
@@ -89,19 +99,23 @@ class ToyCoronagraph(AbstractOptics):
 
     @property
     def support(self) -> Support:
-        """Four lambda/D, and twice the largest Airy ring of the stop beyond that.
+        """Four lambda/D, and twice the largest Airy rings of the stop beyond that.
 
-        For the toy alone the ring is a bound: without a wavefront no source at any
-        position exceeds it. The factor of two is room for a wavefront of up to about
+        For the toy alone the rings are a bound: without a wavefront no source at any
+        position exceeds them. The factor of two is room for a wavefront of up to about
         a tenth of a wave, and for that it is an estimate.
         """
         nm = self.band.high_nm
         radius_lod = 4.0
-        # x * J1(x)**2 never exceeds 0.7, so 0.7 bounds the rings of an Airy pattern.
+        # x * J1(x)**2 never exceeds 0.7, so 0.7 bounds the rings of an Airy pattern,
+        # which fall as the cube of the distance.
         rings = 0.7 * self.stop / (np.pi**2 * radius_lod**3)
         leak = 2 * rings * arcsec_to_lambda_d(1.0, nm, self.diameter_m) ** 2
-        basis = "twice the bound of an Airy pattern, for a tenth of a wave or less"
-        return Support(radius_lod * self._lod_arcsec(nm), leak, basis)
+        basis = (
+            "twice the bound of the rings of an Airy pattern, which fall as the cube "
+            "of the distance, for a tenth of a wave or less"
+        )
+        return Support(radius_lod * self._lod_arcsec(nm), leak, basis, falloff=3.0)
 
     def cells(self, grid: PixelGrid) -> PixelGrid:
         """Return square cells of 0.8 lambda/D that cover ``grid`` and the support."""
@@ -187,9 +201,9 @@ class ToyCoronagraph(AbstractOptics):
         placed = jnp.all(jnp.abs(offset) + radius <= self.reach_arcsec)
         offset = jnp.where(placed, offset, 0.0)
 
-        mean, draws, odds = jnp.zeros(len(self.MODES)), np.zeros((1, 3)), np.ones(1)
+        mean, draws, odds = self.wavefront_nm, np.zeros((1, 3)), np.ones(1)
         if wavefront is not None:
-            mean = wavefront.mean_nm
+            mean = mean + wavefront.mean_nm
             if wavefront.spread_nm is not None:
                 z, odds = _normal_rule(5, wavefront.spread_nm.shape[1])
                 draws = z @ wavefront.spread_nm.T

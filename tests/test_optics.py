@@ -35,6 +35,8 @@ RULE = BandRule.from_band(BAND, order=2)
 GRID = PixelGrid.regular((17, 17), 0.5 * LOD, "arcsec")
 OFFSET = np.array([3.32, -1.38]) * LOD
 TOY = ToyCoronagraph(BAND, 6.0, 12 * LOD, order=36)
+OWN_NM = (3.0, -4.0, 5.0)
+"""What an aberrated toy holds by itself: a wavefront has to add to it."""
 POSE = Pose(np.array([0.5, -0.3]) * LOD)
 WAVEFRONT = Wavefront(TOY.MODES, [8.0, -5.0, 12.0], [[3.0], [1.0], [4.0]])
 
@@ -126,14 +128,42 @@ def test_the_sky_of_the_toy_is_the_integral_of_its_sources():
 @pytest.mark.medium(reason="several hundred images, and apply six times")
 def test_the_toy_passes_the_shared_test():
     """Fails if the shared test asks for something that the contract does not say."""
-    check(TOY)
+    check(replace(TOY, wavefront_nm=OWN_NM))
+
+
+def test_the_toy_adds_a_wavefront_to_its_own():
+    """Fails if the coefficients of the optic are lost, or added in another order."""
+    own = replace(TOY, wavefront_nm=OWN_NM)
+    more = Wavefront(("astigmatism", "tip"), [2.0, 1.0])
+    image = own.columns(OFFSET, None, RULE.nodes_nm, GRID, more)
+    whole = Wavefront(TOY.MODES, [4.0, -4.0, 7.0])
+    expected = TOY.columns(OFFSET, None, RULE.nodes_nm, GRID, whole)
+    np.testing.assert_allclose(image.data, expected.data, rtol=0, atol=1e-9)
+    with pytest.raises(ValueError, match="one number for each"):
+        replace(TOY, wavefront_nm=[1.0])
+
+
+def test_light_in_any_cells_is_summed_at_their_centers():
+    """Fails if ``sum_cells`` puts the light on the cells of the optic instead."""
+    cells = PixelGrid.regular((1, 2), 0.3 * LOD, "arcsec", center=(-9.0, 4.0))
+    x, y = (np.asarray(axis)[0] for axis in cells.coordinates())
+    light = np.array([[[2.0, 0.5]], [[1.0, 3.0]]])
+    image = TOY.sum_cells(light, cells, RULE.nodes_nm, GRID, None, POSE)
+    parts = [
+        TOY.columns([x[i], y[i]], None, RULE.nodes_nm, GRID, None, POSE).data
+        for i in (0, 1)
+    ]
+    expected = np.einsum("qyi,iqab->ab", light, np.stack(parts))
+    np.testing.assert_allclose(image.data, expected, rtol=1e-12)
+    with pytest.raises(ValueError, match="one value per node and cell"):
+        TOY.sum_cells(light[:, :, :1], cells, RULE.nodes_nm, GRID)
 
 
 class Delivered(AbstractOptics):
     """One image for the whole band, known at the nodes of one rule, and no options."""
 
     source: ToyCoronagraph
-    nodes_nm: jax.Array
+    nodes_nm: jax.Array = eqx.field(converter=jnp.asarray)
     support: Support | None
 
     def columns(self, offset_arcsec, diameter_arcsec, nodes_nm, grid, *options):
@@ -266,11 +296,35 @@ def test_a_support_that_estimates_nothing_is_refused_or_infinite():
     for bad in ((-1.0, 0.0), (1.0, np.inf), (np.nan, 0.0), ([1.0, 2.0], 0.0)):
         with pytest.raises(ValueError, match="must be"):
             Support(*bad, "a test")
+    with pytest.raises(ValueError, match="falloff must be"):
+        Support(1.0, 0.0, "a test", falloff=-3.0)
     with pytest.raises(ValueError, match="basis"):
         Support(1.0, 0.0, " ")
-    traced = jax.jit(lambda radius, leak: jax.tree.leaves(Support(radius, leak, "x")))
-    assert traced(-1.0, np.nan) == [np.inf, np.inf]
-    assert traced(1.0, 2.0) == [1.0, 2.0]
+
+    @jax.jit
+    def traced(radius, leak, falloff):
+        support = Support(radius, leak, "x", falloff)
+        return support.density(jnp.array([0.0, 1.0, 10.0, jnp.nan]))
+
+    np.testing.assert_allclose(traced(1.0, 2.0, 3.0), [2.0, 2.0, 0.002, 2.0])
+    np.testing.assert_array_equal(traced(1.0, 2.0, np.nan), 2.0)
+    np.testing.assert_array_equal(traced(-1.0, 2.0, 3.0), 2.0)
+    np.testing.assert_array_equal(traced(1.0, np.nan, 3.0), np.inf)
+
+
+def test_the_support_of_the_toy_follows_its_rings():
+    """Fails if the estimate is flat, too low, or more than 2.5 times the rings.
+
+    From 4 to 60 lambda/D the largest of the closed-form rings in each stretch of two
+    lambda/D is about half of the estimate, which holds a factor of two as margin.
+    """
+    nm = BAND.high_nm
+    far = np.linspace(4.0, 60.0, 5601).reshape(-1) * lambda_d_to_arcsec(1.0, nm, 6.0)
+    top = (float(TOY.period_arcsec) / 2, 0.0)
+    rings = closed_form(TOY, top, nm, top[0] + far, 0.0)
+    ratio = np.asarray(TOY.support.density(far)) / np.where(rings > 0, rings, np.nan)
+    for part in np.array_split(ratio, 28):
+        assert 1.99 < np.nanmin(part) < 2.5
 
 
 def test_the_toy_can_be_designed():
@@ -388,6 +442,20 @@ class DiameterAsRadius(ToyColumns):
         return super().columns(offset, diameter, *rest)
 
 
+class ForgetsItsOwn(ToyColumns):
+    def columns(self, offset, diameter, nodes_nm, grid, wavefront=None, pose=None):
+        if wavefront is not None:
+            wavefront = wavefront + Wavefront(self.MODES, -self.wavefront_nm)
+        return super().columns(offset, diameter, nodes_nm, grid, wavefront, pose)
+
+
+class ZeroIsNoSize(ToyColumns):
+    def columns(self, offset, diameter, *rest):
+        image = super().columns(offset, diameter, *rest)
+        extra = 1.0 if diameter is None else jnp.where(diameter == 0, 2.0, 1.0)
+        return replace(image, data=image.data * extra)
+
+
 class NoSpread(ToyColumns):
     def columns(self, offset, diameter, nodes_nm, grid, wavefront=None, pose=None):
         if wavefront is not None:
@@ -473,6 +541,8 @@ class WrongSign(ToyColumns):
         (PoseBackwards, "a pose must move the image"),
         (FromArrayCenter, "part of the grid"),
         (DiameterAsRadius, "a star is not the average"),
+        (ZeroIsNoSize, "a star of diameter zero"),
+        (ForgetsItsOwn, "does not leave the optic's own"),
         (NoSpread, "a spread is not the average"),
         (AnyMode, "must refuse a mode"),
         (FrozenPosition, "slope of columns in .*position"),
@@ -486,7 +556,7 @@ class WrongSign(ToyColumns):
 )
 def test_a_wrong_optic_fails(wrong, message):
     """Fails if the shared test passes one of these, or stops for another reason."""
-    optics = wrong(BAND, 6.0, 12 * LOD, order=36)
+    optics = wrong(BAND, 6.0, 12 * LOD, order=36, wavefront_nm=OWN_NM)
     bare = dict(wavefront=None, diameter_arcsec=None, tilt=None)
     with pytest.raises(AssertionError, match=message):
         check(optics, **(bare if issubclass(wrong, Bare) else {}))

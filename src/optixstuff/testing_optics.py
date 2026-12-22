@@ -148,7 +148,8 @@ def check_optics(
         diameter_arcsec: Diameter of a star on the axis, small against lambda/D.
         wavefront: Wavefront with every mode of the optic. Three images are formed per
             column of its spread and all their combinations, so give one or two. The
-            spread is made small against a wave for the test.
+            spread is made small against a wave for the test. Test an optic whose own
+            coefficients are not zero, or one that replaces them passes.
         pose: Displacement of the detector, a good part of lambda/D.
         tilt: Name of a mode that is a pure tilt, and the shift (x, y) in arcsec of a
             source that acts like one nm of it.
@@ -166,7 +167,8 @@ def check_optics(
         ValueError: If the positions cannot tell a right optic from a wrong one.
     """
     offset, edge, beyond = map(_as_float64, (offset_arcsec, edge_arcsec, beyond_arcsec))
-    case = _Case(optics, grid, rule.nodes_nm, offset, wavefront, pose, rtol)
+    nodes = _as_float64(rule.nodes_nm)
+    case = _Case(optics, grid, nodes, offset, wavefront, pose, rtol)
     for name, at in (("the source", offset), ("the edge", edge)):
         image = case.image(at)
         _require(image.axes in ((), ("node",)), f"columns has the axes {image.axes}")
@@ -322,9 +324,7 @@ def _check_refusals(case, diameter, refused_nm) -> None:
         wrong.append(("a wavefront", dict(wavefront=Wavefront((stranger,), [1.0]))))
     else:
         more = Wavefront((*given.names, stranger), jnp.append(given.mean_nm, 1))
-        less = Wavefront(given.names[1:], given.mean_nm[1:])
         wrong.append(("a mode that it does not have", dict(wavefront=more)))
-        wrong.append(("a wavefront without all its modes", dict(wavefront=less)))
         if given.spread_nm is None:
             spread = jnp.ones((len(given.names), 1))
             wide = Wavefront(given.names, given.mean_nm, spread)
@@ -358,10 +358,24 @@ def _require_refusal(name, optics, method, *args) -> None:
 
 
 def _check_wavefront(case, tilt, average_rtol) -> None:
-    """A tilt is a change of pointing, and a spread is an average over its normals."""
+    """A wavefront adds, a tilt is a change of pointing, and a spread is an average."""
     given = case.wavefront
     if given is None:
         return
+    zero = Wavefront(given.names, jnp.zeros(len(given.names)))
+    _require_same(
+        case.image(case.offset, wavefront=zero),
+        case.image(case.offset, wavefront=None),
+        case.rtol,
+        "a wavefront of zeros does not leave the optic's own as it is",
+    )
+    some = Wavefront(given.names[1:], given.mean_nm[1:])
+    _require_same(
+        case.image(case.offset, wavefront=some),
+        case.image(case.offset, wavefront=zero + some),
+        case.rtol,
+        "a mode that is not named does not stay where it is",
+    )
     if tilt is not None:
         name, shift = tilt[0], _as_float64(tilt[1])
         still = jnp.zeros(len(given.names))
@@ -391,7 +405,12 @@ def _check_wavefront(case, tilt, average_rtol) -> None:
 
 
 def _check_star(case, diameter, average_rtol) -> None:
-    """A star is the average of points over its disk."""
+    """A star is the average of points over its disk, and zero is a size as well."""
+    sizes = jnp.array([0.0, 1e-6]) * diameter
+    none, tiny = (case.image(jnp.zeros(2), size) for size in sizes)
+    peak = np.max(np.abs(case.image(case.offset).data))
+    message = "a star of diameter zero is not the limit of a small one"
+    _require_close(none.data, tiny.data, case.rtol * peak, message)
     # Seven points that average polynomials up to degree five over a disk.
     turn = np.pi / 3 * np.arange(6)
     ring = np.sqrt(2 / 3) * diameter / 2 * np.stack([np.cos(turn), np.sin(turn)])

@@ -13,49 +13,52 @@ word for its consumer. The calculators that reduce rates to a number without
 the word (``snr`` and ``exposure_time`` here) take a keyword-only
 ``unverified`` policy, ``"reject"`` by default, and read it through
 :func:`status_ok`.
+
+The bits are those of ``hwoutils.status``, the register of all libraries. Two of them
+need more words. ``NONFINITE`` is set instead of ``OUT_OF_LINEAR_RANGE`` when the
+input or the result of a linear-range check is not finite: such a trial is broken,
+not merely far from the expansion point, so relinearizing cannot recover it.
+``NO_LINEAR_BOUND`` is set by a response with no remainder record, a record that is
+neither exact nor bounded, or a linearization without a record. A smaller step or a
+rebuild can cure ``OUT_OF_LINEAR_RANGE``, where a bound exists and the displacement
+exceeds it. Nothing cures ``NO_LINEAR_BOUND``.
 """
 
 from typing import Literal
 
 import jax.numpy as jnp
-import numpy as np
+from hwoutils.status import (
+    HEAD_ACCURACY,
+    INFEASIBLE_RATE,
+    NO_LINEAR_BOUND,
+    NONFINITE,
+    OUT_OF_CALIBRATION_DOMAIN,
+    OUT_OF_LINEAR_RANGE,
+    status_names,
+)
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
-INFEASIBLE_RATE = 1 << 0
-HEAD_ACCURACY = 1 << 1
-OUT_OF_CALIBRATION_DOMAIN = 1 << 2
-OUT_OF_LINEAR_RANGE = 1 << 3
-NONFINITE = 1 << 4
-"""A NaN or infinite value reached the trial.
-
-It is set instead of ``OUT_OF_LINEAR_RANGE`` when the input or the result of a
-linear-range check is not finite: such a trial is broken, not merely far from
-the expansion point, so relinearizing cannot recover it.
-"""
-NO_LINEAR_BOUND = 1 << 5
-"""A linear model with no remainder bound was used.
-
-Set by a response with no remainder record, a record that is neither exact
-nor bounded, or a linearization without a record. ``OUT_OF_LINEAR_RANGE``
-means a bound exists and the displacement exceeds it, which a smaller step or
-a rebuild can cure; no step and no rebuild cures this bit.
-"""
+__all__ = [
+    "HEAD_ACCURACY",
+    "INFEASIBLE_RATE",
+    "LINEAR_BITS",
+    "NONFINITE",
+    "NO_LINEAR_BOUND",
+    "OUT_OF_CALIBRATION_DOMAIN",
+    "OUT_OF_LINEAR_RANGE",
+    "UNVERIFIED_BITS",
+    "apply_status",
+    "merge_status",
+    "status_names",
+    "status_ok",
+]
 
 UNVERIFIED_BITS = OUT_OF_CALIBRATION_DOMAIN | OUT_OF_LINEAR_RANGE | NO_LINEAR_BOUND
 """Bits of a finite model number whose accuracy is not certified."""
 
 LINEAR_BITS = OUT_OF_LINEAR_RANGE | NO_LINEAR_BOUND
 """Bits that an exact check of the forward model can replace."""
-
-_NAMES = (
-    ("INFEASIBLE_RATE", INFEASIBLE_RATE),
-    ("HEAD_ACCURACY", HEAD_ACCURACY),
-    ("OUT_OF_CALIBRATION_DOMAIN", OUT_OF_CALIBRATION_DOMAIN),
-    ("OUT_OF_LINEAR_RANGE", OUT_OF_LINEAR_RANGE),
-    ("NONFINITE", NONFINITE),
-    ("NO_LINEAR_BOUND", NO_LINEAR_BOUND),
-)
 
 
 def merge_status(*words: ArrayLike | None) -> Array:
@@ -114,25 +117,3 @@ def status_ok(
     if isinstance(unverified, str) and unverified == "allow":
         return (word & ~UNVERIFIED_BITS) == 0
     raise ValueError(f'unverified must be "reject" or "allow", got {unverified!r}')
-
-
-def status_names(status: int) -> tuple[str, ...]:
-    """Name the bits set in one concrete word, on the host.
-
-    Args:
-        status: One int32 word, a Python integer or a concrete scalar array.
-
-    Returns:
-        The names of the set bits in bit order, with ``"bit <n>"`` for a bit
-        this module does not name.
-
-    Raises:
-        ValueError: If ``status`` is not a scalar.
-    """
-    if np.ndim(status):
-        raise ValueError("status_names reads one scalar word")
-    word = int(np.asarray(status))
-    names = dict((value, name) for name, value in _NAMES)
-    return tuple(
-        names.get(1 << bit, f"bit {bit}") for bit in range(32) if word & (1 << bit)
-    )
