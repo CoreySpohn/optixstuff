@@ -1499,7 +1499,7 @@ class AbstractGaussianDetector(AbstractFrameDetector):
             rate_status, _rate_status(bad), observation.valid, rates.status
         )
         safe_variance = jnp.where(use, variance, 1.0)
-        inverse_sigma = jnp.where(use, jax.lax.rsqrt(safe_variance), 0.0)
+        inverse_sigma = jnp.where(use, 1 / jnp.sqrt(safe_variance), 0.0)
         if coupled:
             variance_weight = None
             if observation.variance_source == "model":
