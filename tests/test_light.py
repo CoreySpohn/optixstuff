@@ -8,6 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.precision import PrecisionError
 from hwoutils.testing import ulps
 from jax.test_util import check_grads
 
@@ -53,8 +54,9 @@ def test_an_image_must_say_what_is_known():
 @pytest.mark.parametrize(
     ("change", "message"),
     [
+        (dict(axes=("source", "nodes")), "not names of axes"),
         (dict(axes=("node",)), "one name per axis"),
-        (dict(axes=("node", "node")), "one name per axis|repeat"),
+        (dict(axes=("node", "node")), "repeat"),
         (dict(axes=("source", "node"), data=np.ones((2, 5, 4))), "grid's shape"),
         (dict(measure="integral"), "measure"),
         (dict(cutoff=1.0), "only a density"),
@@ -183,9 +185,9 @@ def test_names_stay_true_under_vmap():
     np.testing.assert_array_equal(shifted.status, words | words[0, 0])
 
     # The caller names the mapped axes, and drops a name before mapping over it.
-    named = replace(twice, axes=("exposure", "planet", "node"))
+    named = replace(twice, axes=("exposure", "source", "node"))
     _same(
-        named.weigh("planet", weights[:3]).data,
+        named.weigh("source", weights[:3]).data,
         np.einsum("epnij,p->enij", data, [1, 2, 3]),
     )
 
@@ -215,6 +217,8 @@ def test_sums_refuse_what_would_make_the_image_false():
     for wrong in (np.ones(1), np.ones(4)):
         with pytest.raises(ValueError, match="weights for 3"):
             image.weigh("node", wrong)
+    with pytest.raises(ValueError, match="not names of axes"):
+        image.weigh("nodes", np.ones(3))
     with pytest.raises(ValueError, match="one axis"):
         image.weigh("node", 2.0)
 
@@ -293,60 +297,80 @@ def test_an_image_can_be_a_carry_and_is_differentiated_through():
 
 
 @vv.case("spectral-quadrature", "code-verification")
-@pytest.mark.parametrize("n", [1, 2, 3])
-def test_coarse_is_exact_for_a_polynomial_on_each_piece(n):
-    """Closed-form integrals of an integrand that jumps at the breaks.
+@pytest.mark.parametrize("breaks", [(), (512.0, 530.0)])
+def test_coarse_keeps_the_sums_of_its_rule(breaks):
+    """Sums of Legendre polynomials over the whole band, for every size of the rule.
 
-    A polynomial of degree 2n - 1 with its own coefficients on each piece is
-    integrated to roundoff, and one of degree 2n is not. Fails if a break is
-    lost, a piece gets a wrong width, or the claimed degree is too high.
+    Up to degree 2n - 1 they equal those of the full rule to roundoff, and the
+    next one does not. Fails if the claimed degree is too high, a node leaves
+    the band, or a size up to the full one is refused.
     """
-    breaks = (512.0, 530.0)
-    fine = BandRule.from_band(BAND, order=4, breaks_nm=breaks)
-    rule = fine.coarse(n)
-    assert (fine.nodes_nm.size, rule.nodes_nm.size) == (12, 3 * n)
-    edges = np.array([BAND.low_nm, *breaks, BAND.high_nm])
-    scales = np.array([1.0, -3.0, 0.5])
-    inside = np.searchsorted(edges, rule.nodes_nm) - 1
+    rule = BandRule.from_band(BAND, order=4, breaks_nm=breaks)
+    size, roundoff = rule.nodes_nm.size, ulps(64, BAND.width_nm)
 
-    def errors(degree):
-        # Each piece has its own power of the distance from its lower edge.
-        reach = (np.asarray(rule.nodes_nm) - edges[inside]) / np.diff(edges)[inside]
-        terms = np.asarray(rule.weights_nm) * scales[inside] * reach**degree
-        exact = np.sum(scales * np.diff(edges)) / (degree + 1)
-        return abs(terms.sum() - exact), np.abs(terms).sum()
+    def sums(rule, degree):
+        scaled = (np.asarray(rule.nodes_nm) - 530.0) / 30.0
+        return np.asarray(rule.weights_nm) @ np.polynomial.legendre.legvander(
+            scaled, degree
+        )
 
-    for degree in range(2 * n):
-        error, size = errors(degree)
-        assert error <= ulps(64, size)
-    error, size = errors(2 * n)
-    assert error > 1e-4 * size
+    for n in range(1, size + 1):
+        coarse = rule.coarse(n)
+        assert coarse.nodes_nm.size == n
+        kept, own = sums(rule, 2 * n), sums(coarse, 2 * n)
+        np.testing.assert_allclose(own[:-1], kept[:-1], rtol=0, atol=roundoff)
+        if n < size:
+            assert abs(own[-1] - kept[-1]) > 1e6 * roundoff
+    _same(coarse.nodes_nm, rule.nodes_nm, 64)
+    _same(coarse.weights_nm, rule.weights_nm, 64)
+
+
+@vv.case("spectral-quadrature", "code-verification")
+def test_coarse_misses_an_integrand_that_jumps():
+    """The error of a coarse rule on a step at each break, against closed forms.
+
+    The full rule is exact. The coarse error is far above roundoff, and it is
+    bounded: a Gauss rule misplaces at most the weight of one node at a jump
+    (the Chebyshev-Markov-Stieltjes inequality). Fails if the full rule loses its
+    breaks, or a coarse rule passes for an exact one.
+    """
+    rule = BandRule.from_band(BAND, order=4, breaks_nm=(512.0, 530.0))
+    exact = 1.0 * 12 - 3.0 * 18 + 0.5 * 30
+
+    def integral(rule):
+        nodes, weights = np.asarray(rule.nodes_nm), np.asarray(rule.weights_nm)
+        steps = np.array([1.0, -3.0, 0.5])[np.searchsorted([512.0, 530.0], nodes)]
+        return steps @ weights, weights.max()
+
+    assert abs(integral(rule)[0] - exact) <= ulps(64, 81.0)
+    for n in (2, 4, 7):
+        value, widest = integral(rule.coarse(n))
+        assert 0.1 < abs(value - exact) < (4.0 + 3.5) * widest
 
 
 def test_coarse_runs_inside_a_compiled_function():
     """Fails if a traced rule cannot give its coarse one, or gives another."""
     rule = BandRule.from_band(BAND, order=4, breaks_nm=(512.0,), field_lod=20.0)
-    assert rule.nodes_nm.size > 8
-    nodes, weights = jax.jit(
-        lambda rule: (rule.coarse(2).nodes_nm, rule.coarse(2).weights_nm)
-    )(rule)
-    plain = rule.coarse(2)
-    np.testing.assert_array_equal(nodes, plain.nodes_nm)
-    np.testing.assert_array_equal(weights, plain.weights_nm)
-    assert plain.edges_nm == rule.edges_nm == (500.0, 512.0, 560.0)
+    compiled = eqx.filter_jit(lambda rule: rule.coarse(3))(rule)
+    plain = rule.coarse(3)
+    _same(compiled.nodes_nm, plain.nodes_nm, 16)
+    _same(compiled.weights_nm, plain.weights_nm, 16)
+    assert compiled.band == BAND
 
 
 def test_a_rule_integrates_over_its_own_band_only():
     """Fails if a throughput hides in the weights, or coarse adds nodes."""
     rule = BandRule.from_band(BAND, order=2, breaks_nm=(512.0,))
-    with pytest.raises(ValueError, match="more than the 4 nodes"):
-        rule.coarse(3)
+    for n in (0, 5):
+        with pytest.raises(ValueError, match="from 1 to 4"):
+            rule.coarse(n)
     with pytest.raises(ValueError, match="throughput"):
-        BandRule(rule.nodes_nm, 0.4 * rule.weights_nm, rule.edges_nm)
-    with pytest.raises(ValueError, match="inside the band"):
-        BandRule(rule.nodes_nm + 60.0, rule.weights_nm, rule.edges_nm)
+        BandRule(rule.nodes_nm, 0.4 * rule.weights_nm, BAND)
+    for nodes in (rule.nodes_nm + 60.0, rule.nodes_nm[::-1]):
+        with pytest.raises(ValueError, match="inside the band"):
+            BandRule(nodes, rule.weights_nm, BAND)
     with pytest.raises(ValueError, match="shape"):
-        BandRule(rule.nodes_nm, 60.0, rule.edges_nm)
+        BandRule(rule.nodes_nm, 60.0, BAND)
 
 
 @vv.case("image-registration", "code-verification")
@@ -417,3 +441,17 @@ def test_a_pose_moves_the_image_towards_its_shift():
     _same(jnp.stack([x, y]), np.array([0.3, -0.1]))
     with pytest.raises(ValueError, match="shape"):
         Pose([0.2])
+
+
+def test_the_records_refuse_a_process_without_64_bits():
+    """Fails if a record is built in 32 bits where 64-bit values do not exist."""
+    builders = (
+        lambda: Image(np.ones(GRID.shape), 0, GRID, (), "total"),
+        lambda: BandRule([530.0], [60.0], BAND),
+        lambda: Wavefront(("tilt",), [1.0]),
+        lambda: Pose([0.0, 0.0]),
+    )
+    for build in builders:
+        build()
+        with jax.enable_x64(False), pytest.raises(PrecisionError, match="float64"):
+            build()

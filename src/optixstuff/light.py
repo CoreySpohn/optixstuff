@@ -29,17 +29,10 @@ from hwoutils.precision import float_dtype, require_float64
 from jaxtyping import Array, ArrayLike
 
 from optixstuff.grids import PixelGrid
-from optixstuff.spectral import (
-    Band,
-    ProductEdges,
-    Quadrature,
-    SpectralBreaks,
-    _check_spectral_values,
-    gauss_legendre_cells,
-    within_band,
-)
+from optixstuff.spectral import Band, Quadrature, SpectralBreaks, within_band
 
 __all__ = [
+    "AXES",
     "LEFT_OUT_BITS",
     "PIXEL_UNKNOWN",
     "SOURCE_LEFT_OUT",
@@ -51,6 +44,9 @@ __all__ = [
     "is_left_out",
     "is_unknown",
 ]
+
+AXES = ("component", "source", "node", "exposure", "mode")
+"""The names an axis of an image can have."""
 
 # Bits 0 to 5 have names in optixstuff.status, so the reasons here start above them.
 SOURCE_UNKNOWN = 1 << 8
@@ -87,6 +83,13 @@ def is_left_out(status: ArrayLike) -> Array:
     return (jnp.asarray(status) & LEFT_OUT_BITS) != 0
 
 
+def _check_axes(names) -> None:
+    """Refuse a name outside AXES: a misspelled one would pass as an absent axis."""
+    unlisted = [name for name in names if name not in AXES]
+    if unlisted:
+        raise ValueError(f"{unlisted} are not names of axes; use one of {AXES}")
+
+
 def _as_float64(value) -> Array:
     """Store a real value in 64 bits, widening a narrower one."""
     require_float64("sampled light")
@@ -101,7 +104,7 @@ class Image(eqx.Module):
     the same along it. The constructor wants a name for every axis it is
     given. ``jax.vmap`` then adds its axis on the left, without a name, and the
     names that were there stay true. To name the mapped axis, use
-    ``dataclasses.replace(image, axes=("planet", *image.axes))``. To map over
+    ``dataclasses.replace(image, axes=("source", *image.axes))``. To map over
     an axis that has a name, drop the name first thing inside the mapped
     function.
 
@@ -109,7 +112,7 @@ class Image(eqx.Module):
         data: Values, shape (..., ny, nx), 64-bit.
         status: Status words, int32, with the shape of ``data``.
         grid: Pixel grid of the last two axes.
-        axes: Names of the axes just left of (y, x).
+        axes: Names of the axes just left of (y, x), each one of ``AXES``.
         measure: ``"total"`` for the light in each cell, or ``"density"`` for
             light per squared grid unit, sampled at the cell centers.
         cutoff: Highest spatial frequency of a density along either grid axis,
@@ -160,6 +163,7 @@ class Image(eqx.Module):
                 f"{self.data.ndim - 2} axes left of (y, x) have the names "
                 f"{self.axes}: give one name per axis"
             )
+        _check_axes(self.axes)
         if len(set(self.axes)) != len(self.axes):
             raise ValueError(f"the axis names {self.axes} repeat")
         if holds_tracer(self.grid.basis):
@@ -178,17 +182,17 @@ class Image(eqx.Module):
         """Sum along a named axis with weights, and combine the status along it.
 
         An axis that is absent means "the same along it", so the image is then
-        multiplied by the sum of the weights. A misspelled name looks the same
-        as an absent axis. An entry combines its status whatever its weight,
-        zero included.
+        multiplied by the sum of the weights. An entry combines its status
+        whatever its weight, zero included.
 
         Args:
-            axis: Name of the axis to sum over.
+            axis: Name of the axis to sum over, one of ``AXES``.
             weights: One real weight per entry of the axis.
 
         Returns:
             The image without that axis, with the same measure and cutoff.
         """
+        _check_axes((axis,))
         weights = jnp.asarray(weights)
         if weights.ndim != 1:
             raise ValueError("weights must have one axis; map over more with vmap")
@@ -243,35 +247,31 @@ class BandRule(eqx.Module):
     detector response are factors of the integrand, evaluated at the nodes.
 
     Attributes:
-        nodes_nm: Wavelength nodes in nm, shape (Q,).
+        nodes_nm: Increasing wavelength nodes in nm, shape (Q,).
         weights_nm: Integration weights in nm, shape (Q,). They sum to the
             width of the band.
-        edges_nm: The band's lower edge, its breaks and its upper edge, in nm.
-            A break is a wavelength where an integrand may have a kink or a jump.
+        band: The band.
     """
 
     nodes_nm: Array = eqx.field(converter=_as_float64)
     weights_nm: Array = eqx.field(converter=_as_float64)
-    edges_nm: tuple[float, ...] = eqx.field(
-        static=True, converter=lambda edges: tuple(ProductEdges(edges).values.tolist())
-    )
+    band: Band = eqx.field(static=True)
 
     def __check_init__(self):
         """Refuse a rule that does not integrate over its own band."""
         if self.nodes_nm.ndim != 1 or self.nodes_nm.shape != self.weights_nm.shape:
             raise ValueError("nodes_nm and weights_nm must both have shape (Q,)")
-        band = Band(self.edges_nm[0], self.edges_nm[-1])
-        _check_spectral_values((band,), self.nodes_nm[None], self.weights_nm[None])
-        if is_concrete(self.nodes_nm, self.weights_nm):
-            nodes = np.asarray(self.nodes_nm)
-            if not np.all(within_band(nodes, band.low_nm, band.high_nm)):
-                raise ValueError("every node must lie inside the band")
-            total = float(np.asarray(self.weights_nm).sum())
-            if not same(total, band.width_nm):
-                raise ValueError(
-                    f"the weights sum to {total} nm and the band is "
-                    f"{band.width_nm} nm wide; a throughput does not belong in them"
-                )
+        if not is_concrete(self.nodes_nm, self.weights_nm):
+            return
+        nodes, weights = np.asarray(self.nodes_nm), np.asarray(self.weights_nm)
+        inside = within_band(nodes, self.band.low_nm, self.band.high_nm)
+        if not (np.all(inside) and np.all(np.diff(nodes) > 0)):
+            raise ValueError("the nodes must increase and lie inside the band")
+        if not (np.all(weights >= 0) and same(weights.sum(), self.band.width_nm)):
+            raise ValueError(
+                f"the weights must be nonnegative and sum to {self.band.width_nm} "
+                "nm, the width of the band; a throughput does not belong in them"
+            )
 
     @classmethod
     def from_band(
@@ -301,31 +301,37 @@ class BandRule(eqx.Module):
         rule = Quadrature.build(
             (band,), *models, order=order, breaks_nm=breaks_nm, field_lod=field_lod
         )
-        edges = (band.low_nm, *(high for _, high, _ in rule.pieces[0]))
-        return cls(rule.nodes_nm[0], rule.weights_nm[0], edges)
+        return cls(rule.nodes_nm[0], rule.weights_nm[0], band)
 
     def coarse(self, n: int) -> "BandRule":
-        """Return a rule with ``n`` nodes on each piece of the same band.
+        """Return the Gauss rule with ``n`` nodes of this rule's own sums.
 
-        It keeps the breaks. On each piece it integrates a polynomial of degree
-        ``2 * n - 1`` in wavelength exactly, so the width of every piece is
-        exact for any ``n``. Nothing else is kept: not the nodes, and not the
-        ones that were added to follow the diffraction rings. A band with P
-        pieces cannot have fewer than P nodes.
+        For a polynomial in wavelength of degree up to ``2 * n - 1`` over the
+        whole band it gives the sum that this rule gives. It is not exact for an
+        integrand with a kink or a jump, even where this rule has a break. Its
+        nodes are generally not among the nodes of this rule.
+
+        It is meant for a preconditioner, which only has to be close. Never
+        report a number computed with it.
 
         Args:
-            n: Nodes per piece.
+            n: Number of nodes, from 1 to the size of this rule.
 
         Returns:
-            The coarser rule. It can be built inside a compiled function.
+            The coarse rule. It can be built inside a compiled function.
         """
-        nodes, weights = gauss_legendre_cells(self.edges_nm, n)
-        if nodes.size > self.nodes_nm.size:
-            raise ValueError(
-                f"{n} nodes on each of {len(self.edges_nm) - 1} pieces are more "
-                f"than the {self.nodes_nm.size} nodes of this rule"
-            )
-        return BandRule(nodes, weights, self.edges_nm)
+        if not 1 <= n <= self.nodes_nm.size:
+            raise ValueError(f"n must be from 1 to {self.nodes_nm.size}, got {n}")
+        # Multiplication by wavelength, restricted to the polynomials of degree below
+        # n, has the Gauss nodes as eigenvalues (Golub and Welsch 1969).
+        center, half = self.band.center_nm, self.band.width_nm / 2
+        scaled = jnp.clip((self.nodes_nm - center) / half, -1, 1)
+        chebyshev = jnp.cos(jnp.arccos(scaled)[:, None] * jnp.arange(n))
+        root = jnp.sqrt(self.weights_nm)
+        basis, _ = jnp.linalg.qr(root[:, None] * chebyshev)
+        nodes, vectors = jnp.linalg.eigh(basis.T @ (scaled[:, None] * basis))
+        weights = (root @ basis @ vectors) ** 2
+        return BandRule(center + half * nodes, weights, self.band)
 
 
 class Wavefront(eqx.Module):
