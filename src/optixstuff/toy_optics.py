@@ -17,7 +17,7 @@ from hwoutils.conversions import arcsec_to_lambda_d, lambda_d_to_arcsec
 from hwoutils.leaves import is_concrete
 from jaxtyping import Array
 
-from optixstuff.camera import AbstractCamera, mark_spots
+from optixstuff.camera import AbstractCamera, mark_spots, require_on_detector
 from optixstuff.grids import PixelGrid
 from optixstuff.light import PIXEL_UNKNOWN, Image, Wavefront, _as_float64
 from optixstuff.optics import AbstractOptics, Support
@@ -288,6 +288,14 @@ class ToySpectrograph(AbstractCamera):
     def largest_gap_nm(self, nm) -> Array:
         """Return the way of a spot by its own standard deviation."""
         return self._width(nm) * nm / jnp.abs(self.dispersion_arcsec)
+
+    def check_detector(self, grid) -> None:
+        """Refuse a detector that does not hold the spots. Its pixels have any size."""
+        ends = np.log(np.array([self.band.low_nm, self.band.high_nm]))
+        moves = self.dispersion_arcsec * (ends - np.log(self.band.center_nm))
+        x, y = (self.magnification * at.ravel() for at in self.cells().coordinates())
+        x, y = jnp.broadcast_arrays(x + moves[:, None], y)
+        require_on_detector(x, y, 5 * self._width(self.band.high_nm), grid)
 
     def disperse(self, light, nm, grid) -> Image:
         """Return the spots of one wavelength."""

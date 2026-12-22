@@ -27,21 +27,21 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.numerics import same
-from hwoutils.status import LEFT_OUT_BITS
 from jaxtyping import Array, ArrayLike
 
 from optixstuff.grids import PixelGrid
 from optixstuff.light import BandRule, Image, _as_float64
 from optixstuff.spectral import Band, SpectralBreaks
 
-__all__ = ["AbstractCamera", "mark_spots"]
+__all__ = ["AbstractCamera", "mark_spots", "require_on_detector"]
 
 
 class AbstractCamera(eqx.Module):
     """One linear map at each wavelength from a focal plane to a detector.
 
-    An implementation writes ``cells``, ``largest_gap_nm`` and ``disperse``.
-    ``optixstuff.testing_camera.check_camera`` compares them with this contract.
+    An implementation writes ``cells``, ``largest_gap_nm``, ``check_detector`` and
+    ``disperse``. ``optixstuff.testing_camera.check_camera`` compares them with this
+    contract.
     """
 
     @abstractmethod
@@ -64,6 +64,22 @@ class AbstractCamera(eqx.Module):
 
         Returns:
             The gap in nm at each of them.
+        """
+
+    @abstractmethod
+    def check_detector(self, grid: PixelGrid) -> None:
+        """Refuse a detector that does not fit, because a frame would not show it.
+
+        Pixels of another size than the camera was designed for stretch every spectrum,
+        and light beside the detector is lost without a mark. An observatory calls this
+        for each of its cameras.
+
+        Args:
+            grid: All pixels of the detector in arcsec, and not the part that is read.
+
+        Raises:
+            ValueError: If the pixels have another size, or if a spectrum of the band
+                ends beyond them. The message says by how much.
         """
 
     @abstractmethod
@@ -123,8 +139,7 @@ class AbstractCamera(eqx.Module):
         """
         excess = self._excess(rule)
         if excess.max() > 1:
-            at = int(np.argmax(excess))
-            stops = [rule.band.low_nm, *rule.nodes_nm, rule.band.high_nm]
+            at, stops = int(np.argmax(excess)), _stops(rule)
             raise ValueError(
                 f"the rule has no node between {stops[at]:.6g} and {stops[at + 1]:.6g} "
                 f"nm, {excess[at]:.3g} times the gap that this camera allows, and the "
@@ -134,10 +149,15 @@ class AbstractCamera(eqx.Module):
 
     def _excess(self, rule) -> np.ndarray:
         """Return each gap of a rule, the edges included, over the largest allowed."""
-        stops = np.array([rule.band.low_nm, *rule.nodes_nm, rule.band.high_nm])
+        stops = _stops(rule)
         with jax.ensure_compile_time_eval():
-            allowed = self.largest_gap_nm((stops[1:] + stops[:-1]) / 2)
-        return np.diff(stops) / np.asarray(allowed)
+            allowed = np.asarray(self.largest_gap_nm((stops[1:] + stops[:-1]) / 2))
+        if not np.all(np.isfinite(allowed) & (allowed > 0)):
+            raise ValueError(
+                "this camera allows no positive and finite gap between nodes: its "
+                "dispersion has to be finite and must not stop within the band"
+            )
+        return np.diff(stops) / allowed
 
     def _accept(self, light: Image, nm, grid: PixelGrid, band: Band, cycles: float):
         """Return the finite light and the wavelength, or refuse what does not fit.
@@ -164,6 +184,40 @@ class AbstractCamera(eqx.Module):
         return jnp.where(jnp.isfinite(light.data), light.data, 0.0), nm
 
 
+def _stops(rule) -> np.ndarray:
+    """Return the nodes of a rule with the edges of its band."""
+    return np.array([rule.band.low_nm, *rule.nodes_nm, rule.band.high_nm])
+
+
+def require_on_detector(
+    x_arcsec: ArrayLike, y_arcsec: ArrayLike, reach_arcsec: float, grid: PixelGrid
+) -> None:
+    """Refuse a detector that does not hold every spot in full.
+
+    Args:
+        x_arcsec: Places of the spots of each entrance along x, shape (..., S).
+        y_arcsec: Places along y, same shape.
+        reach_arcsec: Half the width of a spot.
+        grid: All pixels of the detector.
+    """
+    (ny, nx), reach = grid.shape, reach_arcsec / grid.step
+    x, y = map(np.asarray, grid.unit_to_pixel(x_arcsec, y_arcsec))
+    beyond = [
+        reach - 0.5 - x,
+        x + reach + 0.5 - nx,
+        reach - 0.5 - y,
+        y + reach + 0.5 - ny,
+    ]
+    beyond = np.max(beyond, axis=0).reshape(-1, x.shape[-1]).max(axis=0)
+    if np.any(beyond > 0):
+        raise ValueError(
+            f"the spectra of {np.sum(beyond > 0)} of {beyond.size} entrances end "
+            f"beyond the detector, by up to {beyond.max():.3g} pixels, and that light "
+            "would be lost without a mark: take a larger detector or fewer entrances, "
+            "or move the spectra"
+        )
+
+
 def mark_spots(
     words: ArrayLike,
     x_arcsec: ArrayLike,
@@ -174,8 +228,8 @@ def mark_spots(
     """Return the marks of a detector on which marked spots fall.
 
     Every sample within ``reach_arcsec`` of a spot along both axes gets its word, and so
-    do some up to four thirds of that away. Where two spots are closer than a third of
-    the reach, one word that stops a read and one that only reports survive.
+    do some that are up to four thirds of that and four samples away. A sample gets the
+    bits of all spots that reach it.
 
     Args:
         words: Status words of the spots, shape (..., S).
@@ -192,25 +246,28 @@ def mark_spots(
     x, y = grid.unit_to_pixel(jnp.asarray(x_arcsec), jnp.asarray(y_arcsec))
     # The marks spread on blocks of samples, which is a tenth of the work.
     reach = ceil(reach_arcsec / grid.step)
-    block = max(1, reach // 3)
-    half = ceil((reach + 1) / block)
+    block = ceil(reach / 3)
+    half = ceil(reach / block)
     wide = tuple(ceil(size / block) + 2 * half for size in (ny, nx))
     row, column = (
         jnp.round(at).astype(jnp.int32) // block + half
         for at in jnp.broadcast_arrays(y, x)
     )
+    inside = (row >= 0) & (row < wide[0]) & (column >= 0) & (column < wide[1])
 
-    def place(some):
-        # Unsigned, or the highest bit would lose against no mark at all.
-        empty = jnp.zeros((*lead, *wide), jnp.uint32)
-        at = empty.at[..., row, column]
-        spots = some.astype(jnp.uint32)
-        return at.max(spots, mode="drop", wrap_negative_indices=False)
+    def add(state):
+        # The largest word of each block, and then the bits that it lacks.
+        marks, left = state
+        largest = jnp.zeros_like(marks).at[..., row, column].max(left)
+        marks = marks | largest
+        return marks, left & ~marks[..., row, column]
 
-    marks = place(words & ~LEFT_OUT_BITS) | place(words & LEFT_OUT_BITS)
-    marks = marks.astype(jnp.int32)
+    # Unsigned, or the highest bit would lose against no mark at all.
+    left = jnp.where(inside, words, 0).astype(jnp.uint32)
+    marks = jnp.zeros((*lead, *wide), jnp.uint32)
+    marks, _ = jax.lax.while_loop(lambda s: jnp.any(s[1] != 0), add, (marks, left))
+    marks, ones = marks.astype(jnp.int32), (1,) * len(lead)
     for window in ((2 * half + 1, 1), (1, 2 * half + 1)):
-        ones = (1,) * len(lead)
         marks = jax.lax.reduce_window(
             marks,
             jnp.int32(0),

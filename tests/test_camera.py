@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.status import PIXEL_UNKNOWN, SOURCE_LEFT_OUT
+from hwoutils.status import BLUR_LEFT_OUT, PIXEL_UNKNOWN, SOURCE_LEFT_OUT
 
 from optixstuff.camera import mark_spots
 from optixstuff.grids import PixelGrid
@@ -27,6 +27,7 @@ SOURCE = np.array([0.012, -0.007])
 def check(camera, **changes):
     """Run the shared test with the numbers of the toy, less what ``changes`` say."""
     given = dict(
+        detector=PixelGrid.regular((200, 240), 0.0022, "arcsec"),
         source_arcsec=SOURCE,
         width_arcsec=0.018,
         trace=lambda nm: 1.7 * SOURCE + [0.5 * np.log(nm / BAND.center_nm), 0],
@@ -96,6 +97,13 @@ class Stuck(ToySpectrograph):
         return super().disperse(light, jax.lax.stop_gradient(nm), grid)
 
 
+class Blind(ToySpectrograph):
+    """Takes any detector."""
+
+    def check_detector(self, grid):
+        """Look at nothing."""
+
+
 @vv.case("camera-contract", "code-verification")
 @pytest.mark.parametrize(
     ("kind", "words"),
@@ -106,10 +114,11 @@ class Stuck(ToySpectrograph):
         (Unmarked, "no mark|has no mark"),
         (Careless, "beads"),
         (Stuck, "slope in the wavelength"),
+        (Blind, "beside the light"),
     ],
 )
 def test_a_wrong_camera_does_not_pass(kind, words):
-    """Fails if the shared test accepts one of six wrong cameras."""
+    """Fails if the shared test accepts one of seven wrong cameras."""
     wrong = kind(*(getattr(TOY, name) for name in TOY.__dataclass_fields__))
     with pytest.raises(AssertionError, match=words):
         check(wrong)
@@ -131,19 +140,45 @@ def test_a_rule_with_gaps_is_refused_with_its_place():
         TOY.check_rule(edge)
 
 
+def test_a_dispersion_that_stops_or_is_not_a_number_is_refused():
+    """Fails if one node passes for a camera without a gap, or if a rule never ends."""
+    for wrong in (0.0, np.nan):
+        still = eqx.tree_at(lambda c: c.dispersion_arcsec, TOY, jnp.array(wrong))
+        with pytest.raises(ValueError, match="must not stop"):
+            still.check_rule(BandRule.from_band(BAND, order=1))
+        with pytest.raises(ValueError, match="must not stop"):
+            still.rule(BAND)
+
+
+def test_a_detector_that_cuts_spectra_is_refused():
+    """Fails if a spot that is cut by an edge passes, or if the count is wrong.
+
+    The spots of the outer lenslets reach to -0.257 arcsec in the blue and to 0.254 in
+    the red. A detector with 50 columns of 0.01 arcsec ends at 0.25 on both sides.
+    """
+    TOY.check_detector(PixelGrid.regular((44, 52), 0.01, "arcsec"))
+    with pytest.raises(ValueError, match=r"of 48 of 576 entrances .* 0\.706 pixels"):
+        TOY.check_detector(PixelGrid.regular((44, 50), 0.01, "arcsec"))
+
+
 def test_marks_reach_the_samples_of_a_spot():
-    """Fails if a spot off the edge wraps around, or if two reasons hide each other."""
+    """Fails if a spot off the edge wraps around, or if one reason hides another.
+
+    Three spots with three reasons fall within one sample of each other.
+    """
     grid = PixelGrid.regular((40, 50), 0.1, "arcsec")
     x, y = grid.coordinates()
-    at = np.array([[-2.7, 0.3], [1.0, 1.0], [1.05, 1.0], [9.0, 0.0]])
-    words = jnp.array([[PIXEL_UNKNOWN] * 4, [0, SOURCE_LEFT_OUT, -(2**31), 0]])
-    marks = np.asarray(mark_spots(words, *at.T, 0.4, grid))
-    for spots, mark in zip(words, marks, strict=True):
-        due = np.zeros(grid.shape, dtype=np.int32)
-        near = np.zeros(grid.shape, dtype=bool)
-        for (cx, cy), word in zip(at, np.asarray(spots), strict=True):
-            away = np.maximum(abs(x - cx), abs(y - cy))
-            due[away <= 0.4 + 1e-9] |= word
-            near |= (away <= 0.4 * 4 / 3 + 0.2) & (word != 0)
-        assert np.all((mark & due) == due)
-        assert not np.any(mark[~near])
+    at = np.array([[-2.7, 0.3], [1.0, 1.0], [1.05, 1.0], [1.05, 1.05], [9.0, 0.0]])
+    three = SOURCE_LEFT_OUT, BLUR_LEFT_OUT, -(2**31)
+    words = jnp.array([[PIXEL_UNKNOWN] * 5, [0, *three, 0]])
+    for reach in (0.1, 0.4, 0.65, 1.0):
+        marks = np.asarray(mark_spots(words, *at.T, reach, grid))
+        for spots, mark in zip(words, marks, strict=True):
+            due = np.zeros(grid.shape, dtype=np.int32)
+            near = np.zeros(grid.shape, dtype=bool)
+            for (cx, cy), word in zip(at, np.asarray(spots), strict=True):
+                away = np.maximum(abs(x - cx), abs(y - cy))
+                due[away <= reach + 1e-9] |= word
+                near |= (away <= reach * 4 / 3 + 0.4) & (word != 0)
+            assert np.all((mark & due) == due)
+            assert not np.any(mark[~near])

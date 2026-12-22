@@ -41,6 +41,7 @@ def check_camera(
     grid: PixelGrid,
     band: Band,
     *,
+    detector: PixelGrid,
     source_arcsec: ArrayLike,
     width_arcsec: float,
     trace: Callable[[float], ArrayLike],
@@ -66,6 +67,7 @@ def check_camera(
         camera: The camera.
         grid: Samples on the detector in arcsec, fine enough for the spots.
         band: Wavelengths to try.
+        detector: Pixels of a detector that fits the camera.
         source_arcsec: Position (x, y) of the source on the focal plane.
         width_arcsec: Its standard deviation.
         trace: Where a wavelength in nm of this source falls on the detector, (x, y) in
@@ -89,7 +91,7 @@ def check_camera(
         np.asarray(at, float) for at in (source_arcsec, step_arcsec, moved_arcsec)
     )
     light = _blob(cells, source, width_arcsec)
-    tries = list(jnp.linspace(band.low_nm, band.high_nm, 3))
+    tries = jnp.linspace(band.low_nm, band.high_nm, 3)
     x, y = grid.regular_axes()
     aside = replace(
         grid,
@@ -125,6 +127,14 @@ def check_camera(
     _check_marks(camera, light, grid, source, tries[1])
     _check_slopes(camera, light, grid, tries[1], slope_rtol)
     _check_refusals(camera, light, grid, tries[1], refused_nm)
+    camera.check_detector(detector)
+    try:
+        camera.check_detector(
+            replace(detector, center_x=detector.center_x - max(detector.shape))
+        )
+    except ValueError:
+        return
+    raise AssertionError("check_detector must refuse a detector beside the light")
 
 
 def _check_sums(camera, light, grid, tries, rtol) -> None:
@@ -156,7 +166,7 @@ def _check_sums(camera, light, grid, tries, rtol) -> None:
         camera.disperse(light, nm, grid), one, rtol, "disperse changes when compiled"
     )
     weights = jnp.linspace(1.0, 2.0, len(tries))
-    images = jax.vmap(lambda nm: _disperse(camera, light, nm, grid))(jnp.array(tries))
+    images = jax.vmap(lambda nm: _disperse(camera, light, nm, grid))(tries)
     images = replace(images, axes=("node",))
     loop = sum(
         weight * _disperse(camera, light, nm, grid).data
@@ -188,9 +198,8 @@ def _check_rule(camera, light, grid, band, beads) -> None:
     """The rule of the camera gives a smooth spectrum, and a wide one is refused."""
     rule = camera.rule(band)
     camera.check_rule(rule)
-    fine = BandRule.from_band(
-        band, order=4, breaks_nm=np.linspace(band.low_nm, band.high_nm, 2**6)[1:-1]
-    )
+    edges = np.geomspace(band.low_nm, band.high_nm, rule.nodes_nm.size + 1)[1:-1]
+    fine = BandRule.from_band(band, order=4, breaks_nm=edges)
     frames = [_flat(camera, light, grid, each) for each in (rule, fine)]
     message = "a flat spectrum has beads on the rule that the camera asks for"
     _require_close(*frames, beads * np.max(frames[1]), message)
