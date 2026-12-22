@@ -17,6 +17,7 @@ PYPROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"
 FLOORS = {
     "hwoutils": Version("4.0.0"),
     "orbix": Version("7.0.0"),
+    "priorities": Version("0.3.0"),
 }
 
 

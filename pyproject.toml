@@ -26,6 +26,7 @@ dependencies = [
     "jaxlib>=0.12.1",
     "jaxtyping>=0.3.3",
     "orbix>=7.0.0",
+    "priorities>=0.3.0",
 ]
 
 [project.optional-dependencies]
