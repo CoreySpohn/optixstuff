@@ -576,7 +576,7 @@ class EMCCDDetector(AbstractFrameDetector):
             self.threshold_e,
         )
         input_key, gain_key, read_key = jax.random.split(key, 3)
-        electrons = jax.random.poisson(input_key, lam)
+        electrons = jax.random.poisson(input_key, lam, method="approximate")
         output = (
             jax.random.gamma(gain_key, jnp.maximum(electrons, 1), dtype=lam.dtype)
             * gain
