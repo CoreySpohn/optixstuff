@@ -72,7 +72,8 @@ class LinearRemainder(eqx.Module):
         bounded: Whether the field path has a declared norm bound.
         pure_phase: Whether the perturbation is purely imaginary.
         path_gain: Product of the subsequent field operator-norm bounds.
-        row_gain: Maximum grid-point row norm of the scaled, factored basis.
+        row_gain: Maximum row norm of the scaled, factored basis over the grid points
+            that can hold light.
         scale: Physical command scale for each of the m modes.
         wavelength_domain_nm: Lower and upper wavelengths in nm.
         center: Integer digest words identifying the expansion center.
