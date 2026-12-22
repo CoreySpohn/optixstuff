@@ -246,6 +246,22 @@ def test_pointing_float_leaves(precision):
     assert len(jax.tree.leaves(ox.Pointing(15))) == 1
 
 
+def test_a_roll_that_changes_is_read_at_an_instant():
+    """Fails if a turning telescope is read as one that holds still, or is wrapped."""
+    turning = ox.Pointing(350.0, (1.0, 2.0), roll_stop_deg=370.0)
+    half = turning.at(0.5)
+    assert half.roll_deg == 360.0 and half.roll_stop_deg is None
+    np.testing.assert_array_equal(half.offset_mas, turning.offset_mas)
+    still = ox.Pointing(15.0)
+    assert still.at(0.5) is still
+    with pytest.raises(ValueError, match="one instant"):
+        turning.detector_offsets_arcsec(0.1, 0.2, parity=-1)
+    with pytest.raises(ValueError, match="its pointing turns"):
+        ox.Exposure(
+            0.0, turning, epoch=Epoch(), instrument="a", bands=[ox.Band(500.0, 510.0)]
+        )
+
+
 def test_pointing_requires_two_offset_components():
     """Reject offsets that cannot represent one detector (x, y) pair."""
     with pytest.raises(ValueError, match="offset_mas must have shape"):

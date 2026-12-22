@@ -97,6 +97,9 @@ class FramePlan(_Plan):
     Each field is scalar or shape (W,), with one value per band on
     axis 0 of the rates. Use vmap for other batching.
 
+    ``frame_time_s`` is the time that collects light. Reads come on top of it,
+    unless they overlap the collection, and add no dark charge.
+
     Attributes:
         frame_time_s: Finite positive seconds per frame, scalar or shape (W,).
         n_frames: Integer or floating count or NaN, scalar or shape (W,).
@@ -312,14 +315,26 @@ class Pointing(eqx.Module):
     tip/tilt is a rigid image shift degenerate with the calibrated detector
     zero point, carried by `PixelGrid.center_x, center_y`.
 
+    A roll that changes during an exposure is commanded like the roll itself, so
+    it is a part of the pointing. It turns at a constant rate from ``roll_deg`` at
+    the start to ``roll_stop_deg`` at the stop. What reads a pointing at one instant
+    refuses such a one: take :meth:`at` first.
+
     Attributes:
         roll_deg: Position angle of detector +y in degrees, a traced float leaf.
+            For a roll that changes, the one at the start.
         offset_mas: Detector (x, y) offset as a traced float leaf of shape
             (2,), or a structural None for on-axis pointing.
+        roll_stop_deg: Roll at the stop, or a structural None for a roll that holds
+            still. It is not wrapped: from 350 to 370 the telescope turns by 20.
     """
 
     roll_deg: jax.Array = eqx.field(converter=as_float_leaf)
     offset_mas: jax.Array | None = eqx.field(
+        default=None,
+        converter=optional(as_float_leaf),
+    )
+    roll_stop_deg: jax.Array | None = eqx.field(
         default=None,
         converter=optional(as_float_leaf),
     )
@@ -328,6 +343,20 @@ class Pointing(eqx.Module):
         """Require a single detector offset pair."""
         if self.offset_mas is not None and self.offset_mas.shape != (2,):
             raise ValueError("offset_mas must have shape (2,)")
+
+    def at(self, fraction) -> "Pointing":
+        """Return the pointing at one instant of the exposure.
+
+        Args:
+            fraction: Time since the start over the time from start to stop.
+
+        Returns:
+            The pointing with the roll that holds then.
+        """
+        if self.roll_stop_deg is None:
+            return self
+        roll = self.roll_deg + fraction * (self.roll_stop_deg - self.roll_deg)
+        return Pointing(roll, self.offset_mas)
 
     @property
     def offset_xy_arcsec(self) -> jax.Array | None:
@@ -346,8 +375,11 @@ class Pointing(eqx.Module):
             Detector (x, y) offsets from the optical axis, in arcseconds.
 
         Raises:
-            ValueError: An invalid parity or non-finite concrete roll was supplied.
+            ValueError: An invalid parity or non-finite concrete roll was supplied, or
+                the roll changes.
         """
+        if self.roll_stop_deg is not None:
+            raise ValueError("the roll changes: take the pointing at one instant")
         return SkyOrientation(self.roll_deg, parity).sky_to_detector(
             east_arcsec, north_arcsec, offset_xy=self.offset_xy_arcsec
         )
@@ -456,6 +488,8 @@ class Exposure(eqx.Module):
         if not isinstance(self.epoch, Epoch):
             raise TypeError(f"epoch must be an Epoch, got {type(self.epoch).__name__}")
         check_name(self.instrument, "instrument")
+        if self.pointing is not None and self.pointing.roll_stop_deg is not None:
+            raise ValueError("this event holds one roll, and its pointing turns")
         if not self.bands or not all(isinstance(band, Band) for band in self.bands):
             raise ValueError("bands must be a nonempty tuple of Band")
         if self.plan is not None:
