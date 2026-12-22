@@ -374,10 +374,8 @@ class BandRule(eqx.Module):
             The coarse rule, or this rule itself at its full size. It can be built
             inside a compiled function.
         """
-        n, size = index(n), self.nodes_nm.size
-        if not 1 <= n <= size:
-            raise ValueError(f"n must be from 1 to {size}, got {n}")
-        if n == size:
+        n = self._count(n)
+        if n == self.nodes_nm.size:
             return self
         # Multiplication by wavelength, restricted to the polynomials of degree below
         # n, has the Gauss nodes as eigenvalues (Golub and Welsch 1969). The columns
@@ -392,6 +390,40 @@ class BandRule(eqx.Module):
         nodes, vectors = jnp.linalg.eigh(basis.T @ (scaled[:, None] * basis))
         weights = (root @ basis @ vectors) ** 2
         return BandRule(center + half * nodes, weights, self.band)
+
+    def subset(self, n: int) -> "BandRule":
+        """Return a rule with ``n`` of this rule's own nodes.
+
+        The nodes are split into ``n`` runs of nearly equal length. Each run gives
+        its whole weight to its node nearest to its weighted mean. The sum of the
+        weights is kept, and no higher moment is exact.
+
+        It is for an optic that has maps only at the nodes of this rule. Any other
+        optic is better served by :meth:`coarse`. Like that one, it is meant for a
+        preconditioner and never for a number that is reported.
+
+        Args:
+            n: Number of nodes, an integer from 1 to the size of this rule.
+
+        Returns:
+            The coarse rule. Its nodes equal nodes of this rule bit for bit. It can
+            be built inside a compiled function.
+        """
+        nodes, weights = [], []
+        for run in np.array_split(np.arange(self.nodes_nm.size), self._count(n)):
+            here, weight = self.nodes_nm[run], self.weights_nm[run]
+            total = jnp.sum(weight)
+            mean = weight @ here / jnp.where(total > 0, total, 1.0)
+            nodes.append(here[jnp.argmin(jnp.abs(here - mean))])
+            weights.append(total)
+        return BandRule(jnp.stack(nodes), jnp.stack(weights), self.band)
+
+    def _count(self, n) -> int:
+        """Return a number of nodes, refusing one that this rule cannot give."""
+        n, size = index(n), self.nodes_nm.size
+        if not 1 <= n <= size:
+            raise ValueError(f"n must be from 1 to {size}, got {n}")
+        return n
 
 
 class Wavefront(eqx.Module):

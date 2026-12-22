@@ -474,12 +474,33 @@ def test_coarse_runs_inside_a_compiled_function():
     assert compiled.band == BAND
 
 
+def test_a_subset_keeps_whole_nodes_and_the_whole_weight():
+    """Fails if a node is moved by one bit, is not the one nearest the mean, or repeats.
+
+    An optic may look its maps up by the exact wavelength, also inside a compiled
+    function.
+    """
+    nodes = np.array([501.0, 503.0, 510.0, 520.0, 535.0, 537.0, 558.0])
+    weights = np.array([1.0, 1.0, 13.0, 15.0, 13.0, 2.0, 15.0])
+    rule = BandRule(nodes, weights, BAND)
+    for n, places, totals in (
+        (1, [4], [60.0]),
+        (2, [2, 5], [30.0, 30.0]),
+        (3, [2, 3, 6], [15.0, 28.0, 17.0]),
+    ):
+        for few in (rule.subset(n), eqx.filter_jit(lambda r: r.subset(n))(rule)):  # noqa: B023
+            np.testing.assert_array_equal(few.nodes_nm, nodes[places])
+            _same(few.weights_nm, np.array(totals))
+    np.testing.assert_array_equal(rule.subset(7).nodes_nm, nodes)
+
+
 def test_a_rule_integrates_over_its_own_band_only():
     """Fails if a throughput hides in the weights, or coarse adds nodes."""
     rule = BandRule.from_band(BAND, order=2, breaks_nm=(512.0,))
     for n in (0, 5):
-        with pytest.raises(ValueError, match="from 1 to 4"):
-            rule.coarse(n)
+        for fewer in (rule.coarse, rule.subset):
+            with pytest.raises(ValueError, match="from 1 to 4"):
+                fewer(n)
     with pytest.raises(TypeError):
         rule.coarse(1.5)
     with pytest.raises(ValueError, match="positive width"):
