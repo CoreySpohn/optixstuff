@@ -8,6 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.constants import rad2arcsec
 from hwoutils.conversions import lambda_d_to_arcsec
 from jax.test_util import check_grads
 from scipy.special import j1
@@ -24,7 +25,8 @@ from optixstuff.light import (
 )
 from optixstuff.optics import AbstractOptics, Support
 from optixstuff.spectral import Band
-from optixstuff.testing_optics import ToyCoronagraph, check_optics
+from optixstuff.testing_optics import check_optics
+from optixstuff.toy_optics import ToyCoronagraph
 
 BAND = Band(500.0, 560.0)
 LOD = float(lambda_d_to_arcsec(1.0, BAND.low_nm, 6.0))
@@ -63,6 +65,7 @@ def check(optics, **changes):
         diameter_arcsec=0.2 * LOD,
         wavefront=WAVEFRONT,
         pose=POSE,
+        tilt=("tip", [4e-9 / 6.0 * rad2arcsec, 0.0]),
         spilled=0.15,
     )
     check_optics(optics, GRID, RULE, **{**arguments, **changes})
@@ -92,7 +95,7 @@ def test_the_toy_has_its_closed_form():
 def test_a_tip_of_the_toy_is_a_change_of_pointing():
     """Fails if a mode has the wrong sign or unit, or acts behind the mask."""
     nm = 7.0
-    moved = OFFSET + np.array([np.degrees(4 * nm * 1e-9 / 6.0) * 3600, 0.0])
+    moved = OFFSET + np.array([4 * nm * 1e-9 / 6.0 * rad2arcsec, 0.0])
     tip = Wavefront(TOY.MODES, [nm, 0.0, 0.0])
     image = TOY.columns(OFFSET, None, RULE.nodes_nm, GRID, tip)
     expected = TOY.columns(moved, None, RULE.nodes_nm, GRID)
@@ -199,13 +202,50 @@ def test_apply_streams_over_the_cells():
         assert many > 10 * few
 
 
+def test_a_map_over_nodes_gives_the_images_before_their_sum():
+    """Fails if the recipe for a detector that depends on wavelength loses a node.
+
+    The nodes are named before they are summed, for ``apply`` and for ``uniform``.
+    """
+    rng = np.random.default_rng(0)
+    share = rng.uniform(size=2)
+    rest = GRID, WAVEFRONT, POSE
+    for method, light in (
+        (TOY.apply, rng.uniform(size=(2, *TOY.cells(GRID).shape))),
+        (TOY.uniform, rng.uniform(size=2)),
+    ):
+
+        def one(node):
+            return method(node[0][None], node[1][None], *rest)  # noqa: B023
+
+        images = jax.lax.map(one, (jnp.asarray(light), RULE.nodes_nm))
+        summed = replace(images, axes=("node",)).weigh("node", share)
+        weighted = (light.T * share).T
+        whole = method(weighted, RULE.nodes_nm, *rest)
+        np.testing.assert_allclose(summed.data, whole.data, rtol=1e-12)
+
+
+class Single(ToyCoronagraph):
+    """A toy whose densities have 32 bits."""
+
+    def _density(self, *args):
+        return super()._density(*args).astype(jnp.float32).astype(jnp.float64)
+
+
+@pytest.mark.medium(reason="several hundred images, and apply several times")
+def test_a_calculation_in_32_bits_passes_at_its_tolerance():
+    """Fails if one small step of the differences, in the noise, decides."""
+    single = Single(BAND, 6.0, 12 * LOD, order=36)
+    check(single, rtol=1e-6, slope_rtol=1e-4, band_rtol=1e-5)
+
+
 def test_mark_source_follows_the_pose_and_the_diameter():
     """Fails if the unknown disk stays behind, forgets the star's radius, or is empty.
 
-    A position that is not a number has to leave the whole image unknown.
+    A position that is not finite has to leave the whole image unknown.
     """
     grid = PixelGrid.regular((1, 9), 1.0, "arcsec")
-    optics = Delivered(TOY, RULE.nodes_nm, Support(1.0, 0.0))
+    optics = Delivered(TOY, RULE.nodes_nm, Support(1.0, 0.0, "none"))
 
     def unknown(*args, at=(1.0, 0.0), placed=False):
         words = optics.mark_source(placed, jnp.array(at), *args)
@@ -216,15 +256,21 @@ def test_mark_source_follows_the_pose_and_the_diameter():
     assert unknown(None, grid).tolist() == [0, 1, 2]
     assert unknown(None, grid, Pose([2.0, 0.0])).tolist() == [2, 3, 4]
     assert unknown(2.0, grid).tolist() == [-1, 0, 1, 2, 3]
-    assert unknown(None, grid, at=(np.nan, 0.0)).size == 9
+    for nowhere in (np.nan, np.inf):
+        assert unknown(None, grid, at=(nowhere, 0.0)).size == 9
     assert unknown(None, grid, placed=True).size == 0
 
 
-@pytest.mark.parametrize("bad", [(-1.0, 0.0), (1.0, np.inf), ([1.0, 2.0], 0.0)])
-def test_a_support_refuses_what_bounds_nothing(bad):
-    """Fails if a negative or infinite bound, or one per node, is stored."""
-    with pytest.raises(ValueError, match="must be"):
-        Support(*bad)
+def test_a_support_that_estimates_nothing_is_refused_or_infinite():
+    """Fails if a bad estimate passes as a small one, also when it is traced."""
+    for bad in ((-1.0, 0.0), (1.0, np.inf), (np.nan, 0.0), ([1.0, 2.0], 0.0)):
+        with pytest.raises(ValueError, match="must be"):
+            Support(*bad, "a test")
+    with pytest.raises(ValueError, match="basis"):
+        Support(1.0, 0.0, " ")
+    traced = jax.jit(lambda radius, leak: jax.tree.leaves(Support(radius, leak, "x")))
+    assert traced(-1.0, np.nan) == [np.inf, np.inf]
+    assert traced(1.0, 2.0) == [1.0, 2.0]
 
 
 def test_the_toy_can_be_designed():
@@ -239,7 +285,7 @@ def test_the_toy_can_be_designed():
         return (
             toy.columns(OFFSET, None, RULE.nodes_nm, GRID).data[:, 8, 12:] * LOD**2,
             toy.uniform(light, RULE.nodes_nm, GRID).data[0] * 1e11,
-            toy.support.leak_per_arcsec2 * LOD**2,
+            toy.support.leak_estimate_per_arcsec2 * LOD**2,
         )
 
     check_grads(reads, (12.0, 0.8), order=1, modes=("fwd", "rev"), atol=1e-6, rtol=1e-6)
@@ -248,22 +294,31 @@ def test_the_toy_can_be_designed():
 # Wrong optics. Each breaks one sentence of the contract.
 
 
-class SwappedCells(ToyCoronagraph):
+class Bare(ToyCoronagraph):
+    """A toy that takes a pose and no other option, so that a check costs less."""
+
+    def _accept(self, nodes_nm, grid, wavefront):
+        if wavefront is not None:
+            raise ValueError("this optic has no modes")
+        return super()._accept(nodes_nm, grid, wavefront)
+
+    def columns(self, offset, diameter, *rest):
+        if diameter is not None:
+            raise ValueError("this optic has no star")
+        return super().columns(offset, diameter, *rest)
+
+
+class SwappedCells(Bare):
     def apply(self, light, *rest):
         return super().apply(jnp.swapaxes(light, 1, 2), *rest)
 
 
-class ForgetsPose(ToyCoronagraph):
-    def apply(self, light, nodes_nm, grid, wavefront=None, pose=None):
-        return super().apply(light, nodes_nm, grid, wavefront)
-
-
-class ClipsLight(ToyCoronagraph):
+class ClipsLight(Bare):
     def apply(self, light, *rest):
         return super().apply(jnp.maximum(light, 0.0), *rest)
 
 
-class SkyPerSquareArcsec(ToyCoronagraph):
+class SkyPerSquareArcsec(Bare):
     def uniform(self, light, nodes_nm, grid, *rest):
         ratio = grid.cell_area("grid") / grid.cell_area("sr")
         return super().uniform(jnp.asarray(light) * ratio, nodes_nm, grid, *rest)
@@ -305,11 +360,6 @@ class LowCutoff(ToyColumns):
 class NoMark(ToyColumns):
     def change(self, image):
         return replace(image, status=image.status * 0)
-
-
-class OnlyLeftOut(ToyColumns):
-    def change(self, image):
-        return replace(image, status=image.status & ~SOURCE_UNKNOWN)
 
 
 class PoseMovesSource(ToyColumns):
@@ -356,21 +406,54 @@ class AnyMode(ToyColumns):
         return super().columns(offset, diameter, nodes_nm, grid, wavefront, pose)
 
 
-class AnyNode(ToyCoronagraph):
-    def _accept(self, nodes_nm, grid, wavefront):
-        nodes = jnp.clip(nodes_nm, self.band.low_nm, self.band.high_nm)
-        return super()._accept(nodes, grid, wavefront)
-
-
 class FrozenPosition(ToyColumns):
     def columns(self, offset, *rest):
         return super().columns(jax.lax.stop_gradient(offset), *rest)
 
 
-class SmallSupport(ToyCoronagraph):
-    @property
-    def support(self):
-        return Support(super().support.radius_arcsec / 4, 0.0)
+class EdgeCopy(ToyColumns):
+    """The image at the edge of the data, with the right marks."""
+
+    def columns(self, offset, *rest):
+        reach = self.reach_arcsec
+        image = super().columns(jnp.clip(offset, -reach, reach), *rest)
+        marks = super().columns(offset, *rest).status
+        return replace(image, status=marks)
+
+
+class FixedOperator(Bare):
+    def apply(self, light, nodes_nm, grid, wavefront=None, pose=None):
+        pose = jax.lax.stop_gradient(pose)
+        return super().apply(light, nodes_nm, grid, wavefront, pose)
+
+
+class SkyTotals(Bare):
+    def uniform(self, *args):
+        return replace(super().uniform(*args), measure="total", cutoff=None)
+
+
+class GuardsMarksOnly(ToyColumns):
+    def columns(self, offset, diameter, nodes_nm, *rest):
+        nodes = jnp.clip(nodes_nm, self.band.low_nm, self.band.high_nm)
+        image = super().columns(offset, diameter, nodes, *rest)
+        status = eqx.error_if(image.status, nodes != nodes_nm, "outside the band")
+        return replace(image, status=status)
+
+
+class TooManyMarks(ToyColumns):
+    def columns(self, offset, *rest):
+        image = super().columns(offset, *rest)
+        lost = jnp.any(image.status != 0)
+        return replace(image, status=jnp.where(lost, image.status | SOURCE_UNKNOWN, 0))
+
+
+class WrongSign(ToyColumns):
+    def columns(self, offset, diameter, nodes_nm, grid, wavefront=None, pose=None):
+        if wavefront is not None:
+            wavefront = eqx.tree_at(
+                lambda w: w.mean_nm, wavefront, replace_fn=jnp.negative
+            )
+        return super().columns(offset, diameter, nodes_nm, grid, wavefront, pose)
 
 
 @vv.case("image-registration", "code-verification")
@@ -379,28 +462,31 @@ class SmallSupport(ToyCoronagraph):
     ("wrong", "message"),
     [
         (SwappedCells, "apply is not the sum"),
-        (ForgetsPose, "apply is not the sum"),
         (ClipsLight, "not linear"),
         (SkyPerSquareArcsec, "uniform is not apply"),
         (Flipped, "has its peak at"),
         (PerLod, "of the light"),
         (ReversedNodes, "depends on the other nodes"),
         (LowCutoff, "above its cutoff"),
-        (NoMark, "not left out"),
-        (OnlyLeftOut, "leaves its support known"),
+        (NoMark, "marks of mark_source"),
         (PoseMovesSource, "a pose must move the image"),
         (PoseBackwards, "a pose must move the image"),
         (FromArrayCenter, "part of the grid"),
         (DiameterAsRadius, "a star is not the average"),
         (NoSpread, "a spread is not the average"),
         (AnyMode, "must refuse a mode"),
-        (AnyNode, "must refuse a node"),
-        (FrozenPosition, "derivative in the position"),
-        (SmallSupport, "outside the support"),
+        (FrozenPosition, "slope of columns in .*position"),
+        (EdgeCopy, "must give no light"),
+        (FixedOperator, "slope of apply in pose"),
+        (SkyTotals, "uniform is not apply of ones: measure"),
+        (GuardsMarksOnly, "must refuse a node"),
+        (TooManyMarks, "marks of mark_source"),
+        (WrongSign, "does not act like a source"),
     ],
 )
 def test_a_wrong_optic_fails(wrong, message):
     """Fails if the shared test passes one of these, or stops for another reason."""
     optics = wrong(BAND, 6.0, 12 * LOD, order=36)
+    bare = dict(wavefront=None, diameter_arcsec=None, tilt=None)
     with pytest.raises(AssertionError, match=message):
-        check(optics)
+        check(optics, **(bare if issubclass(wrong, Bare) else {}))

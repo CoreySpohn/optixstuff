@@ -2,7 +2,7 @@
 
 ``AbstractOptics`` is what a detector, a camera or a fit reads, whether a table of
 images, a live propagation or an instrument's own relay is behind it. ``Support``
-states how much light is missing when an optic cannot place a source.
+estimates how much light is missing when an optic cannot place a source.
 
 Every optic keeps to these conventions:
 
@@ -18,6 +18,7 @@ Every optic keeps to these conventions:
 """
 
 from abc import abstractmethod
+from functools import partial
 
 import equinox as eqx
 import jax
@@ -41,34 +42,54 @@ __all__ = ["AbstractOptics", "Support"]
 
 
 class Support(eqx.Module):
-    """How much of a source's light can fall far from the source.
+    """An estimate of how much of a source's light falls far from the source.
 
-    For a source of unit light, the image is at most ``leak_per_arcsec2`` at every
-    point farther than ``radius_arcsec`` from the place where the source belongs.
-    A leak of zero is a support in the strict sense.
+    For a source of unit light, the image is about ``leak_estimate_per_arcsec2`` or
+    less at points farther than ``radius_arcsec`` from the place where the source
+    belongs. **It is not a bound.** An optic can only try some positions, wavelengths
+    and wavefronts, and a source just outside its data can be worse than all of them.
 
     An optic uses it for a source that it cannot place: inside the radius the image
-    is unknown, and outside it the light is left out. What is left out of a pixel is
-    then at most the source's flux times the leak times the pixel's area. Only the
-    reader knows the noise, so only the reader can call that negligible.
+    is unknown, and outside it the light is left out. The flux of the source times the
+    leak times the area of a pixel is then the size of what a pixel may miss. A reader
+    reports it beside the noise. A reader that needs a guarantee treats everything that
+    is left out as unknown.
+
+    A value that is not finite or is negative estimates nothing. It is refused, or, in
+    a compiled function, taken as infinite.
 
     Attributes:
-        radius_arcsec: Radius of the support in arcsec.
-        leak_per_arcsec2: Largest density outside it, for unit light, at any
-            wavelength and any wavefront that the optic is meant for.
+        radius_arcsec: Radius in arcsec inside which nothing is said.
+        leak_estimate_per_arcsec2: Density expected at most outside it, for unit light.
+        basis: How the estimate was made and what it covers, for a person to read: the
+            positions, wavelengths and wavefronts that were tried, and any margin.
     """
 
-    radius_arcsec: Array = eqx.field(converter=_as_float64)
-    leak_per_arcsec2: Array = eqx.field(converter=_as_float64)
+    radius_arcsec: Array
+    leak_estimate_per_arcsec2: Array
+    basis: str = eqx.field(static=True)
 
-    def __check_init__(self):
-        """Refuse arrays, and values that bound nothing."""
-        for name in ("radius_arcsec", "leak_per_arcsec2"):
-            value = getattr(self, name)
+    def __init__(self, radius_arcsec, leak_estimate_per_arcsec2, basis):
+        """Store an estimate and where it comes from.
+
+        Args:
+            radius_arcsec: Radius in arcsec.
+            leak_estimate_per_arcsec2: Density for unit light.
+            basis: How the estimate was made and what it covers.
+        """
+        if not isinstance(basis, str) or not basis.strip():
+            raise ValueError("basis must say how the estimate was made")
+        self.basis = basis
+        for name, value in (
+            ("radius_arcsec", radius_arcsec),
+            ("leak_estimate_per_arcsec2", leak_estimate_per_arcsec2),
+        ):
+            value = _as_float64(value)
             if value.shape != ():
                 raise ValueError(f"{name} must be one number")
             if is_concrete(value) and not 0 <= float(value) < np.inf:
                 raise ValueError(f"{name} must be finite and not negative")
+            setattr(self, name, jnp.where(value >= 0, value, jnp.inf))
 
 
 class AbstractOptics(eqx.Module):
@@ -81,8 +102,11 @@ class AbstractOptics(eqx.Module):
     **What an optic cannot do.** It refuses, with an error, a wavefront, a pose, a
     diameter or a node that it cannot apply. Ignoring one would give the image of
     another instrument. A node is often traced, so its refusal has to work in a
-    compiled function: pass a value that the image is made of through
-    ``equinox.error_if``, because a check whose result is not used is compiled away.
+    compiled function. A check whose result is not used is compiled away, so go on
+    with the nodes that the check returns, and make the image from them::
+
+        nodes = eqx.error_if(nodes, ~known, "a node lies outside the band")
+        field = propagate(nodes)  # or an index into maps, found from these nodes
 
     A source that it cannot place is not an error, because one planet beyond the data
     must not stop a map over planets. The optic then returns zeros with the words of
@@ -91,9 +115,10 @@ class AbstractOptics(eqx.Module):
     data do not reach carries ``PIXEL_UNKNOWN``.
 
     Attributes:
-        support: How far the light of a source reaches, or None if the optic cannot
-            say. A field or a property. One that follows from a mask that a fit or a
-            design changes should be a property, so that it changes too.
+        support: An estimate of how far the light of a source reaches, or None if the
+            optic has none, and then a source without a place makes the whole image
+            unknown. A field or a property. One that follows from a mask that a fit or
+            a design changes should be a property, so that it changes too.
     """
 
     support: eqx.AbstractVar[Support | None]
@@ -118,7 +143,8 @@ class AbstractOptics(eqx.Module):
             nodes_nm: Wavelengths in nm, shape (Q,). They may be traced.
             grid: Points on which to sample the image, in arcsec.
             wavefront: Wavefront during the exposure, or None for the optic's own.
-                With a spread, the image is the average over it.
+                With a spread, the image is the average over its normal law. An optic
+                may approximate that for a small spread and says how well.
             pose: Where the detector sits, or None for no displacement. It moves the
                 image and leaves the source where it is on the masks.
 
@@ -158,8 +184,15 @@ class AbstractOptics(eqx.Module):
         image even when it is dark.
 
         The sum over wavelengths belongs to the optic, which can do it first when its
-        image is the same at every node. For one image per node, map this method over
-        single nodes.
+        image is the same at every node. A detector whose response depends on the
+        wavelength, and a spectrograph, need one image per node. They map this method,
+        or :meth:`uniform`, over single nodes, and name the axis before they sum::
+
+            def one(light, nm):
+                return optics.apply(light[None], nm[None], grid)
+
+            images = jax.lax.map(lambda node: one(*node), (light, nodes_nm))
+            images = dataclasses.replace(images, axes=("node",))
 
         Args:
             light: Light in each cell, shape (Q, *cells(grid).shape), with the
@@ -180,19 +213,34 @@ class AbstractOptics(eqx.Module):
                 f"per node and cell, got {light.shape}"
             )
 
-        @jax.checkpoint
-        def one_cell(offset, values):
-            image = self.columns(offset, None, nodes_nm, grid, wavefront, pose)
-            return image.weigh("node", values)
-
-        def add(total, cell):
-            return total + one_cell(*cell), None
+        def columns(offset, nodes):
+            return self.columns(offset, None, nodes, grid, wavefront, pose)
 
         offsets = jnp.stack([jnp.ravel(axis) for axis in cells.coordinates()], axis=-1)
-        values = light.reshape(nodes_nm.size, -1).T
-        kind = jax.eval_shape(one_cell, offsets[0], values[0])
+        # Node by node, whatever depends on the wavelength alone is worked out once per
+        # node and not in every cell. One pass serves an image that is always the same.
+        kind = jax.eval_shape(columns, offsets[0], nodes_nm)
+        together = 1 if "node" in kind.axes else nodes_nm.size
+
+        # A scan needs no barrier against merging, and one would undo the sharing above.
+        @partial(jax.checkpoint, prevent_cse=False)
+        def one_cell(offset, nodes, values):
+            return columns(offset, nodes).weigh("node", values)
+
+        def add_nodes(total, part):
+            nodes, values = part
+
+            def add_cell(total, cell):
+                offset, values = cell
+                return total + one_cell(offset, nodes, values), None
+
+            return jax.lax.scan(add_cell, total, (offsets, values.T))[0], None
+
+        nodes = nodes_nm.reshape(-1, together)
+        values = light.reshape(-1, together, len(offsets))
+        kind = jax.eval_shape(one_cell, offsets[0], nodes[0], values[0, :, 0])
         dark = jax.tree.map(lambda leaf: jnp.zeros(leaf.shape, leaf.dtype), kind)
-        return jax.lax.scan(add, dark, (offsets, values))[0]
+        return jax.lax.scan(add_nodes, dark, (nodes, values))[0]
 
     def uniform(
         self,
@@ -226,8 +274,16 @@ class AbstractOptics(eqx.Module):
     def coarse(self, rule: BandRule, n: int) -> BandRule:
         """Return a rule with fewer nodes, all of which this optic can apply.
 
-        A solver forms its preconditioner on it. An optic that has maps only at the
-        nodes of the full rule overrides this with ``rule.subset(n)``.
+        A solver forms its preconditioner on it: the sky is cheap and stays on the full
+        rule, and only the optics run on the few nodes::
+
+            few = optics.coarse(rule, n)
+            light = few.condense(sky.flux(rule.nodes_nm))  # (Q, ...) to (n, ...)
+            columns = optics.columns(offset, None, few.nodes_nm, grid)
+            image = columns.weigh("node", few.weights_nm * light)
+
+        An optic that has maps only at the nodes of the full rule overrides this with
+        ``rule.subset(n)``.
 
         Args:
             rule: The full rule of the band.
@@ -261,15 +317,17 @@ class AbstractOptics(eqx.Module):
             or, without a support, everywhere.
         """
         far = jnp.zeros(grid.shape, bool)
-        if self.support is not None:
+        support = self.support
+        if support is not None:
             center = _as_float64(offset_arcsec)
             if pose is not None:
                 center = center + pose.shift_arcsec
-            radius = self.support.radius_arcsec
+            radius = support.radius_arcsec
             if diameter_arcsec is not None:
                 radius = radius + _as_float64(diameter_arcsec) / 2
             x, y = grid.coordinates()
-            # A position that is not a number is not far from anything.
-            far = (x - center[0]) ** 2 + (y - center[1]) ** 2 > radius**2
+            far = jnp.hypot(x - center[0], y - center[1]) > radius
+            # Nobody knows how far away a position is that is not finite.
+            far = far & jnp.all(jnp.isfinite(center))
         missing = jnp.where(far, SOURCE_LEFT_OUT, SOURCE_LEFT_OUT | SOURCE_UNKNOWN)
         return jnp.where(placed, 0, missing).astype(jnp.int32)

@@ -1,0 +1,237 @@
+"""A small coronagraph with a closed form, for the tests of code that reads optics.
+
+``ToyCoronagraph`` keeps the contract of ``AbstractOptics`` and costs about a
+millisecond per image, so it stands in for a real instrument.
+"""
+
+import itertools
+from typing import ClassVar
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+from hwoutils.constants import arcsec2rad, two_pi
+from hwoutils.conversions import arcsec_to_lambda_d, lambda_d_to_arcsec
+from hwoutils.leaves import is_concrete
+from jaxtyping import Array
+
+from optixstuff.grids import PixelGrid
+from optixstuff.light import PIXEL_UNKNOWN, Image, Wavefront, _as_float64
+from optixstuff.optics import AbstractOptics, Support
+from optixstuff.spectral import Band
+
+__all__ = ["ToyCoronagraph"]
+
+
+def _disk_rule(order: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return points on chords of the unit disk, and weights that average over it.
+
+    Row k holds the points (x[k, :], y[k]) of one chord, spaced so that the average is
+    exact for polynomials of degree up to 2 * order - 1.
+    """
+    angle = np.pi * np.arange(1, order + 1) / (order + 1)
+    y, across = np.cos(angle), np.sin(angle)
+    along, weight = np.polynomial.legendre.leggauss(order)
+    weights = (across**2)[:, None] * weight / (order + 1)
+    return across[:, None] * along, y, weights
+
+
+class ToyCoronagraph(AbstractOptics):
+    """A clear round pupil, a mask that varies along x, and a round stop.
+
+    The mask multiplies the focal field by ``(1 - cos(2 pi x / period_arcsec)) / 2``.
+    In the pupil that is a sum of three displaced copies of the field, so an image is
+    one sum over the stop, with no transform and no sampled mask. Without a wavefront
+    a point at ``s`` gives the Airy pattern of the stop at ``s``, times the square of
+    the mask at ``s``. A star on the axis disappears.
+
+    It places sources and samples up to :attr:`reach_arcsec` along x and y.
+
+    Attributes:
+        band: Wavelengths that the optic accepts.
+        diameter_m: Diameter of the pupil in m.
+        period_arcsec: Period of the mask in arcsec.
+        stop: Diameter of the stop over that of the pupil. It has to stay inside all
+            three copies of the pupil at every wavelength of the band.
+        order: Number of chords, and of points on each. More of them reach farther.
+    """
+
+    MODES: ClassVar[tuple[str, ...]] = ("tip", "defocus", "astigmatism")
+    """Modes of the wavefront, each with an rms of one over the pupil. One nm of
+    ``"tip"`` moves the source by 4 nm over the diameter of the pupil, toward +x."""
+
+    band: Band = eqx.field(static=True)
+    diameter_m: float = eqx.field(static=True)
+    period_arcsec: Array = eqx.field(converter=_as_float64)
+    stop: Array = eqx.field(default=0.8, converter=_as_float64)
+    order: int = eqx.field(static=True, default=48)
+
+    def __check_init__(self):
+        """Refuse a stop that sees the edge of a displaced pupil, and too few points."""
+        if self.order < 16:
+            raise ValueError("order must be at least 16")
+        if is_concrete(self.period_arcsec, self.stop):
+            shift = self._lod_arcsec(self.band.high_nm) / float(self.period_arcsec)
+            if not 0 < float(self.stop) <= 1 - 2 * shift:
+                raise ValueError(
+                    f"stop must be positive and at most {1 - 2 * shift}, or the mask "
+                    "moves the edge of the pupil into it"
+                )
+
+    def _lod_arcsec(self, nm) -> float:
+        return float(lambda_d_to_arcsec(1.0, nm, self.diameter_m))
+
+    @property
+    def reach_arcsec(self) -> float:
+        """Largest distance along an axis at which the sum over the stop converges."""
+        return (self.order - 12) / 3.5 * self._lod_arcsec(self.band.low_nm)
+
+    @property
+    def support(self) -> Support:
+        """Four lambda/D, and twice the largest Airy ring of the stop beyond that.
+
+        For the toy alone the ring is a bound: without a wavefront no source at any
+        position exceeds it. The factor of two is room for a wavefront of up to about
+        a tenth of a wave, and for that it is an estimate.
+        """
+        nm = self.band.high_nm
+        radius_lod = 4.0
+        # x * J1(x)**2 never exceeds 0.7, so 0.7 bounds the rings of an Airy pattern.
+        rings = 0.7 * self.stop / (np.pi**2 * radius_lod**3)
+        leak = 2 * rings * arcsec_to_lambda_d(1.0, nm, self.diameter_m) ** 2
+        basis = "twice the bound of an Airy pattern, for a tenth of a wave or less"
+        return Support(radius_lod * self._lod_arcsec(nm), leak, basis)
+
+    def cells(self, grid: PixelGrid) -> PixelGrid:
+        """Return square cells of 0.8 lambda/D that cover ``grid`` and the support."""
+        pitch = 0.8 * self._lod_arcsec(self.band.low_nm)
+        half = np.abs(grid.corners()).max() + 4 * self._lod_arcsec(self.band.high_nm)
+        count = 2 * int(min(np.ceil(half / pitch), self.reach_arcsec // pitch)) + 1
+        return PixelGrid.regular(
+            (count, count), pitch, "arcsec", orientation=grid.orientation
+        )
+
+    def _accept(self, nodes_nm, grid, wavefront) -> tuple[Array, Wavefront | None]:
+        """Return the nodes and the matched wavefront, or refuse them."""
+        if grid.unit != "arcsec":
+            raise ValueError("this optic needs a grid in arcsec")
+        if wavefront is not None:
+            wavefront = wavefront.match(self.MODES)
+        nodes = _as_float64(nodes_nm)
+        inside = (nodes >= self.band.low_nm) & (nodes <= self.band.high_nm)
+        nodes = eqx.error_if(nodes, ~inside, "a node lies outside the optic's band")
+        return nodes, wavefront
+
+    def _place(self, grid, pose) -> tuple[Array, Array]:
+        """Return the shift of the image, and the status of the samples."""
+        shift = jnp.zeros(2) if pose is None else pose.shift_arcsec
+        x, y = grid.regular_axes()
+        x, y = jnp.abs(x - shift[0]), jnp.abs(y - shift[1])
+        far = jnp.maximum(x, y[:, None]) > self.reach_arcsec
+        return shift, jnp.where(far, PIXEL_UNKNOWN, 0).astype(jnp.int32)
+
+    def _image(self, data, status, grid, axes) -> Image:
+        cutoff = 1 / self._lod_arcsec(self.band.low_nm)
+        return Image(data, status, grid, axes, "density", cutoff)
+
+    def _density(self, offset, coefficients_nm, nm, grid, shift) -> Array:
+        """Return the image of a point for one wavefront, per square arcsec."""
+        per_arcsec = arcsec_to_lambda_d(1.0, nm, self.diameter_m)
+        across, up, weights = _disk_rule(self.order)
+        # Positions in the stop are in diameters of the pupil.
+        u, v = self.stop / 2 * across, self.stop / 2 * up[:, None]
+        field = 0.0
+        copy = 1 / (self.period_arcsec * per_arcsec)
+        for moved, amplitude in ((0.0, 0.5), (-copy, -0.25), (copy, -0.25)):
+            a, b = 2 * (u + moved), 2 * v
+            modes = (
+                2 * a,
+                np.sqrt(3) * (2 * (a**2 + b**2) - 1),
+                np.sqrt(6) * (a**2 - b**2),
+            )
+            path = sum(c * mode for c, mode in zip(coefficients_nm, modes, strict=True))
+            tilt = per_arcsec * (offset[0] * a + offset[1] * b) / 2
+            field = field + amplitude * jnp.exp(1j * two_pi * (path / nm + tilt))
+        # The pose is a ramp behind the mask, so the waves below depend on no source.
+        ramp = jnp.exp(1j * two_pi * per_arcsec * (shift[0] * u + shift[1] * v))
+        x, y = grid.regular_axes()
+        rows = jnp.exp(-1j * two_pi * per_arcsec * x[:, None, None] * u)
+        rows = jnp.einsum("xkt,kt->xk", rows, field * ramp * weights)
+        columns = jnp.exp(-1j * two_pi * per_arcsec * y[:, None] * v[:, 0])
+        focal = jnp.einsum("yk,xk->yx", columns, rows)
+        # The mean over the stop becomes its integral, per light on the pupil.
+        scale = np.pi / 4 * self.stop**4 * per_arcsec**2
+        return scale * (focal.real**2 + focal.imag**2)
+
+    def columns(
+        self, offset_arcsec, diameter_arcsec, nodes_nm, grid, wavefront=None, pose=None
+    ) -> Image:
+        """Return the image of one source of unit light at each wavelength.
+
+        A diameter is an average over 16 points, and a spread one over 5 points per
+        column. Both are close while they are small against lambda/D and a wave.
+        """
+        nodes, wavefront = self._accept(nodes_nm, grid, wavefront)
+        shift, status = self._place(grid, pose)
+        offset = _as_float64(offset_arcsec)
+        points, chances = np.zeros((1, 2)), np.ones(1)
+        radius = 0.0
+        if diameter_arcsec is not None:
+            radius = _as_float64(diameter_arcsec) / 2
+            radius = eqx.error_if(radius, ~(radius >= 0), "a diameter is not negative")
+            across, up, weights = _disk_rule(4)
+            up = np.broadcast_to(up[:, None], across.shape)
+            points = radius * np.stack([across.ravel(), up.ravel()], axis=-1)
+            chances = weights.ravel()
+        placed = jnp.all(jnp.abs(offset) + radius <= self.reach_arcsec)
+        offset = jnp.where(placed, offset, 0.0)
+
+        mean, draws, odds = jnp.zeros(len(self.MODES)), np.zeros((1, 3)), np.ones(1)
+        if wavefront is not None:
+            mean = wavefront.mean_nm
+            if wavefront.spread_nm is not None:
+                z, odds = _normal_rule(5, wavefront.spread_nm.shape[1])
+                draws = z @ wavefront.spread_nm.T
+
+        def at_node(nm):
+            def one(point, draw):
+                return self._density(offset + point, mean + draw, nm, grid, shift)
+
+            each = jax.vmap(jax.vmap(one, (None, 0)), (0, None))(points, draws)
+            return jnp.einsum("p,d,pdyx->yx", chances, odds, each)
+
+        data = jnp.where(placed, jax.lax.map(at_node, nodes), 0.0)
+        lost = self.mark_source(placed, offset_arcsec, diameter_arcsec, grid, pose)
+        return self._image(data, status | lost, grid, ("node",))
+
+    def uniform(self, light, nodes_nm, grid, wavefront=None, pose=None) -> Image:
+        """Return the image of an even sky without an edge, in closed form.
+
+        Two copies of the pupil interfere only where the sky point is the same, so the
+        wavefront cancels, and the overlap of two displaced stops is what remains.
+        """
+        nodes, _ = self._accept(nodes_nm, grid, wavefront)
+        shift, status = self._place(grid, pose)
+        copy = self._lod_arcsec(1.0) * nodes / self.period_arcsec / self.stop
+        x = grid.regular_axes().x - shift[0]
+        phase = two_pi * x[:, None] / self.period_arcsec
+
+        def overlap(apart):
+            touch = apart < 1
+            apart = jnp.where(touch, apart, 0.0)
+            area = jnp.arccos(apart) - apart * jnp.sqrt(1 - apart**2)
+            return jnp.where(touch, 2 / np.pi * area, 0.0)
+
+        passed = 3 / 8 - overlap(copy) * jnp.cos(phase) / 2
+        passed = passed + overlap(2 * copy) * jnp.cos(2 * phase) / 8
+        across = self.stop**2 * arcsec2rad**2 * passed @ _as_float64(light)
+        return self._image(jnp.broadcast_to(across, grid.shape), status, grid, ())
+
+
+def _normal_rule(order: int, count: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return points and weights that average over ``count`` standard normals."""
+    z, weight = np.polynomial.hermite_e.hermegauss(order)
+    weight = weight / weight.sum()
+    points = np.array(list(itertools.product(z, repeat=count)))
+    return points, np.array(list(itertools.product(weight, repeat=count))).prod(axis=1)
