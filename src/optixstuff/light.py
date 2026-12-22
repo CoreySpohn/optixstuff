@@ -2,12 +2,14 @@
 
 ``Image`` holds values on a pixel grid together with a status word per value.
 ``BandRule`` is the wavelength rule of one band, ``Wavefront`` what an exposure adds
-to the wavefront of an optic, and ``Pose`` where the detector sits.
+to the wavefront of an optic, and ``Pose`` where the detector sits. ``Lattice`` reads
+values between the points on which they are known, and puts light onto those points.
 
 The bits of a status word are those of ``hwoutils.status``, which also says which of
 them stop a read. A value that is not finite always carries ``NONFINITE``, which does.
 """
 
+import math
 from collections.abc import Iterable
 from dataclasses import replace
 from operator import index
@@ -17,7 +19,14 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import HostGrid, HostTable, as_float_leaf, holds_tracer
+from hwoutils.kernels import kaiser_sinc
+from hwoutils.leaves import (
+    HostGrid,
+    HostTable,
+    as_float_leaf,
+    holds_tracer,
+    optional,
+)
 from hwoutils.numerics import same
 from hwoutils.precision import float_dtype, require_float64
 from hwoutils.status import (
@@ -43,6 +52,7 @@ __all__ = [
     "SOURCE_UNKNOWN",
     "BandRule",
     "Image",
+    "Lattice",
     "Pose",
     "Wavefront",
     "is_left_out",
@@ -51,6 +61,9 @@ __all__ = [
 
 AXES = ("component", "source", "node", "exposure", "mode")
 """The names an axis of an image can have."""
+
+_REGISTERED = 1e-9  # tol: algorithm, a step of a lattice
+_RIDGE = 1e-11  # tol: algorithm, keeps the solve for the weights of a lattice bounded
 
 
 def _check_axes(names) -> None:
@@ -69,6 +82,14 @@ def _as_float64(value) -> Array:
 def _nonfinite(data) -> Array:
     """Return the word NONFINITE where a value is not finite, and 0 elsewhere."""
     return jnp.where(jnp.isfinite(data), 0, NONFINITE).astype(jnp.int32)
+
+
+def _ending_in(shape, name, values) -> Array:
+    """Refuse other last axes: a sum would take one of length 1 for all entries."""
+    values = jnp.asarray(values)
+    if values.shape[-len(shape) :] != shape:
+        raise ValueError(f"{name} of shape {values.shape} must end in {shape}")
+    return values
 
 
 class Image(eqx.Module):
@@ -577,3 +598,299 @@ class Pose(eqx.Module):
         """Refuse anything but one (x, y) pair."""
         if self.shift_arcsec.shape != (2,):
             raise ValueError("shift_arcsec must have shape (2,): (x, y)")
+
+
+class Lattice(eqx.Module):
+    """Regularly spaced points, and how to read values at any place between them.
+
+    Behind a pupil of width D nothing varies faster than one cycle per lambda/D:
+    neither an image, nor the share of the light from each place of the sky that
+    reaches one point of an image. A field varies half as fast. So points closer than
+    half of the shortest wave hold everything, and a value between them is a weighted
+    sum of the points around it::
+
+        grid = PixelGrid.regular((93, 93), 0.375 * lod, "arcsec")
+        lattice = Lattice(grid, cutoff=1 / lod)
+        there, words = lattice.read(values, places)  # (..., y, x) to (..., S)
+        onto, words = lattice.deposit(light, places)  # (..., S) to (..., y, x)
+
+    :meth:`deposit` is the exact transpose of :meth:`read`. So an optic that gets the
+    light on the points gives the image of the light at its places, and the sum of the
+    light stays the same.
+
+    **Two ways to weigh the points:**
+
+    - From ``half`` points on each side of a place, by a sinc under a Kaiser window. The
+      error is about ``exp(-pi * half * (1 - 2 * cutoff * step))``, everywhere alike.
+      Around the places the lattice needs ``half - 1`` more points on each side. This is
+      for light from all over the sky.
+    - From all points, with ``half=None``. The weights are those with the least mean
+      error over all waves up to the cutoff, and no point beyond the places is needed.
+      The error is largest at the rim and falls steeply inward. This is for a small
+      patch, where the points around it would outnumber those in it.
+
+    The field anywhere in a patch of 2.5 lambda/D around a planet, with the points that
+    :meth:`around` lays or, for a sinc, those of them that a read uses. Errors are
+    shares of the amplitude:
+
+    ======== ============== ======== ========= =======
+    ``half`` Step, lambda/D Rms      Largest   Points
+    ======== ============== ======== ========= =======
+    None     0.5            2e-4     3e-3      121
+    None     0.45           8e-6     3e-4      169
+    4        0.45           6e-4     2e-3      337
+    5        0.6            5e-4     2e-3      312
+    6        0.45           2e-5     7e-5      505
+    ======== ============== ======== ========= =======
+
+    A smaller patch needs a smaller step for ``half=None``: a quarter of a lambda/D for
+    a radius of 0.7, which takes 49 points for a largest error of 1e-4.
+
+    Solved weights near the rim are large and of both signs, so whatever in the values
+    is no wave grows there, such as rounding in 32 bits: about 20 times at the rim of
+    this patch for a step of 0.5 and 40 times for 0.45, 4 times in most of it, and more
+    in the corners beyond it. For a sinc it is 2 to 5 times everywhere.
+
+    **A place outside the room** is marked, as an optic marks a source that it cannot
+    place: its word is ``SOURCE_LEFT_OUT | SOURCE_UNKNOWN``, which stops a read. It is
+    not an error, because one planet beyond the points must not stop a map over planets.
+    The number beside such a word is zero and says nothing. Its derivative is finite.
+
+    The lattice holds fixed numbers. Values, light and places may be traced, and every
+    result can be differentiated in the places.
+
+    Attributes:
+        grid: The points, in arcsec on the axes of the image and from the optical axis.
+            They may be turned.
+        cutoff: Highest frequency of the values in any direction, in cycles per arcsec.
+            Beyond it a read fails fast. With 16 points on each side, 0.375 of the
+            shortest wave apart, a wave at the cutoff is right to 2e-6 along each axis,
+            one at 1.05 times the cutoff to 7e-4 and one at 1.13 times to 2 percent.
+        half: Points on each side of a place along each axis, or None for all points.
+        values_error: Largest error that the values on the points have by themselves, in
+            the unit of :attr:`error`. An optic that blends a table states it, and an
+            exact one leaves it at zero.
+    """
+
+    grid: PixelGrid = eqx.field(static=True)
+    cutoff: float = eqx.field(static=True, converter=float)
+    half: int | None = eqx.field(static=True, default=16, converter=optional(index))
+    values_error: float = eqx.field(static=True, default=0.0, converter=float)
+
+    def __check_init__(self):
+        """Refuse points that cannot hold the values, or that leave no room."""
+        if self.grid.unit != "arcsec" or holds_tracer(self.grid.basis):
+            raise ValueError("a lattice needs a fixed grid in arcsec")
+        if not 0 < self.cutoff < math.inf:
+            raise ValueError("cutoff must be positive and finite")
+        if self.half is not None and self.half < 1:
+            raise ValueError("half must be at least 1, or None")
+        cycles = max(self._cycles(axis) for axis in (0, 1))
+        if cycles >= 0.5:
+            raise ValueError(
+                f"the points are {cycles:.3g} of the shortest wave apart, and waves of "
+                f"up to {self.cutoff:.6g} cycles per arcsec need less than 0.5"
+            )
+        if min(self.grid.shape) <= 2 * self._margin:
+            raise ValueError(
+                f"{self.grid.shape} points leave no room for a place with "
+                f"{self.half} on each side: lay more, or use half=None"
+            )
+
+    @classmethod
+    def around(
+        cls,
+        places_arcsec: ArrayLike,
+        cutoff: float,
+        step_arcsec: float,
+        half: int | None = None,
+        clock_rad: float = 0.0,
+    ) -> Self:
+        """Lay the fewest points that hold some places in their room.
+
+        Args:
+            places_arcsec: Places (x, y), fixed numbers of shape (S, 2).
+            cutoff: Highest frequency of the values, in cycles per arcsec.
+            step_arcsec: Distance between the points. For a field and ``half=None`` a
+                quarter of the shortest wave is a good choice, half a lambda/D.
+            half: Points on each side of a place, or None for no margin.
+            clock_rad: Turn of the points from x toward y, such as that of the pupil.
+
+        Returns:
+            The lattice. Its ``grid`` says where the points are.
+        """
+        c, s = math.cos(clock_rad), math.sin(clock_rad)
+        # In steps along the axes of the points.
+        places = np.asarray(places_arcsec, np.float64) / step_arcsec
+        places = places @ np.array([[c, -s], [s, c]])
+        low, high = places.min(axis=0), places.max(axis=0)
+        margin = 0 if half is None else half - 1
+        nx, ny = np.ceil(high - low - _REGISTERED).astype(int) + 1 + 2 * margin
+        x, y = (low + high) / 2
+        c, s = c * step_arcsec, s * step_arcsec
+        grid = PixelGrid(
+            (int(ny), int(nx)),
+            float((nx - 1) / 2 - x),
+            float((ny - 1) / 2 - y),
+            ((c, -s), (s, c)),
+            "arcsec",
+        )
+        return cls(grid, cutoff, half)
+
+    @property
+    def error(self) -> float:
+        """Largest error of a read, as a share of what a clear pupil gives at most.
+
+        It is that of the worst wave in the worst place, and ``values_error`` on top. No
+        optic that only takes light away has a larger one. It is worked out from the
+        weights, and nobody has to state it.
+        """
+        kept = 1.0
+        for axis, count in enumerate(self.grid.shape[::-1]):
+            # With a margin every step is like the next. Without one the rim is worst.
+            steps = 1 if self.half else max(count - 1, 1)
+            at = self._margin + (np.arange(32 * steps) + 0.5) / 32
+            at = np.minimum(at, count - 1 - self._margin)
+            turn = 2j * np.pi * np.linspace(0, self._cycles(axis), 65)[:, None]
+            read = np.exp(turn * np.arange(count)) @ self._along(at, axis, np).T
+            kept *= 1 + np.abs(read - np.exp(turn * at)).max()
+        return self.values_error + float(kept - 1)
+
+    @property
+    def room_arcsec(self) -> float:
+        """Half the width of the square in which places may lie.
+
+        It is about the middle of the points and along their axes. Light that spreads
+        over more of the sky needs more points.
+        """
+        steps = np.hypot(*np.asarray(self.grid.basis))
+        counts = np.array(self.grid.shape[::-1])
+        return float(np.min(steps * (counts - 1 - 2 * self._margin)) / 2)
+
+    def weights(self, at_arcsec: ArrayLike) -> tuple[Array, Array]:
+        """Return the weight of every point in the read of every place.
+
+        The other methods use the same weights one axis at a time, which costs less.
+
+        Args:
+            at_arcsec: Places (x, y), shape (S, 2).
+
+        Returns:
+            A real matrix of shape (S, J) and a status word per place. The J points run
+            along x first, as in ``values.reshape(..., J)``. The weights of a place add
+            to 1, so an even value is read as itself.
+        """
+        along_y, along_x, words = self._place(at_arcsec)
+        weights = along_y[:, :, None] * along_x[:, None, :]
+        return weights.reshape(len(words), -1), words
+
+    def read(self, values: ArrayLike, at_arcsec: ArrayLike) -> tuple[Array, Array]:
+        """Read values between the points.
+
+        Args:
+            values: Real or complex values on the points, shape (..., y, x).
+            at_arcsec: Places (x, y), shape (S, 2).
+
+        Returns:
+            Values at the places, shape (..., S), and a status word per place.
+        """
+        along_y, along_x, words = self._place(at_arcsec)
+        values = _ending_in(self.grid.shape, "values", values)
+        rows = jnp.einsum("...yx,sx->...ys", values, along_x)
+        return jnp.einsum("...ys,sy->...s", rows, along_y), words
+
+    def deposit(self, light: ArrayLike, at_arcsec: ArrayLike) -> tuple[Array, Array]:
+        """Put light at some places onto the points: the transpose of :meth:`read`.
+
+        The light on a point can be negative.
+
+        Args:
+            light: Real or complex light at each place, shape (..., S).
+            at_arcsec: Places (x, y), shape (S, 2).
+
+        Returns:
+            Light on the points, shape (..., y, x), and a status word per place. Light
+            of a place outside the room is not in it.
+        """
+        along_y, along_x, words = self._place(at_arcsec)
+        light = _ending_in(words.shape, "light", light)
+        rows = jnp.einsum("...s,sy->...ys", light, along_y)
+        return jnp.einsum("...ys,sx->...yx", rows, along_x), words
+
+    def deposit_cells(self, light: ArrayLike, cells: PixelGrid) -> Array:
+        """Put the light of cells onto the points, as :meth:`deposit` does.
+
+        Each cell counts as a point in its middle. Along each axis one small matrix does
+        it, and these are made once, on the host.
+
+        Args:
+            light: Real or complex light of each cell, shape (..., *cells.shape).
+            cells: Cells in arcsec, on the axes of the points and with the same origin,
+                all of them in the room. Their size is free.
+
+        Returns:
+            Light on the points, shape (..., y, x).
+        """
+        turned = np.linalg.solve(self.grid.basis, np.asarray(cells.basis))
+        steps = np.diag(turned)
+        if cells.unit != "arcsec" or np.any(
+            np.abs(turned - np.diag(steps)) > _REGISTERED * np.abs(steps).max()
+        ):
+            raise ValueError("cells must be in arcsec and on the axes of the points")
+        x, y = cells.centered_axes()
+        columns = self.grid.center_x + steps[0] * x
+        rows = self.grid.center_y + steps[1] * y
+        if not (np.all(self._holds(columns, 0)) and np.all(self._holds(rows, 1))):
+            raise ValueError(
+                f"the middles of some cells are beyond the room of {self.room_arcsec} "
+                "arcsec: lay more points, or leave these cells out"
+            )
+        light = _ending_in(cells.shape, "light", light)
+        along_x, along_y = self._along(columns, 0, np), self._along(rows, 1, np)
+        rows = jnp.einsum("...ba,by->...ya", light, along_y)
+        return jnp.einsum("...ya,ax->...yx", rows, along_x)
+
+    @property
+    def _margin(self) -> int:
+        """Points on each side that only serve the reads of places further in."""
+        return 0 if self.half is None else self.half - 1
+
+    def _cycles(self, axis) -> float:
+        """Return the step along x (0) or y (1) in shortest waves."""
+        return self.cutoff * math.hypot(*(row[axis] for row in self.grid.basis))
+
+    def _holds(self, at, axis) -> Array:
+        """Return whether the room holds places along one axis, in points."""
+        last = self.grid.shape[1 - axis] - 1 - self._margin
+        return (at >= self._margin - _REGISTERED) & (at <= last + _REGISTERED)
+
+    def _place(self, at_arcsec) -> tuple[Array, Array, Array]:
+        """Return the weights along y and along x and the status word of each place."""
+        at = _as_float64(at_arcsec)
+        if at.ndim != 2 or at.shape[1] != 2:
+            raise ValueError("at_arcsec must have shape (S, 2): one (x, y) per place")
+        columns, rows = self.grid.unit_to_pixel(at[:, 0], at[:, 1])
+        held = self._holds(columns, 0) & self._holds(rows, 1)
+        # A place that cannot be read must not reach the weights: it may be infinite.
+        along_x, along_y = (
+            jnp.where(held[:, None], self._along(jnp.where(held, x, 0.0), axis), 0.0)
+            for axis, x in enumerate((columns, rows))
+        )
+        words = jnp.where(held, 0, SOURCE_LEFT_OUT | SOURCE_UNKNOWN)
+        return along_y, along_x, words.astype(jnp.int32)
+
+    def _along(self, at, axis, xp=jnp) -> Array:
+        """Return the weights of the points of one axis for places in points."""
+        points = np.arange(self.grid.shape[1 - axis])
+        cycles, away = self._cycles(axis), at[:, None] - points
+        if self.half is None:
+            # The least mean error over all waves up to the cutoff, equally likely.
+            # Eigenvectors, as an inverse would lose the digits that matter.
+            alike = np.sinc(2 * cycles * (points[:, None] - points))
+            sizes, shapes = np.linalg.eigh(alike)
+            parts = xp.sinc(2 * cycles * away) @ (shapes / (sizes + _RIDGE))
+            weights = parts @ shapes.T
+        else:
+            beta = np.pi * self.half * (1 - 2 * cycles)
+            weights = kaiser_sinc(away, self.half, beta, xp=xp)
+        return weights / weights.sum(axis=1, keepdims=True)
