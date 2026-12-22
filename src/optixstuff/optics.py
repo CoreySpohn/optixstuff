@@ -161,6 +161,29 @@ class AbstractOptics(eqx.Module):
             axes are ``("node",)``, or ``()`` for the same image at every node.
         """
 
+    def fields(
+        self,
+        offset_arcsec: ArrayLike,
+        diameter_arcsec: ArrayLike | None,
+        nodes_nm: ArrayLike,
+        grid: PixelGrid,
+        wavefront: Wavefront | None = None,
+        pose: Pose | None = None,
+    ) -> Array:
+        """Return the complex field of one source of unit light, shape (Q, C, y, x).
+
+        An optic may leave this out, and then refuses. The C copies do not interfere,
+        such as points on a star or polarizations: the sum of their squares is what
+        :meth:`columns` gives for the same arguments. It is linear in the wavefront for
+        small steps, and ``optixstuff.star_field.StarField`` holds that line. A field
+        has no status words, so an optic refuses what it would mark, and a spread.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} gives images and not the field behind them, which "
+            "a wavefront control needs. Take a StarField from a table, or an optic "
+            "that propagates the field"
+        )
+
     @abstractmethod
     def cells(self, grid: PixelGrid) -> PixelGrid:
         """Return the cells in which this optic wants extended light.
