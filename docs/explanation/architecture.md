@@ -551,6 +551,11 @@ shared `Frame` without asking the consumer to repeat a diameter conversion.
 For segmented apertures the inscribed circle follows the scalloped outer outline,
 bridging perimeter gaps; the internal segment gaps reduce collecting area only
 through the declared segment sizes, and do not define the aperture diameter.
+`SegmentedPupil.outline` is the exact edge of the open area as an `Outline` in
+meters, one loop for each segment in the order of `segment_centers_m`, and
+`segment_outlines` has the same loops one by one. Draw the entrance of an optic from
+it: `sample` and `amplitude` count points, which place an edge only to a share of a
+cell.
 
 ```{code-cell} ipython3
 segmented = ox.SegmentedPupil(n_rings=2, segment_point_to_point_m=1.2, segment_gap_m=0.01)

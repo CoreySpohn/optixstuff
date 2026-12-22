@@ -13,6 +13,7 @@ from hwoutils.leaves import as_float_leaf, is_traced
 from jaxtyping import Array
 
 from optixstuff.grids import Frame, PixelGrid
+from optixstuff.placement import Outline, Segment
 
 
 class AbstractPupil(eqx.Module):
@@ -385,6 +386,37 @@ class SegmentedPupil(AbstractPupil):
             (sqrt(3) / 2 * (q + r), (r - q) / 2), axis=-1
         )
 
+    @property
+    def outline(self) -> Outline:
+        """The exact edge of the open area in meters, one loop for each segment.
+
+        Draw the entrance of an optic from it. The modes of the segments have the same
+        edges, and another drawing of the pupil under them, such as ``sample``, leaves
+        a wrong path in the cells on an edge.
+        """
+        return Outline.from_loops(self._loops(), unit="m", frame="pupil")
+
+    @property
+    def segment_outlines(self) -> tuple[Outline, ...]:
+        """The loops of ``outline`` one by one, in the order of the centers."""
+        return tuple(
+            Outline.from_loops([loop], unit="m", frame="pupil")
+            for loop in self._loops()
+        )
+
+    def _loops(self):
+        """The six edges of each segment, counterclockwise."""
+        a, h = self.segment_point_to_point_m / 2, self.segment_flat_to_flat_m / 2
+        corners = np.array(
+            [(a, 0), (a / 2, h), (-a / 2, h), (-a, 0), (-a / 2, -h), (a / 2, -h)]
+        )
+        for center in self.segment_centers_m:
+            points = [tuple(point) for point in center + corners]
+            yield [
+                Segment(*ends)
+                for ends in zip(points, points[1:] + points[:1], strict=True)
+            ]
+
     def amplitude(self, grid):
         """Return the binary entrance mask from sample(grid).
 
@@ -392,7 +424,8 @@ class SegmentedPupil(AbstractPupil):
             grid: Pupil grid in meters or circumscribed diameters.
 
         Returns:
-            Union of the segments at the pixel centers.
+            Union of the segments at the pixel centers. The modes of the segments
+            need the exact shares of ``outline`` instead.
         """
         return self.sample(grid)
 
@@ -411,7 +444,8 @@ class SegmentedPupil(AbstractPupil):
 
         Returns:
             Open fractions (Y, X) or (segment, Y, X) at the collecting area
-            precision. Use the same sampling for the entrance and its modes.
+            precision. Points place an edge to a share of a cell only. The exact
+            edges, which the modes of the segments follow, are in ``outline``.
 
         Raises:
             ValueError: For non-pupil units or invalid sampling.
