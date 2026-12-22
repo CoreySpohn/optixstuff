@@ -12,7 +12,7 @@ from typing import Self
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from hwoutils.leaves import as_complex_leaf, as_float_leaf
+from hwoutils.leaves import as_complex_leaf, as_float_leaf, optional
 from hwoutils.precision import require_float64
 from jaxtyping import Array, ArrayLike
 
@@ -26,24 +26,39 @@ def _contract(response, nm):
 
 
 class StarField(eqx.Module):
-    """The star's field on the detector about one wavefront, linear in named modes.
+    """The star's field on the detector, linear in the whole wavefront of named modes.
 
-    Its unit is the root of what the light is counted in, such as recorded electrons of
-    one frame.
+    Its unit is the root of electrons per second, so that frames of any length can use
+    it: whoever has a frame multiplies by the root of its time.
+
+    **Coefficients are totals:** what a mirror holds, what a loop adds and what has
+    drifted, all in one. The point is where the line touches the curve and says nothing
+    else. No command is stored here, because the exposure has it.
+
+    **A field that was sensed** is a measurement and comes with its error. Give the best
+    guess, which is not the raw estimate of each pixel, and in ``error`` a root of what
+    is left: the rest is that root times independent complex normal numbers. A law that
+    takes a raw estimate for the truth gave errors 3 to 5 times too small.
 
     Attributes:
         names: The modes that it answers, those of mirrors and of a drift alike.
-        point_nm: Coefficients at which it holds, shape ``(M,)``.
+        point_nm: Total coefficients at which the line touches, shape ``(M,)``.
         field: Field there, shape ``(C, ny, nx)``. Copies along the first axis do not
             interfere: the light is the sum of their squares. They are wavelengths,
             points on the star, polarizations, or places inside a pixel.
         slope: Linear map from a step ``(M,)`` in nm to the change of the field.
+        error: Root of the covariance of its error, shape ``(K, C, ny, nx)``, or None
+            for a field that comes from a design.
+        sensed_on: Identities of the exposures that it was sensed on. It holds their
+            light already, so it must not serve as prior knowledge for them.
     """
 
     names: tuple[str, ...] = eqx.field(static=True, converter=tuple)
     point_nm: Array = eqx.field(converter=as_float_leaf)
     field: Array = eqx.field(converter=as_complex_leaf)
     slope: Callable[[Array], Array]
+    error: Array | None = eqx.field(default=None, converter=optional(as_complex_leaf))
+    sensed_on: tuple[str, ...] = eqx.field(default=(), static=True, converter=tuple)
 
     def __check_init__(self):
         """Refuse shapes that do not fit, and single precision."""
@@ -52,6 +67,10 @@ class StarField(eqx.Module):
             raise ValueError(f"the mode names {self.names} repeat")
         if self.point_nm.shape != (len(self.names),) or self.field.ndim != 3:
             raise ValueError("expected one coefficient per name and a field (C, y, x)")
+        if self.error is not None and self.error.shape[1:] != self.field.shape:
+            raise ValueError(
+                "expected an error (K, C, y, x) on the samples of the field"
+            )
 
     @classmethod
     def linearize(
@@ -89,7 +108,7 @@ class StarField(eqx.Module):
         return star
 
     def at(self, wavefront: Wavefront) -> Array:
-        """Return the field at a wavefront. A mode that it does not name is at zero."""
+        """Return the field at a whole wavefront, zero in each mode it leaves out."""
         return self.field + self.slope(
             wavefront.match(self.names).mean_nm - self.point_nm
         )

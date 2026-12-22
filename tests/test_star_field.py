@@ -1,5 +1,7 @@
 """The star's field as a line in named modes."""
 
+import dataclasses
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -70,6 +72,8 @@ def test_what_a_field_refuses():
         StarField.from_table(NAMES, jnp.zeros(2), field, table)
     with pytest.raises(ValueError, match="expected a response"):
         StarField.from_table(NAMES, jnp.zeros(3), field, table.swapaxes(0, 1))
+    with pytest.raises(ValueError, match="on the samples of the field"):
+        dataclasses.replace(star, error=jnp.zeros((4, 2, 2, 2)))
     toy = ToyCoronagraph(Band(3300.0, 3310.0), 6.5, 1.4, stop=0.6, order=24)
     grid = PixelGrid.regular((3, 3), 0.05, "arcsec")
     with pytest.raises(NotImplementedError, match="ToyCoronagraph gives images"):
