@@ -302,11 +302,22 @@ class BandRule(eqx.Module):
         weights_nm: Integration weights in nm, shape (Q,). They sum to the
             width of the band.
         band: The band.
+        pieces: ``(low_nm, high_nm, order)`` of each Gauss-Legendre piece, in
+            order, or None for a rule built from bare nodes and for a coarse one.
+        shares: For a coarse rule, how much of a value at each node of the full
+            rule goes to each of its own, shape (n, Q). Otherwise None. See
+            :meth:`condense`.
     """
 
     nodes_nm: Array = eqx.field(converter=_as_float64)
     weights_nm: Array = eqx.field(converter=_as_float64)
     band: Band = eqx.field(static=True)
+    pieces: tuple[tuple[float, float, int], ...] | None = eqx.field(
+        static=True, default=None
+    )
+    shares: Array | None = eqx.field(
+        default=None, converter=lambda x: None if x is None else _as_float64(x)
+    )
 
     def __check_init__(self):
         """Refuse a rule that does not integrate over its own band."""
@@ -315,6 +326,14 @@ class BandRule(eqx.Module):
             raise ValueError("a band rule needs a band of positive width")
         if self.nodes_nm.ndim != 1 or self.nodes_nm.shape != self.weights_nm.shape:
             raise ValueError("nodes_nm and weights_nm must both have shape (Q,)")
+        size = self.nodes_nm.size
+        if self.pieces is not None:
+            edges = [low, *(piece[1] for piece in self.pieces)]
+            starts = [*(piece[0] for piece in self.pieces), high]
+            if edges != starts or sum(piece[2] for piece in self.pieces) != size:
+                raise ValueError("the pieces must span the band and hold every node")
+        if self.shares is not None and self.shares.shape[:-1] != (size,):
+            raise ValueError(f"shares must have shape ({size}, Q)")
         if is_concrete(self.nodes_nm, self.weights_nm):
             nodes, weights = np.asarray(self.nodes_nm), np.asarray(self.weights_nm)
             inside = np.all((nodes >= low) & (nodes <= high))
@@ -338,7 +357,8 @@ class BandRule(eqx.Module):
         """Build a Gauss-Legendre rule on each piece of a band between breaks.
 
         The breaks, their merging and the nodes per piece are those of
-        :meth:`optixstuff.spectral.Quadrature.build`.
+        :meth:`optixstuff.spectral.Quadrature.build`. The rule keeps the layout in
+        ``pieces``.
 
         Args:
             band: The band to integrate over.
@@ -354,7 +374,7 @@ class BandRule(eqx.Module):
         rule = Quadrature.build(
             (band,), *models, order=order, breaks_nm=breaks_nm, field_lod=field_lod
         )
-        return cls(rule.nodes_nm[0], rule.weights_nm[0], band)
+        return cls(rule.nodes_nm[0], rule.weights_nm[0], band, rule.pieces[0])
 
     def coarse(self, n: int) -> "BandRule":
         """Return the Gauss rule with ``n`` nodes of this rule's own sums.
@@ -365,7 +385,8 @@ class BandRule(eqx.Module):
         nodes are generally not among the nodes of this rule.
 
         It is meant for a preconditioner, which only has to be close. Never
-        report a number computed with it.
+        report a number computed with it. Factors that are known on the full rule
+        come to its nodes with :meth:`condense`.
 
         Args:
             n: Number of nodes, an integer from 1 to the size of this rule.
@@ -388,8 +409,13 @@ class BandRule(eqx.Module):
             columns.append(2 * scaled * columns[-1] - columns[-2])
         basis, _ = jnp.linalg.qr(jnp.stack(columns[:n], axis=1))
         nodes, vectors = jnp.linalg.eigh(basis.T @ (scaled[:, None] * basis))
-        weights = (root @ basis @ vectors) ** 2
-        return BandRule(center + half * nodes, weights, self.band)
+        # Column i is the root of the weights times the polynomial that is zero at every
+        # coarse node but the i-th, up to a factor, which its own sum removes.
+        columns = basis @ vectors
+        sums = root @ columns
+        shares = (root[:, None] * columns / sums).T
+        nodes = center + half * nodes
+        return BandRule(nodes, sums**2, self.band, shares=self._chain(shares))
 
     def subset(self, n: int) -> "BandRule":
         """Return a rule with ``n`` of this rule's own nodes.
@@ -409,14 +435,60 @@ class BandRule(eqx.Module):
             The coarse rule. Its nodes equal nodes of this rule bit for bit. It can
             be built inside a compiled function.
         """
+        n = self._count(n)
+        if n == self.nodes_nm.size:
+            return self
         nodes, weights = [], []
-        for run in np.array_split(np.arange(self.nodes_nm.size), self._count(n)):
+        shares = jnp.zeros((n, self.nodes_nm.size))
+        for i, run in enumerate(np.array_split(np.arange(self.nodes_nm.size), n)):
             here, weight = self.nodes_nm[run], self.weights_nm[run]
             total = jnp.sum(weight)
-            mean = weight @ here / jnp.where(total > 0, total, 1.0)
-            nodes.append(here[jnp.argmin(jnp.abs(here - mean))])
+            share = weight / jnp.where(total > 0, total, 1.0)
+            nodes.append(here[jnp.argmin(jnp.abs(here - share @ here))])
             weights.append(total)
-        return BandRule(jnp.stack(nodes), jnp.stack(weights), self.band)
+            shares = shares.at[i, run].set(share)
+        nodes, weights = jnp.stack(nodes), jnp.stack(weights)
+        return BandRule(nodes, weights, self.band, shares=self._chain(shares))
+
+    def condense(self, values: ArrayLike, axis: int = 0) -> Array:
+        """Bring values from the nodes of the full rule to the nodes of this one.
+
+        A preconditioner needs dear factors, the optics, on a few nodes, and can have
+        cheap ones, the sky, on all of them. For any values ``f`` on the full rule and
+        a polynomial ``p`` in wavelength::
+
+            sum(w_coarse * condense(f) * p(x_coarse)) == sum(w * f * p(x))
+
+        ``f`` need not be smooth: a stellar line keeps its light. It holds for ``p`` up
+        to degree ``n - 1`` after :meth:`coarse`, and only for a constant ``p`` after
+        :meth:`subset`, where each node takes the weighted mean of its run. A constant
+        ``f`` stays that constant. After :meth:`coarse` a condensed value can be
+        negative where ``f`` is rough, so this is a sum and not a spectrum.
+
+        A coarse rule of a coarse rule condenses from the full rule at the start. A
+        full rule returns the values as they are.
+
+        Args:
+            values: Values at the nodes of the full rule, with Q entries along ``axis``.
+            axis: The axis of the nodes.
+
+        Returns:
+            The values with n entries along ``axis``.
+        """
+        values = _as_float64(values)
+        count = self.nodes_nm.size if self.shares is None else self.shares.shape[1]
+        if values.shape[axis] != count:
+            raise ValueError(
+                f"{values.shape[axis]} values along axis {axis} for {count} nodes of "
+                "the full rule"
+            )
+        if self.shares is None:
+            return values
+        return jnp.moveaxis(jnp.tensordot(self.shares, values, (1, axis)), 0, axis)
+
+    def _chain(self, shares) -> Array:
+        """Return shares of the full rule for shares of this one."""
+        return shares if self.shares is None else shares @ self.shares
 
     def _count(self, n) -> int:
         """Return a number of nodes, refusing one that this rule cannot give."""
@@ -430,14 +502,16 @@ class Wavefront(eqx.Module):
     """The wavefront during one exposure, as coefficients of named modes.
 
     The coefficients are ``mean_nm + spread_nm @ z``, where the entries of
-    ``z`` are independent with zero mean and unit variance. Without a spread it
-    is the wavefront of one instant.
+    ``z`` are independent standard normals. An image is the average over them. Light
+    is quadratic in the field, so another law with the same covariance gives another
+    image as soon as the spread is not small against a wave, or where a mask leaves a
+    deep null. Without a spread it is the wavefront of one instant.
 
     Attributes:
         names: Names of the modes.
         mean_nm: Mean coefficient of each mode in nm, shape (M,).
-        spread_nm: Root of the covariance about the mean in nm, shape (M, R),
-            or None.
+        spread_nm: Root of the covariance of a normal law about the mean in nm, shape
+            (M, R), or None.
     """
 
     names: tuple[str, ...] = eqx.field(static=True, converter=tuple)

@@ -494,6 +494,63 @@ def test_a_subset_keeps_whole_nodes_and_the_whole_weight():
     np.testing.assert_array_equal(rule.subset(7).nodes_nm, nodes)
 
 
+def test_a_rule_keeps_its_pieces():
+    """Fails if a layout is lost, contradicts the nodes, or reaches a coarse rule."""
+    rule = BandRule.from_band(BAND, order=2, breaks_nm=(512.0, 530.0))
+    assert rule.pieces == ((500.0, 512.0, 2), (512.0, 530.0, 2), (530.0, 560.0, 2))
+    assert BandRule(rule.nodes_nm, rule.weights_nm, BAND).pieces is None
+    assert rule.coarse(6).pieces == rule.subset(6).pieces == rule.pieces
+    assert rule.coarse(3).pieces is None and rule.subset(3).pieces is None
+    gap = (*rule.pieces[:2], (531.0, 560.0, 2))
+    for wrong in (rule.pieces[1:], gap, ((500.0, 560.0, 5),)):
+        with pytest.raises(ValueError, match="pieces"):
+            BandRule(rule.nodes_nm, rule.weights_nm, BAND, wrong)
+
+
+@vv.case("spectral-quadrature", "code-verification")
+@pytest.mark.parametrize("run", ["plain", "compiled", "mapped"])
+def test_a_condensed_spectrum_keeps_its_sums(run):
+    """A random spectrum on 68 nodes with breaks, against the sums of the full rule.
+
+    They agree for polynomials of degree n - 1 after ``coarse``, and for a constant
+    after ``subset``, and the next degree does not. Fails if a share goes to the wrong
+    node, has the wrong sign, or grows where nodes crowd at the breaks.
+    """
+    rng = np.random.default_rng(0)
+    rule = BandRule.from_band(BAND, order=4, breaks_nm=rng.uniform(501, 559, 16))
+    assert rule.nodes_nm.size == 68
+    spectra = rng.uniform(0.0, 1.0, (3, 68))
+
+    def sums(rule, values, degree):
+        scaled = (rule.nodes_nm - 530.0) / 30.0
+        powers = np.polynomial.legendre.legvander(np.asarray(scaled), degree)
+        return np.asarray(values * rule.weights_nm) @ powers
+
+    def condense(few):
+        if run == "mapped":
+            return jax.vmap(few.condense)(spectra)
+        call = lambda rule, values: rule.condense(values, axis=1)  # noqa: E731
+        return (eqx.filter_jit(call) if run == "compiled" else call)(few, spectra)
+
+    for n in (1, 4, 7, 17):
+        for few, degree in ((rule.coarse(n), n - 1), (rule.subset(n), 0)):
+            assert np.sum(np.abs(few.shares), axis=1).max() < 3
+            own = sums(few, condense(few), degree + 1)
+            full = sums(rule, spectra, degree + 1)
+            _same(own[:, : degree + 1], full[:, : degree + 1], 256)
+            assert np.max(np.abs(own[:, -1] - full[:, -1])) > 1e-9
+            _same(few.condense(np.ones(68)), np.ones(n), 64)
+    # A coarse rule of a coarse rule condenses from the full one.
+    twice, once = rule.coarse(7).coarse(3), rule.coarse(3)
+    _same(twice.condense(spectra, axis=1), once.condense(spectra, axis=1), 64)
+    chained = rule.subset(17).subset(4)
+    _same(sums(chained, chained.condense(spectra, 1), 0), sums(rule, spectra, 0), 64)
+    np.testing.assert_array_equal(rule.condense(spectra, axis=-1), spectra)
+    for few in (rule, rule.coarse(4)):
+        with pytest.raises(ValueError, match="68 nodes of the full rule"):
+            few.condense(spectra)
+
+
 def test_a_rule_integrates_over_its_own_band_only():
     """Fails if a throughput hides in the weights, or coarse adds nodes."""
     rule = BandRule.from_band(BAND, order=2, breaks_nm=(512.0,))
