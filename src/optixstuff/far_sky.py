@@ -54,10 +54,8 @@ class FarSky(eqx.Module):
     room, at a clump or at a narrow belt they do not. So what the sky has above its mean
     is summed once more with the waves of such rings, for stops of 0.5 to 0.9 of the
     pupil. Twice the largest sum is the doubt. It vanishes for an even sky. Behind a
-    round stop it was above the error, or the error was below 1.5e-3 of the light, for
+    round stop it was above the error, or the error was below 2e-3 of the light, for
     dust that falls with the distance and for belts and clumps 1 to 4 lambda/D wide.
-    That is with the room of :meth:`~optixstuff.light.Lattice.room_for`, and 2.5e-3
-    where the room ends closer than that.
 
     Attributes:
         lattice: The points on which the optic takes light. The sky here begins where
