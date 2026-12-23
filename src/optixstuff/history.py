@@ -33,11 +33,12 @@ class WavefrontHistory(eqx.Module):
 
     **Between two samples the light lies on a line, and not the modes.** An exposure
     shows the mean of light, which is quadratic in the modes. A line between two sets of
-    modes passes too close to their mean and loses light at every step: 3 percent with
-    10 samples in a turn of a mode, 25 percent with 3, and more where the modes wander.
-    A line between the two amounts of light is right on average in all of these cases.
-    It gives a window the weighted mean of its samples, in the modes and in their
-    products, so two halves of a window add up to the whole.
+    modes passes too close to their mean and loses light at every step. A mode loses 6
+    percent of its light with 10 samples in a turn, 33 percent with 4, and 21 percent if
+    it wanders and forgets within a step. A line between the two amounts of light is
+    right on average in all of these cases. It gives a window the weighted mean of its
+    samples, in the modes and in their products, so two halves of a window add up to the
+    whole.
 
     **Is it fine enough?** Play every second sample. The change is about what the gaps
     may hide. An exposure that is short against the gaps sees one instant, and may
