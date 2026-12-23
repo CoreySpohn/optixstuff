@@ -1,6 +1,7 @@
 """The optics contract, a toy that keeps it, and wrong optics that must not pass."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import equinox as eqx
 import ineedvalidation as vv
@@ -173,6 +174,7 @@ class Delivered(AbstractOptics):
     source: ToyCoronagraph
     nodes_nm: jax.Array = eqx.field(converter=jnp.asarray)
     support: Support | None
+    diameter_m: None = None
 
     def columns(self, offset_arcsec, diameter_arcsec, nodes_nm, grid, *options):
         if any(option is not None for option in (diameter_arcsec, *options)):
@@ -574,3 +576,18 @@ def test_a_wrong_optic_fails(wrong, message):
     bare = dict(wavefront=None, diameter_arcsec=None, tilt=None)
     with pytest.raises(AssertionError, match=message):
         check(optics, **(bare if issubclass(wrong, Bare) else {}))
+
+
+def test_the_open_share_is_that_of_the_entrance_pupil():
+    """Fails if a pupil with a hole is taken for a full disk."""
+
+    class Pierced(Delivered):
+        entrance: object = None
+
+    grid = PixelGrid.pupil(400)
+    r = jnp.hypot(*grid.coordinates())
+    pupil = SimpleNamespace(data=((r < 0.5) & (r > 0.1)).astype(complex), grid=grid)
+    optic = Pierced(TOY, jnp.zeros(1), None, entrance=pupil)
+    np.testing.assert_allclose(optic.open_share, 1 - 0.2**2, rtol=2e-3)
+    assert Delivered(TOY, jnp.zeros(1), None).open_share is None
+    assert TOY.open_share == 1.0
