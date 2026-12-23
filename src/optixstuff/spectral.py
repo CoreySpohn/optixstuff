@@ -345,19 +345,6 @@ class Band:
         """Full band width [nm]."""
         return self.high_nm - self.low_nm
 
-    def contains_wavelength(self, wavelength_nm):
-        """Test exact float32 limits. Use within_band for registered edges.
-
-        Args:
-            wavelength_nm: Scalar or array of wavelengths in nm.
-
-        Returns:
-            Inclusive membership mask at the common dispatch precision.
-        """
-        return _band_membership(
-            wavelength_nm, self.low_nm, self.high_nm, xp=jnp, register=False
-        )
-
     def split(self, n: int, spacing: str = "linear") -> tuple["Band", ...]:
         """Partition into n bands using one shared edge table, including endpoints.
 

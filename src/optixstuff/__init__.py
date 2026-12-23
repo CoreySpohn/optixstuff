@@ -23,7 +23,6 @@ from optixstuff.coronagraph import (
 from optixstuff.data import (
     ELECTRON_COUNT_QUANTITIES,
     ExposureData,
-    HostRecords,
     stack_exposure_data,
 )
 from optixstuff.detector import (
@@ -78,9 +77,7 @@ from optixstuff.information import AbstractInformation
 from optixstuff.instrument import Instrument, WarmEmission
 from optixstuff.linear_remainder import (
     LinearRemainder,
-    bracket_tail,
     l2_norm,
-    tail_resolved,
 )
 from optixstuff.observation import Observation, stack_observations
 from optixstuff.observation_optics import (
@@ -220,7 +217,6 @@ __all__ = [  # noqa: RUF022
     "GaussianDetector",
     "HEAD_ACCURACY",
     "HalfMaximum",
-    "HostRecords",
     "INFEASIBLE_RATE",
     "IdealDetector",
     "GridRelation",
@@ -284,7 +280,6 @@ __all__ = [  # noqa: RUF022
     "WarmSurface",
     "ZeroPoint",
     "__version__",
-    "bracket_tail",
     "align_band",
     "align_offset",
     "build_facts",
@@ -325,6 +320,5 @@ __all__ = [  # noqa: RUF022
     "status_names",
     "surface_stamp",
     "status_ok",
-    "tail_resolved",
     "within_band",
 ]

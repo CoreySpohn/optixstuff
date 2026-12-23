@@ -1,6 +1,6 @@
 """Synthetic measured images and their exposure geometry."""
 
-from dataclasses import fields, replace
+from dataclasses import replace
 
 import equinox as eqx
 import jax
@@ -16,7 +16,6 @@ from optixstuff import (
     Exposure,
     ExposureData,
     FramePlan,
-    HostRecords,
     Image,
     Measure,
     PixelGrid,
@@ -394,35 +393,6 @@ def test_stack_refuses_wrong_axis_and_unequal_draw_exposures(events):
         stack_exposure_data(events, axis="band")
     with pytest.raises(ValueError, match="items"):
         stack_exposure_data(())
-
-
-def test_host_records_are_aligned_and_separate(events):
-    """The original file names and event count give exact host alignment."""
-    first = HostRecords("event", {"file": ("a.fits",)})
-    second = HostRecords("event", {"file": ("b.fits",)})
-    combined = HostRecords.concatenate((first, second))
-    stacked = stack_exposure_data(events)
-    first.require_aligned(events[0])
-    combined.require_aligned(stacked)
-    assert len(combined) == 2
-    assert combined.row(0) == {"file": "a.fits"}
-    assert combined.row(1) == {"file": "b.fits"}
-    with pytest.raises(ValueError, match="event"):
-        HostRecords("event", {"file": ("a", "b", "c")}).require_aligned(stacked)
-    with pytest.raises(ValueError, match="columns"):
-        HostRecords.concatenate((first, HostRecords("event", {"target": ("b",)})))
-    assert {field.name for field in fields(ExposureData)} == {
-        "image",
-        "variance",
-        "valid",
-        "flags",
-        "exposure",
-        "flag_names",
-        "invalid_flags",
-        "built_at",
-        "origin_yx",
-    }
-    assert all(isinstance(leaf, jax.Array) for leaf in jax.tree.leaves(stacked))
 
 
 def test_plane_contract(measurement):

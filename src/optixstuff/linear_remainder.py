@@ -390,38 +390,3 @@ class LinearRemainder(eqx.Module):
                 jnp.int32(probe_status),
             ),
         )
-
-
-def bracket_tail(
-    p_above_shifted_up: ArrayLike,
-    p_above_shifted_down: ArrayLike,
-    p_out: ArrayLike,
-) -> tuple[Array, Array]:
-    """Bound the true probability of exceeding a threshold.
-
-    Args:
-        p_above_shifted_up: Linear-model tail at the raised threshold.
-        p_above_shifted_down: Linear-model tail at the lowered threshold.
-        p_out: Upper bound on the probability outside the linear range.
-
-    Returns:
-        Lower and upper bounds on the true tail probability.
-    """
-    p_out = jnp.asarray(p_out)
-    return (
-        jnp.maximum(jnp.asarray(p_above_shifted_up) - p_out, 0),
-        jnp.minimum(jnp.asarray(p_above_shifted_down) + p_out, 1),
-    )
-
-
-def tail_resolved(p_tail_requested: ArrayLike, p_out: ArrayLike) -> Array:
-    """Check that the out-of-range budget is at most a tenth of the tail.
-
-    Args:
-        p_tail_requested: Probability of the requested tail.
-        p_out: Upper bound on the probability outside the linear range.
-
-    Returns:
-        Boolean array indicating where the out-of-range budget is met.
-    """
-    return jnp.asarray(p_out) <= jnp.asarray(p_tail_requested) / 10
