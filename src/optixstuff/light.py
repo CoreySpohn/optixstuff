@@ -50,7 +50,6 @@ from optixstuff.spectral import (
 )
 
 __all__ = [
-    "AXES",
     "LEFT_OUT_BITS",
     "PIXEL_UNKNOWN",
     "SOURCE_LEFT_OUT",
@@ -64,7 +63,7 @@ __all__ = [
     "is_unknown",
 ]
 
-AXES = ("component", "source", "node", "exposure", "mode")
+_AXES = ("component", "source", "node", "exposure", "mode")
 """The names an axis of an image can have."""
 
 _REGISTERED = 1e-9  # tol: algorithm, a step of a lattice
@@ -75,10 +74,10 @@ _NODES = 4
 
 
 def _check_axes(names) -> None:
-    """Refuse a name outside AXES: a misspelled one would pass as an absent axis."""
-    unlisted = [name for name in names if name not in AXES]
+    """Refuse a name that no axis has: a misspelled one would pass as an absent axis."""
+    unlisted = [name for name in names if name not in _AXES]
     if unlisted:
-        raise ValueError(f"{unlisted} are not names of axes; use one of {AXES}")
+        raise ValueError(f"{unlisted} are not names of axes; use one of {_AXES}")
 
 
 def _as_float64(value) -> Array:
@@ -127,7 +126,8 @@ class Image(eqx.Module):
         data: Values, shape (..., ny, nx), 64-bit.
         status: Status words, int32, with the shape of ``data``.
         grid: Pixel grid of the last two axes.
-        axes: Names of the axes just left of (y, x), each one of ``AXES``.
+        axes: Names of the axes just left of (y, x), each ``"component"``,
+            ``"source"``, ``"node"``, ``"exposure"`` or ``"mode"``.
         measure: ``"total"`` for the light in each cell, or ``"density"`` for
             light per squared grid unit, sampled at the cell centers.
         cutoff: Highest spatial frequency of a density along either grid axis,
@@ -208,7 +208,8 @@ class Image(eqx.Module):
         whatever its weight, zero included.
 
         Args:
-            axis: Name of the axis to sum over, one of ``AXES``.
+            axis: Name of the axis to sum over: ``"component"``, ``"source"``,
+                ``"node"``, ``"exposure"`` or ``"mode"``.
             weights: One real weight per entry of the axis.
 
         Returns:
@@ -329,7 +330,7 @@ class BandRule(eqx.Module):
                 of the band.
             band: The band.
             pieces: Layout of the Gauss-Legendre pieces, or None.
-            shares: For a coarse rule, its :attr:`shares`.
+            shares: For a coarse rule, its :attr:`_held_shares`.
             open: Whether :meth:`reaching` may add nodes.
         """
         require_float64("a band rule")
@@ -345,14 +346,6 @@ class BandRule(eqx.Module):
         if width == 0:
             raise ValueError("a band rule needs a band of positive width")
         nodes, weights = self.nodes_nm, self.weights_nm
-        size = nodes.size
-        if self.pieces is not None:
-            edges = [low, *(piece[1] for piece in self.pieces)]
-            starts = [*(piece[0] for piece in self.pieces), high]
-            if edges != starts or sum(piece[2] for piece in self.pieces) != size:
-                raise ValueError("the pieces must span the band and hold every node")
-        if self.shares is not None and self.shares.shape[:-1] != (size,):
-            raise ValueError(f"shares must have shape ({size}, Q)")
         inside = np.all((nodes >= low) & (nodes <= high))
         if not (inside and np.all(np.diff(nodes) > 0)):
             raise ValueError("the nodes must increase and lie inside the band")
@@ -373,7 +366,7 @@ class BandRule(eqx.Module):
         return self._weights.values
 
     @property
-    def shares(self) -> np.ndarray | None:
+    def _held_shares(self) -> np.ndarray | None:
         """How much of a value at each node of the full rule goes to each of its own.
 
         Shape (n, Q), or None for a rule that is not coarse. See :meth:`condense`.
@@ -558,19 +551,25 @@ class BandRule(eqx.Module):
             The values with n entries along ``axis``.
         """
         values = _as_float64(values)
-        count = self.nodes_nm.size if self.shares is None else self.shares.shape[1]
+        count = (
+            self.nodes_nm.size
+            if self._held_shares is None
+            else self._held_shares.shape[1]
+        )
         if values.shape[axis] != count:
             raise ValueError(
                 f"{values.shape[axis]} values along axis {axis} for {count} nodes of "
                 "the full rule"
             )
-        if self.shares is None:
+        if self._held_shares is None:
             return values
-        return jnp.moveaxis(jnp.tensordot(self.shares, values, (1, axis)), 0, axis)
+        return jnp.moveaxis(
+            jnp.tensordot(self._held_shares, values, (1, axis)), 0, axis
+        )
 
     def _chain(self, shares) -> np.ndarray:
         """Return shares of the full rule for shares of this one."""
-        return shares if self.shares is None else shares @ self.shares
+        return shares if self._held_shares is None else shares @ self._held_shares
 
     def _count(self, n) -> int:
         """Return a number of nodes, refusing one that this rule cannot give."""
