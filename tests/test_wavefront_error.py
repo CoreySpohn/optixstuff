@@ -53,3 +53,21 @@ def test_what_cannot_be_is_refused():
         WavefrontError([1.0, 2.0], [1.0, 2.0], 60.0)
     with pytest.raises(ValueError, match="increase"):
         WavefrontError([1.0, 2.0], [1.0, 2.0], 60.0, [2.0, 1.0])
+
+
+def test_an_error_that_settles_changes_less_between_two_images():
+    """Fails if the settling time of an error is not read, or is read as its memory."""
+    lag_s, tau_s, light, change = 300.0, 3000.0, 3e-9, 1e-10
+    rough = changing_light(change, light, lag_s, tau_s)
+    at_once = changing_light(change, light, lag_s, tau_s, settle_s=1e-6)
+    np.testing.assert_allclose(at_once, rough, rtol=1e-6)
+    # With equal times an error keeps (1 + u) exp(-u) of itself, u = lag / time.
+    u = lag_s / tau_s
+    kept = (1 + u) * np.exp(-u)
+    smooth = changing_light(change, light, lag_s, tau_s, settle_s=tau_s)
+    left = np.sqrt(light**2 - change**2 / 2)
+    expected = change**2 / 2 / (light + left) / (1 - kept)
+    np.testing.assert_allclose(smooth, expected, rtol=1e-12)
+    assert WavefrontError(1.0, 0.0, tau_s, settle_s=90.0).settle_s == 90.0
+    with pytest.raises(ValueError, match="settle_s"):
+        WavefrontError(1.0, 0.0, tau_s, settle_s=0.0)
