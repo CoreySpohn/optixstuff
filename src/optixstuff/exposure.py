@@ -207,26 +207,6 @@ class FramePlan(_Plan):
         span = (counts - 1) * stride + frame
         return jnp.where(counts >= 1, span, jnp.asarray(jnp.nan, dtype))
 
-    def collection_midpoint_s(self, *, read_time_s, overlaps_read: bool) -> jnp.ndarray:
-        """Seconds from the first gate opening to the middle of collection.
-
-        The gates are symmetric about the midpoint of the span, which is not
-        half of ``occupied_time_s``: the last read follows the last gate.
-
-        Args:
-            read_time_s: Seconds of read between frames, scalar or shape (W,).
-            overlaps_read: Whether collection continues during the read.
-
-        Returns:
-            Midpoint offset in seconds, scalar or shape (W,); NaN when there is
-            no collection. Add it to an elapsed-seconds value, never to a time
-            in days.
-        """
-        return (
-            self.collection_span_s(read_time_s=read_time_s, overlaps_read=overlaps_read)
-            / 2
-        )
-
 
 class RampPlan(_Plan):
     """Equally spaced nondestructive reads with a fixed group count.
@@ -581,29 +561,4 @@ class Exposure(eqx.Module):
             instrument=self.instrument,
             bands=self.bands,
             pedestal_e_per_s=self.pedestal_e_per_s,
-        )
-
-    def collection_midpoint_s(self, *, read_time_s, overlaps_read: bool) -> jnp.ndarray:
-        """Seconds from ``time_d`` to the middle of collection.
-
-        Args:
-            read_time_s: Seconds of read between frames, from the stated gates.
-            overlaps_read: Whether collection continues during the read.
-
-        Returns:
-            Zero in the dtype of ``time_d`` when there is no plan (an instant),
-            else ``plan.collection_midpoint_s``. An offset in seconds: add it to
-            an elapsed-seconds value, never to ``time_d`` in days.
-        """
-        if self.plan is None:
-            return jnp.zeros((), dtype=self.time_d.dtype)
-        if isinstance(self.plan, RampPlan):
-            return (
-                0.5
-                * self.plan.group_time_s
-                * (self.plan.n_groups - 1)
-                * self.plan.n_integrations
-            )
-        return self.plan.collection_midpoint_s(
-            read_time_s=read_time_s, overlaps_read=overlaps_read
         )

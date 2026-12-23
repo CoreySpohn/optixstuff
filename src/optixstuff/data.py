@@ -1,9 +1,8 @@
 """Measured detector images, their exposures and aligned host records."""
 
 import dataclasses
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
-from types import MappingProxyType
+from collections.abc import Sequence
+from dataclasses import replace
 
 import equinox as eqx
 import jax
@@ -530,95 +529,3 @@ def stack_exposure_data(
         built_at=first.built_at,
         origin_yx=first.origin_yx,
     )
-
-
-@dataclass(frozen=True)
-class HostRecords:
-    """Host values aligned with measured events or draws.
-
-    Attributes:
-        axis: `"event"` or `"draw"`.
-        columns: Ordered mapping from column names to tuples of host values.
-    """
-
-    axis: str
-    columns: Mapping[str, tuple]
-
-    def __post_init__(self):
-        """Store immutable columns, requiring one host value per row."""
-        if self.axis not in _AXES:
-            raise ValueError("axis must be 'event' or 'draw'")
-        columns = {name: tuple(values) for name, values in self.columns.items()}
-        if len({len(values) for values in columns.values()}) > 1:
-            raise ValueError("columns must have equal lengths")
-        if any(not isinstance(name, str) for name in columns):
-            raise ValueError("columns must have string names")
-        if any(
-            value is not None and not isinstance(value, (str, int, float, bool))
-            for values in columns.values()
-            for value in values
-        ):
-            raise ValueError(
-                "columns must contain host strings, numbers, booleans or None"
-            )
-        object.__setattr__(self, "columns", MappingProxyType(columns))
-
-    def __len__(self) -> int:
-        """Count the rows shared by the columns.
-
-        Returns:
-            The number of rows, zero for a table without columns.
-        """
-        return len(next(iter(self.columns.values()), ()))
-
-    def row(self, index: int) -> dict:
-        """Read one row as a dictionary.
-
-        Args:
-            index: Row position, with negative indices from the end.
-
-        Returns:
-            The values at this row, in column order.
-        """
-        index = range(len(self))[index]
-        return {name: values[index] for name, values in self.columns.items()}
-
-    @classmethod
-    def concatenate(cls, records: Sequence["HostRecords"]) -> "HostRecords":
-        """Join tables of the same axis and ordered columns.
-
-        Args:
-            records: Nonempty sequence of compatible tables.
-
-        Returns:
-            A table with rows in input order.
-        """
-        if not records:
-            raise ValueError("records must contain at least one table")
-        first = records[0]
-        names = tuple(first.columns)
-        for index, table in enumerate(records[1:], start=1):
-            if table.axis != first.axis:
-                raise ValueError(f"records item {index}: axis differs")
-            if tuple(table.columns) != names:
-                raise ValueError(f"records item {index}: columns differ")
-        return cls(
-            first.axis,
-            {
-                name: tuple(value for table in records for value in table.columns[name])
-                for name in names
-            },
-        )
-
-    def require_aligned(self, data: ExposureData) -> None:
-        """Require one row per item on this axis of the measurement.
-
-        Args:
-            data: The measurement the rows describe.
-        """
-        axes = data.image.leading_axes
-        size = data.image.data.shape[axes.index(self.axis)] if self.axis in axes else 1
-        if len(self) != size:
-            raise ValueError(
-                f"{self.axis} axis has {size} items but records has {len(self)} rows"
-            )

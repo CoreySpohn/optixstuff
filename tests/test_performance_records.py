@@ -637,14 +637,16 @@ def test_ring_symmetrization_converges_in_azimuth_count():
     Fails if the ring mean depends on the angle count once it exceeds the map's
     highest harmonic.
     """
-    from optixstuff.performance import ring_azimuth_samples, ring_symmetrized
+    from optixstuff.performance import _ring_symmetrized_f64, ring_azimuth_samples
 
     _, star, grid = _modulated_star()
-    default = np.asarray(ring_symmetrized(star).data)
+    default = np.asarray(_ring_symmetrized_f64(star.integrated()).data)
     center = (grid.center_y, grid.center_x)
     assert ring_azimuth_samples(grid.shape, center) > 64
     for n_theta in (8, 16, 32, 64):
-        rung = np.asarray(ring_symmetrized(star, n_theta=n_theta).data)
+        rung = np.asarray(
+            _ring_symmetrized_f64(star.integrated(), n_theta=n_theta).data
+        )
         np.testing.assert_allclose(rung, default, rtol=1e-3, atol=1e-3 * default.max())
 
 
@@ -1194,36 +1196,6 @@ def test_aperture_weights_across_a_window_tie(precision, displaced_gaussian_sour
         )
 
 
-def test_ring_symmetrized_returns_working_precision(precision):
-    """Fails if the ring map leaves wider than the image it was built from.
-
-    The build runs in float64, so the float32 map is the float64 map rounded.
-    """
-    from optixstuff.performance import ring_symmetrized
-
-    _, star, _ = _modulated_star()
-    out = ring_symmetrized(star)
-    assert out.data.dtype == precision
-    narrow = ring_symmetrized(replace(star, data=jnp.asarray(star.data, np.float32)))
-    assert narrow.data.dtype == np.float32
-    scale = float(np.max(out.data))
-    np.testing.assert_allclose(
-        np.asarray(narrow.data),
-        np.asarray(out.data),
-        rtol=0,
-        atol=float(roundoff(scale, n_ops=4, dtype=np.float32)),
-    )
-
-
-def test_ring_symmetrized_photometry_guard_refuses_traced_image():
-    """Fails if a traced image gets past the host photometry guard."""
-    from optixstuff.performance import ring_symmetrized
-
-    _, star, _ = _modulated_star()
-    with pytest.raises(TypeError, match="concrete"):
-        jax.jit(lambda data: ring_symmetrized(replace(star, data=data)).data)(star.data)
-
-
 _FRAME = Frame(500, 6, "circumscribed")
 _AXIS = np.array([0.5, 1.0, 2.0, 4.0])
 
@@ -1567,12 +1539,3 @@ def test_separation_support():
         SampledProfile(**fields, count=0)
     with pytest.raises(ValueError, match="frame"):
         SampledProfile(**fields, count=4, frame=_FRAME)
-
-    short = SampledProfile(**fields, count=1)
-    by_mode, valid = SampledProfile.read_modes(
-        (profile, short), jnp.asarray([0.0, 2.5])
-    )
-    np.testing.assert_array_equal(by_mode, [[8.0, 2.0], [8.0, 8.0]])
-    np.testing.assert_array_equal(valid, [[True, True], [True, False]])
-    with pytest.raises(ValueError, match="unit"):
-        SampledProfile.read_modes((profile, replace(short, unit="Jy")), 0.0)

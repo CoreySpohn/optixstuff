@@ -15,7 +15,6 @@ from optixstuff.coronagraph import (
     AbstractImagingCoronagraph,
     AbstractSceneCoronagraph,
     AbstractTableCoronagraph,
-    BandRoute,
     MultiBandCoronagraph,
     ProductGrids,
     SceneRender,
@@ -24,7 +23,6 @@ from optixstuff.coronagraph import (
 from optixstuff.data import (
     ELECTRON_COUNT_QUANTITIES,
     ExposureData,
-    HostRecords,
     stack_exposure_data,
 )
 from optixstuff.detector import (
@@ -79,21 +77,17 @@ from optixstuff.information import AbstractInformation
 from optixstuff.instrument import Instrument, WarmEmission
 from optixstuff.linear_remainder import (
     LinearRemainder,
-    bracket_tail,
     l2_norm,
-    tail_resolved,
 )
 from optixstuff.observation import Observation, stack_observations
 from optixstuff.observation_optics import (
     AbstractObservationOptics,
     check_node_images,
-    is_refined_with_margin,
 )
 from optixstuff.observatory import (
     Observatory,
     SelectedInstrument,
     Telescope,
-    contract_node_images,
     require_selected,
 )
 from optixstuff.optical_elements import (
@@ -168,7 +162,6 @@ from optixstuff.status import (
     OUT_OF_CALIBRATION_DOMAIN,
     OUT_OF_LINEAR_RANGE,
     UNVERIFIED_BITS,
-    apply_status,
     merge_status,
     status_names,
     status_ok,
@@ -207,7 +200,6 @@ __all__ = [  # noqa: RUF022
     "AbstractUniformElement",
     "ApertureWeights",
     "Band",
-    "BandRoute",
     "Circular",
     "ConstantThroughput",
     "ELECTRON_COUNT_QUANTITIES",
@@ -225,7 +217,6 @@ __all__ = [  # noqa: RUF022
     "GaussianDetector",
     "HEAD_ACCURACY",
     "HalfMaximum",
-    "HostRecords",
     "INFEASIBLE_RATE",
     "IdealDetector",
     "GridRelation",
@@ -274,7 +265,6 @@ __all__ = [  # noqa: RUF022
     "Segment",
     "SegmentedPupil",
     "SelectedInstrument",
-    "contract_node_images",
     "SimplePupil",
     "SourcePSFs",
     "SpeckleRealization",
@@ -290,8 +280,6 @@ __all__ = [  # noqa: RUF022
     "WarmSurface",
     "ZeroPoint",
     "__version__",
-    "apply_status",
-    "bracket_tail",
     "align_band",
     "align_offset",
     "build_facts",
@@ -311,7 +299,6 @@ __all__ = [  # noqa: RUF022
     "gain_stamps",
     "gauss_legendre_cells",
     "hardware_facts",
-    "is_refined_with_margin",
     "l2_norm",
     "load_psflet_pack",
     "merge_status",
@@ -333,6 +320,5 @@ __all__ = [  # noqa: RUF022
     "status_names",
     "surface_stamp",
     "status_ok",
-    "tail_resolved",
     "within_band",
 ]

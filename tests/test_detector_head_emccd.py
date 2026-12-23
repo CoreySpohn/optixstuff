@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.random import poisson
 from scipy.integrate import quad, quad_vec
 from scipy.special import i0e, i1e, ndtr
 from scipy.stats import binom
@@ -196,7 +197,17 @@ def test_h15_saturated_and_one_miss(frames, lam, threshold, noise, record_proper
 
 @eqx.filter_jit
 def _count_simulated_frames(detector, key, lam):
-    return detector.simulate_frames(key, lam).sum()
+    """Count the frames of a simulated register that pass the threshold."""
+    input_key, gain_key, read_key = jax.random.split(key, 3)
+    electrons = poisson(input_key, lam)
+    output = (
+        jax.random.gamma(gain_key, jnp.maximum(electrons, 1), dtype=lam.dtype)
+        * detector.em_gain
+    )
+    noise = jax.random.normal(read_key, shape=lam.shape, dtype=lam.dtype)
+    read = detector.read_noise_e_rms * noise
+    hits = jnp.where(electrons > 0, output, 0.0) + read > detector.threshold_e
+    return hits.sum()
 
 
 @pytest.mark.slow

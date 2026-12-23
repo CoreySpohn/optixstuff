@@ -430,33 +430,32 @@ frame_s, read_s, n_frames = 10.0, 4.0, 2
 gates = [(k * (frame_s + read_s), frame_s) for k in range(n_frames)]
 reads = [(start + frame_s, read_s) for start, _ in gates]
 gate_plan = ox.FramePlan(frame_s, n_frames)
-midpoint = float(gate_plan.collection_midpoint_s(read_time_s=read_s, overlaps_read=False))
+span = float(gate_plan.collection_span_s(read_time_s=read_s, overlaps_read=False))
 occupied = n_frames * (frame_s + read_s)
 fig, ax = plt.subplots(figsize=(5.4, 1.9), layout="constrained")
 ax.broken_barh(gates, (0.1, 0.8), color=neutral(0.8), label="collecting")
 ax.broken_barh(reads, (0.1, 0.8), color=neutral(0.3), label="reading")
-ax.axvline(midpoint, color=plt.rcParams["text.color"], lw=1.2)
-ax.text(midpoint + 0.4, 1.0, f"midpoint {midpoint:.0f} s", va="bottom", fontsize=8)
+ax.axvline(span, color=plt.rcParams["text.color"], lw=1.2)
+ax.text(span + 0.4, 1.0, f"span {span:.0f} s", va="bottom", fontsize=8)
 ax.set_yticks([])
 ax.set_ylim(0.0, 1.35)
 ax.set_xlabel("Seconds after time_d")
 ax.legend(frameon=False, loc="upper right", fontsize=8, ncols=2)
 plt.show()
-print(f"occupied time {occupied:.0f} s; midpoint of collection {midpoint:.0f} s, not {occupied / 2:.0f} s")
+print(f"occupied time {occupied:.0f} s; collection spans {span:.0f} s of it")
 ```
 
-The midpoint of collection is 12 s after `time_d`. It is not half of `occupied_time_s`, which is 28 s here: the last read follows the last gate and collects nothing. `FramePlan.collection_span_s` and `FramePlan.collection_midpoint_s` take the gates as keywords, and `Exposure.collection_midpoint_s` does the same for an event:
+Collection spans 24 s from `time_d`. That is less than `occupied_time_s`, which is 28 s here: the last read follows the last gate and collects nothing. `FramePlan.collection_span_s` takes the gates as keywords:
 
 ```python
 import optixstuff as ox
 
 plan = ox.FramePlan(10.0, 2)
 assert float(plan.collection_span_s(read_time_s=4.0, overlaps_read=False)) == 24.0
-assert float(plan.collection_midpoint_s(read_time_s=4.0, overlaps_read=False)) == 12.0
-assert float(plan.collection_midpoint_s(read_time_s=4.0, overlaps_read=True)) == 10.0
+assert float(plan.collection_span_s(read_time_s=4.0, overlaps_read=True)) == 20.0
 ```
 
-The result is an offset in seconds. Add it to an elapsed-seconds value, never to `time_d` in days, to retain the time resolution. An event with no plan is an instant, and its offset is zero. Zero frames have no midpoint and give NaN. The caller states the gates: a simulation may pass its detector's values, and archived data passes the values it recorded. A fitted `detector.read_time_s` is never the clock of archived data.
+The result is a length in seconds. Add it to an elapsed-seconds value, never to `time_d` in days, to retain the time resolution. Zero frames have no span and give NaN. The caller states the gates: a simulation may pass its detector's values, and archived data passes the values it recorded. A fitted `detector.read_time_s` is never the clock of archived data.
 
 A scene states times on its own epoch. `exposure.on_epoch(scene.epoch).time_d` restates the event on that epoch: the difference of the two epochs is formed on the host and added in binary64, or refused. A float32 `time_d` cannot carry a nonzero shift, so `on_epoch` raises `hwoutils.PrecisionError` for it, and the remedy is to build the event on the target epoch from the original host date. Hardware is not a scene. A speckle field has its own `epoch`, and a caller passes `exposure.on_epoch(field.epoch).time_d` to `field.elapsed_s`.
 

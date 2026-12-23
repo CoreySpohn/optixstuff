@@ -104,66 +104,6 @@ class ApertureWeights(eqx.Module):
     weights: jax.Array
     clipped: jax.Array
 
-    @property
-    def sum_w(self) -> jax.Array:
-        """Captured area in pixels."""
-        return jnp.sum(self.weights)
-
-    @property
-    def sum_w2(self) -> jax.Array:
-        """Effective pixel count for independent, equal-variance noise."""
-        return jnp.sum(self.weights**2)
-
-    def solid_angle_sr(self, grid: PixelGrid, *, wavelength_nm=None) -> jax.Array:
-        """Return captured solid angle in steradians on the supplied grid.
-
-        Args:
-            grid: Angular grid the weights were computed on.
-            wavelength_nm: Wavelength defining lambda/D for a diffraction grid.
-
-        Returns:
-            Solid angle of the part inside the grid.
-        """
-        if grid.shape != self.weights.shape:
-            raise ValueError("grid and weights must have the same shape")
-        if grid.unit == "lod":
-            if wavelength_nm is None:
-                raise ValueError("a lod grid requires wavelength_nm for solid angle")
-            grid = grid.to_arcsec(wavelength_nm)
-        return self.sum_w * grid.cell_area("sr")
-
-    def moments(self, image: ArrayLike, *, variance=None, covariance_action=None):
-        """Reduce pixel totals and either independent or correlated noise.
-
-        Args:
-            image: Pixel totals (Y, X).
-            variance: Independent pixel variances (Y, X).
-            covariance_action: For correlated pixels, a callable returning
-                the pixel covariance applied to the supplied weights.
-
-        Returns:
-            Weighted sum and its variance in squared image units.
-
-        Raises:
-            ValueError: If the noise model is missing, ambiguous or misaligned.
-        """
-        if (variance is None) == (covariance_action is None):
-            raise ValueError("supply independent variance or a covariance_action")
-        w = self.weights
-        image = jnp.asarray(image)
-        if image.shape != w.shape:
-            raise ValueError("image and weights must have the same shape")
-        if variance is not None:
-            variance = jnp.asarray(variance)
-            if variance.shape != w.shape:
-                raise ValueError("variance and weights must have the same shape")
-            applied = w * variance
-        else:
-            applied = covariance_action(w)
-            if jnp.shape(applied) != w.shape:
-                raise ValueError("covariance_action must preserve the weights shape")
-        return jnp.sum(w * image), jnp.sum(w * applied)
-
 
 @partial(jax.jit, static_argnames=("shape",))
 def _disk_coverage(shape, center_xy_px, radius_px):

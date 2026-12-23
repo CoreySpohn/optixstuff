@@ -113,7 +113,7 @@ class Blind(ToySpectrograph):
         (Enlarged, "step from one entrance"),
         (Unmarked, "no mark|has no mark"),
         (Careless, "beads"),
-        (Stuck, "slope in the wavelength"),
+        (Stuck, "slope of disperse"),
         (Blind, "beside the light"),
     ],
 )

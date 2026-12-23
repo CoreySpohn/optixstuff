@@ -41,14 +41,6 @@ def _hyperbolic_pair(r2: Array) -> tuple[Array, Array]:
     )
 
 
-def _same(a, b) -> bool:
-    return bool(np.allclose(a, b, rtol=0, atol=_CLOSE_TOL))
-
-
-def _slack(radius: float) -> float:
-    return _CLOSE_TOL * max(radius, 1.0)
-
-
 def _host_pair(value: ArrayLike, name: str) -> HostTable:
     table = HostTable(value)
     if table.shape != (2,):
