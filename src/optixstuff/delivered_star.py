@@ -594,9 +594,7 @@ def _nearest_known(known) -> Array:
     """
     known = np.asarray(known)
     if known.ndim != 2 or not known.any():
-        raise ValueError(
-            "expected a mask (y, x) with at least one sample that is known"
-        )
+        raise ValueError("expected a mask (y, x) with at least one known sample")
     at = np.where(known, np.cumsum(known.ravel()).reshape(known.shape) - 1, -1)
     while np.any(at < 0):
         wide = np.pad(at, 1, constant_values=-1)
