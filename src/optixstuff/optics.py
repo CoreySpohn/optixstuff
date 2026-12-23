@@ -27,6 +27,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.conversions import lambda_d_to_arcsec
 from hwoutils.leaves import is_concrete
 from jaxtyping import Array, ArrayLike
 
@@ -186,6 +187,41 @@ class AbstractOptics(eqx.Module):
             "a wavefront control needs. Take a StarField from a table, or an optic "
             "that propagates the field"
         )
+
+    def lod_arcsec(self, wavelength_nm: float) -> float | None:
+        """Return one wavelength over the diameter of the telescope, in arcsec.
+
+        None for an optic that does not say, and where the diameter is traced. This one
+        reads ``diameter_m``.
+        """
+        diameter = getattr(self, "diameter_m", None)
+        if diameter is None or not is_concrete(diameter):
+            return None
+        return float(lambda_d_to_arcsec(1.0, wavelength_nm, diameter))
+
+    @property
+    def varies_with_wavelength(self) -> bool:
+        """Whether the image of a source changes with the wavelength.
+
+        An optic that shows one picture for its whole band says False. No rule of a
+        band is then too coarse for it.
+        """
+        return True
+
+    def open_area_m2(self) -> float | None:
+        """Return the open area of the pupil that light enters, in m^2.
+
+        It is the light in ``entrance`` over that of its brightest sample, times the
+        size of a sample of a grid that is ``diameter_m`` wide. None for an optic that
+        has no such pupil, and where the pupil is traced.
+        """
+        entrance = getattr(self, "entrance", None)
+        diameter = getattr(self, "diameter_m", None)
+        if entrance is None or diameter is None or not is_concrete(entrance.data):
+            return None
+        power = np.abs(np.asarray(entrance.data)) ** 2
+        cell_m2 = (diameter * entrance.grid.step) ** 2
+        return float(power.sum() / power.max() * cell_m2)
 
     def pupil_axes_m(self) -> tuple[np.ndarray, np.ndarray]:
         """Return the places in meters of the columns and rows of the entrance pupil.

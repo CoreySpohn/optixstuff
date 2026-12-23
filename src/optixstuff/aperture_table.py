@@ -8,6 +8,7 @@ between them. What is around the planet does not belong here: it depends on the 
 
 import math
 from dataclasses import dataclass
+from typing import Any
 
 import equinox as eqx
 import jax
@@ -91,6 +92,9 @@ class ApertureTable(eqx.Module):
             the last axis they are the same at every node.
         status: Status words of each place, shape P.
         aperture: The weights: a circle on the pixels or an ideal one.
+        made_of: What the sums were computed from, in a form that its maker chose, so
+            that whoever reads them can compare it with their own. None for sums that
+            nobody can check.
     """
 
     offsets_arcsec: PixelGrid = eqx.field(static=True)
@@ -98,8 +102,11 @@ class ApertureTable(eqx.Module):
     status: Array
     aperture: Circular | IdealCircle = eqx.field(static=True)
     _nodes: HostGrid = eqx.field(static=True)
+    made_of: Any
 
-    def __init__(self, offsets_arcsec, nodes_nm, throughput, status, aperture):
+    def __init__(
+        self, offsets_arcsec, nodes_nm, throughput, status, aperture, made_of=None
+    ):
         """Store the sums, and mark places that have a value that cannot be one.
 
         Args:
@@ -108,10 +115,12 @@ class ApertureTable(eqx.Module):
             throughput: The sums.
             status: Integer status words that broadcast to the lattice.
             aperture: The weights.
+            made_of: What they were computed from, or None.
         """
         require_range("nodes_nm", nodes_nm, 0.0, open_low=True)
         self._nodes = HostGrid(nodes_nm)
         self.offsets_arcsec, self.aperture = offsets_arcsec, aperture
+        self.made_of = made_of
         self.throughput = _as_float64(throughput)
         shape = (2, *offsets_arcsec.shape)
         if self.throughput.shape not in (shape, (*shape, self.nodes_nm.size)):
