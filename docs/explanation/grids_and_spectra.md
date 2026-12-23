@@ -459,7 +459,7 @@ Stack distinct exposures along `"event"`. Each event can have its own
 pointing, time and mask, with a shared grid and band layout. Repeat draws
 of the same exposure stack along `"draw"`, the outermost axis. Use `take`
 to select an event before transforming sky coordinates, and keep filenames
-and other per-row labels in an aligned `HostRecords` table.
+and other per-row labels in lists of your own, in the same order.
 For separately bound observations, use `stack_observations(items, axis="event")`
 before stacking draws. Draws share the plan, pedestal and valid mask.
 Rebind older stacks that lack a detector stamp.
@@ -473,7 +473,6 @@ from optixstuff import (
     Band,
     Exposure,
     ExposureData,
-    HostRecords,
     Image,
     Measure,
     PixelGrid,
@@ -498,10 +497,9 @@ second = ExposureData(
 )
 
 events = stack_exposure_data((first, second))
-files = HostRecords("event", {"file": ("first.fits", "second.fits")})
-files.require_aligned(events)
+files = ("first.fits", "second.fits")
 selected = events.take(1)
-assert files.row(1)["file"] == "second.fits"
+assert files[1] == "second.fits"
 assert not selected.valid[0, 0, 0]
 assert selected.sky_mapping(-1).sky_to_pixel(0.0, 0.125) == (1.0, 2.0)
 assert selected.plane(quantity="electrons").data.shape == (3, 3)

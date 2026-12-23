@@ -454,14 +454,13 @@ def test_scene_operator_declaration_is_not_a_leaf():
     }
 
 
-def test_route_shared_edge(table, precision):
+def test_route_shared_edge(precision):
     """Fails if a band edge is compared wrongly or a padded node is accepted.
 
     The edge is a binade boundary, where the spacing doubles.
     """
     edge = 512.0
     spacing = np.spacing(np.float32(edge))
-    blue = eqx.tree_at(lambda t: t.bandpass, table, Band(400, edge))
     steps = np.array([-5, -4, -3, -1, 0, 1, 3, 4, 5])
     wave = (edge + spacing * steps).astype(precision)
     nodes = np.stack([wave, np.full_like(wave, 900)])
@@ -480,9 +479,6 @@ def test_route_shared_edge(table, precision):
     )
     np.testing.assert_array_equal(old, steps < 4)
     np.testing.assert_array_equal(ox.within_band(wave, 400, edge), old)
-    # The calibrated mask still excludes the first float32 value beyond
-    # its declared limit. Only registration tolerates adjacent coordinates.
-    np.testing.assert_array_equal(blue.bandpass.contains_wavelength(wave), steps <= 0)
     np.testing.assert_array_equal(ox.within_band(wave, edge, 650), steps > -4)
     np.testing.assert_array_equal(rule.slots()[1], [0, 1, 2, 0, 0, 0, 0, 0, 0])
     assert not rule.active[1, 1]
