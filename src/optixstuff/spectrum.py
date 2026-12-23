@@ -67,6 +67,12 @@ def at_nodes(rule: BandRule, model, knots_nm=None, degree: int = 1) -> Array:
         knots_nm, flux = np.asarray(wavelength, float), jnp.asarray(flux)
         if knots_nm.ndim != 1 or flux.shape != knots_nm.shape:
             raise ValueError("a model on a grid is (wavelength_nm, flux), both (M,)")
+        if not np.all(np.isfinite(knots_nm)):
+            raise ValueError("wavelength_nm of the model holds NaN or infinity")
+        if not np.all((steps := np.diff(knots_nm)) > 0):
+            turn = ": turn it around, wavelength_nm[::-1] and flux[::-1]"
+            turn = turn if np.all(steps < 0) else ""
+            raise ValueError(f"wavelength_nm of the model must increase{turn}")
         if knots_nm[0] > low or knots_nm[-1] < high:
             raise ValueError(f"the grid must cover {low:g} to {high:g} nm")
         inside = (knots_nm[1:] > low) & (knots_nm[:-1] < high)
@@ -104,6 +110,7 @@ class SourceResponse(eqx.Module):
         window_s: Start and stop of the light in seconds from the epoch of the scene,
             shape (2,).
         parent: Identity of the exposure.
+        target: Name of the source's target. One spectrum comes from one.
         star: Flux of the star in photons/s/m^2/nm as the camera sees it at the nodes,
             shape (Q,).
         held: The same for the light of this source that the mean of a law of the same
@@ -116,6 +123,7 @@ class SourceResponse(eqx.Module):
     rule: BandRule
     window_s: Array = eqx.field(converter=as_float_leaf)
     parent: str = eqx.field(static=True)
+    target: str = eqx.field(static=True)
     star: Array = eqx.field(converter=as_float_leaf)
     held: Array = eqx.field(converter=as_float_leaf)
     levels: dict[str, Array] = eqx.field(converter=_as_levels)
@@ -155,6 +163,8 @@ class Measurement(eqx.Module):
         star: Flux of the star as the camera sees it at the nodes, shape (Q,). NaN
             where it is not known.
         assumed: What was taken for granted because it was not known, in words.
+        held: Levels that the measurement took as known, by name. No measurement
+            joined to it may find one of them.
     """
 
     name: str = eqx.field(static=True)
@@ -164,6 +174,7 @@ class Measurement(eqx.Module):
     parents: tuple[str, ...] = eqx.field(static=True, converter=tuple)
     star: Array = eqx.field(converter=as_float_leaf)
     assumed: tuple[str, ...] = eqx.field(static=True, converter=tuple)
+    held: tuple[str, ...] = eqx.field(static=True, converter=tuple)
     _rule: BandRule
     _responses: Array = eqx.field(converter=as_float_leaf)
 
@@ -178,6 +189,7 @@ class Measurement(eqx.Module):
         parents: tuple[str, ...],
         star: ArrayLike,
         assumed: tuple[str, ...] = (),
+        held: tuple[str, ...] = (),
     ):
         """Store a measurement.
 
@@ -191,11 +203,12 @@ class Measurement(eqx.Module):
             parents: Identities of the exposures.
             star: Flux of the star at the nodes, shape (Q,).
             assumed: What was taken for granted.
+            held: Levels that were taken as known.
         """
         self.name, self.factor, self._rule = name, factor, rule
         self.edges_nm = tuple(float(edge) for edge in np.asarray(edges_nm))
         self.windows_s, self.parents, self.star = windows_s, parents, star
-        self._responses, self.assumed = responses, assumed
+        self._responses, self.assumed, self.held = responses, assumed, held
 
     def __check_init__(self):
         """Refuse arrays that do not belong to the coordinates of the factor."""
@@ -260,7 +273,7 @@ class Spectrum(eqx.Module):
     measurements: tuple[Measurement, ...] = eqx.field(converter=tuple)
 
     def __check_init__(self):
-        """Refuse two measurements with one name, or with data in common."""
+        """Refuse one name twice, data in common, or a level both held and found."""
         if not self.measurements:
             raise ValueError("a spectrum needs a measurement")
         for what, values in (
@@ -273,6 +286,12 @@ class Spectrum(eqx.Module):
                     f"two measurements share the {what} {twice}: they cannot be "
                     "joined as independent spectra"
                 )
+        held = {name for one in self.measurements for name in one.held}
+        if both := sorted(held & set(self.levels)):
+            raise ValueError(
+                f"{both} is held in one measurement and found in another: hold it "
+                "in all or in none"
+            )
 
     @classmethod
     def from_channels(
@@ -420,6 +439,15 @@ class Spectrum(eqx.Module):
             that the data leave open, or that is not known, is NaN.
         """
         grid = np.asarray(wavelength_nm, float)
+        if refused := [
+            one.name
+            for one in self.measurements
+            if not np.isfinite(one.factor.constant)
+        ]:
+            raise ValueError(
+                f"the likelihood of {refused} is not finite: the law refused the score "
+                "or holds NaN, and law.given(data, status).status says why"
+            )
         levels = self.levels
         flux_rows, level_rows = [], []
         for one in self.measurements:

@@ -75,6 +75,11 @@ def test_a_model_at_the_nodes_is_refused():
     for grid in (np.r_[600.0, RULE.nodes_nm, 640.0], np.linspace(600, 640, 9)):
         with pytest.raises(ValueError, match="finer grid"):
             spectrum.expected((grid, np.ones_like(grid)))
+    fine = np.linspace(600, 640, 2001)
+    hole = np.where(np.arange(fine.size) == 100, np.nan, fine)
+    for grid, what in ((hole, "NaN"), (fine[::-1], "turn it around")):
+        with pytest.raises(ValueError, match=what):
+            spectrum.expected((grid, np.ones_like(grid)))
     with pytest.raises(ValueError, match="cover"):
         fine = np.linspace(601, 640, 400)
         spectrum.expected((fine, np.ones_like(fine)))
@@ -161,6 +166,7 @@ def test_parts_that_do_not_belong_together_are_refused():
         rule=RULE,
         window_s=(0.0, 1.0),
         parent="x",
+        target="a",
         star=np.ones(nodes),
         held=np.zeros(nodes),
         levels={"dust": np.ones((3, 4))},
