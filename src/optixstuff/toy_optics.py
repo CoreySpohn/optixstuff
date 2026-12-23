@@ -114,18 +114,25 @@ class ToyCoronagraph(AbstractOptics):
         )
 
     def lattice(self, grid: PixelGrid) -> Lattice:
-        """Return points 0.25 lambda/D apart for ``grid`` and the support around it.
+        """Return points 0.25 lambda/D apart for ``grid`` and the sky around it.
 
         A read uses 10 points on each side of a place, so the room for light ends 9
-        points inside the reach.
+        points inside the reach. Where that is nearer than :meth:`Lattice.room_for`
+        asks, more ``order`` lays more points.
         """
         lod = self._lod_arcsec(self.band.low_nm)
         step = lod / 4
-        square = np.abs(grid.corners()).max() + 4 * self._lod_arcsec(self.band.high_nm)
+        farthest = np.abs(grid.corners()).max()
+        square = Lattice.room_for(farthest, self._lod_arcsec(self.band.high_nm))
         room = int(min(np.ceil(square / step), self.reach_arcsec // step - 9))
         count = 2 * (room + 9) + 1
         points = PixelGrid.regular((count, count), step, "arcsec")
         return Lattice(points, 1 / lod, half=10)
+
+    def far_transmission(self, x_arcsec, y_arcsec) -> Array:
+        """Return the square of the mask, which goes on over all of the sky."""
+        x, _ = jnp.broadcast_arrays(x_arcsec, y_arcsec)
+        return ((1 - jnp.cos(two_pi * x / self.period_arcsec)) / 2) ** 2
 
     def _accept(self, nodes_nm, grid, wavefront) -> tuple[Array, Wavefront | None]:
         """Return the nodes and the matched wavefront, or refuse them."""

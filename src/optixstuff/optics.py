@@ -291,9 +291,24 @@ class AbstractOptics(eqx.Module):
 
         Returns:
             A lattice in arcsec, from the optical axis. Its ``cutoff`` is that of the
-            optic at the blue edge of the band, and its room reaches past ``grid`` by
-            the radius of the support where the optic has data that far.
+            optic at the blue edge of the band, and its room is that of
+            :meth:`~optixstuff.light.Lattice.room_for`, where the optic has data that
+            far. A table takes all that it has. For the light from beyond the room see
+            :class:`~optixstuff.far_sky.FarSky`.
         """
+
+    def far_transmission(self, x_arcsec: ArrayLike, y_arcsec: ArrayLike) -> Array:
+        """Return how much light the masks let through from far sources, in any unit.
+
+        It says which places on the sky beyond the points of :meth:`lattice` count for
+        the light that reaches the image from there. A mask works near the axis, and one
+        everywhere is right for it. An optic whose mask goes on over the sky says how.
+
+        Args:
+            x_arcsec: Places on the sky along x, of any shape.
+            y_arcsec: The same along y.
+        """
+        return jnp.ones(jnp.broadcast_shapes(jnp.shape(x_arcsec), jnp.shape(y_arcsec)))
 
     def accept_lattice(
         self, grid: PixelGrid, lattice: Lattice | None = None
