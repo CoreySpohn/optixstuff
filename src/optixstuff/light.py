@@ -75,6 +75,7 @@ _AXES = ("component", "source", "node", "exposure", "mode")
 _REGISTERED = 1e-9  # tol: algorithm, a step of a lattice
 _RIDGE = 1e-11  # tol: algorithm, keeps the solve for the weights of a lattice bounded
 _RING_ERROR = 0.035  # tol: physical, error of a ring that a rule still holds
+_WINGS_LOD = 8.0  # tol: physical, sky drawn point by point around an image, in lambda/D
 _NODES = 4
 """Nodes per piece of a rule whose caller did not say, before any that are added."""
 _SMOOTH = 4
@@ -1139,6 +1140,43 @@ class Lattice(eqx.Module):
         steps = np.hypot(*np.asarray(self.grid.basis))
         counts = np.array(self.grid.shape[::-1])
         return float(np.min(steps * (counts - 1 - 2 * self._margin)) / 2)
+
+    @staticmethod
+    def room_for(farthest_arcsec: float, lod_arcsec: float) -> float:
+        """Return the room that the image of extended light needs, for every optic.
+
+        It is the image and 8 lambda/D of sky around it. The light from beyond comes
+        through the wings alone, and :class:`~optixstuff.far_sky.FarSky` stands for it.
+        For dust that falls as the first to the third power of the distance, behind a
+        round stop, the image is then right to 1e-3 of its value everywhere, on a
+        detector of 3 to 40 lambda/D. With 4 lambda/D it is right to 4e-3.
+
+        Args:
+            farthest_arcsec: Distance of the farthest place of the image from the middle
+                of the points, along one of their axes.
+            lod_arcsec: The longest wavelength over the diameter of the pupil.
+
+        Returns:
+            Half the width of the square, to hold against :attr:`room_arcsec`.
+        """
+        return farthest_arcsec + _WINGS_LOD * lod_arcsec
+
+    def end_is_near(
+        self, x_arcsec: ArrayLike, y_arcsec: ArrayLike, distance_arcsec: float
+    ) -> Array:
+        """Tell the places that lie beyond the room, or this close to its end.
+
+        Args:
+            x_arcsec: Places on the sky along x, of any shape. They may be traced.
+            y_arcsec: The same along y.
+            distance_arcsec: How far the end of the room has to be.
+        """
+        i, j = self.grid.unit_to_pixel(jnp.asarray(x_arcsec), jnp.asarray(y_arcsec))
+        (ny, nx), (across, up) = self.grid.shape, np.hypot(*np.asarray(self.grid.basis))
+        far = jnp.maximum(
+            jnp.abs(i - (nx - 1) / 2) * across, jnp.abs(j - (ny - 1) / 2) * up
+        )
+        return far + distance_arcsec > self.room_arcsec * (1 + _REGISTERED)
 
     def weights(self, at_arcsec: ArrayLike) -> tuple[Array, Array]:
         """Return the weight of every point in the read of every place.
