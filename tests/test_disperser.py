@@ -37,16 +37,6 @@ def test_psflet_ref_nm_roundtrips():
     assert float(_lenslet().psflet_ref_nm) == 660.0
 
 
-def test_spectral_sampling_returns_config():
-    assert float(_lenslet().spectral_sampling()) == 2.0
-
-
-def test_spectral_resolution_at_ref():
-    # local dispersion derivative at u=0 is coeff 100; R = 100 / 2.0 = 50
-    d = _lenslet()
-    assert jnp.allclose(d.spectral_resolution(660.0), 50.0)
-
-
 def test_throughput_default_unity():
     assert jnp.allclose(_lenslet().throughput(660.0), 1.0)
 

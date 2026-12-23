@@ -166,7 +166,7 @@ def test_commanded_target_position(measurement):
 
 
 def test_absolute_sky_orientation_and_round_trip(measurement):
-    """Pointing's parity -1 formula anchors signs. Inversion allows eight ULPs."""
+    """Pointing's parity -1 formula anchors signs."""
     image, exposure = measurement.image, measurement.exposure
     cx, cy = image.grid.center_x, image.grid.center_y
     assert measurement.sky_to_pixel(0.125, 0.0, -1) == (cx - 1, cy)
@@ -178,11 +178,6 @@ def test_absolute_sky_orientation_and_round_trip(measurement):
     # x = -east*cos + north*sin; y = east*sin + north*cos.
     x, _ = data.sky_to_pixel(0.0, 0.125, -1)
     assert x > cx + 1
-    sky = jnp.asarray([0.125, -0.25], dtype=image.data.dtype)
-    recovered = jnp.stack(
-        data.sky_mapping(-1).pixel_to_sky(*data.sky_to_pixel(*sky, -1))
-    )
-    assert jnp.all(jnp.abs(recovered - sky) <= ulps(8, sky))
 
 
 def test_roll_is_traced_without_recompiling(measurement):
@@ -260,7 +255,7 @@ def test_stack_events_and_take(events):
     with pytest.raises(ValueError, match="take"):
         stacked.sky_to_pixel(0.0, 0.0, -1)
     with pytest.raises(ValueError, match="take"):
-        stacked.sky_mapping(-1).pixel_to_sky(0.0, 0.0)
+        stacked.sky_mapping(-1)
     for index, data in enumerate(events):
         assert eqx.tree_equal(stacked.take(index), data)
     draws = stack_exposure_data((stacked, stacked), axis="draw")
@@ -471,15 +466,6 @@ def test_source_lands_at_documented_pixel():
         )
         xy = mapping.sky_to_pixel(0.5, 0.25)
         np.testing.assert_allclose(xy, [5, 3], rtol=0, atol=float(ulps(16, 5.0)))
-        for sky in (
-            mapping.pixel_to_sky(*xy),
-            [a[3, 5] for a in mapping.sky_coordinates()],
-        ):
-            np.testing.assert_allclose(
-                sky, [0.5, 0.25], rtol=0, atol=float(ulps(16, 1.0))
-            )
-        with pytest.raises(ValueError, match="unrotated"):
-            mapping.sky_axes()
         with pytest.raises(ValueError, match="diagonal"):
             grid.regular_axes()
         impulse = Image(
@@ -518,9 +504,6 @@ def test_mapping_round_trip(measurement):
         image, grid=replace(image.grid, orientation=SkyOrientation(360, -1))
     )
     mapping = oriented.sky_mapping(roll_deg=0)
-    x, y = mapping.sky_axes()
-    np.testing.assert_array_equal(x, [3 / 16, 1 / 16, -1 / 16, -3 / 16])
-    np.testing.assert_array_equal(y, -x)
     np.testing.assert_array_equal(mapping.sky_to_pixel(0, 0), [1.5, 1.5])
     oriented.sky_mapping(roll_deg=np.spacing(np.float32(360)))
     with pytest.raises(ValueError, match="roll"):

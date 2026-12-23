@@ -515,17 +515,6 @@ def _optics_case(entry):
     quadrature = ox.Quadrature.build((ox.Band(550.0, 800.0),), order=3)
     return {
         "dispersion": (ox.LensletDisperser.dispersion_px, (lenslet, wavelength), 16),
-        "resolution": (
-            ox.LensletDisperser.spectral_resolution,
-            (lenslet, wavelength),
-            8,
-        ),
-        "resolution_constant": (
-            lambda d: d.spectral_resolution(600.0),
-            (_lenslet(dispersion_coeffs=jnp.array([2.0])),),
-            0,
-        ),
-        "spread": (ox.LensletDisperser.n_pix_spread, (lenslet, *wavelength), 16),
         "disperser_throughput": (
             ox.LensletDisperser.throughput,
             (lenslet, wavelength),
@@ -735,9 +724,6 @@ def _optics_case(entry):
             ("optics", name)
             for name in (
                 "dispersion",
-                "resolution",
-                "resolution_constant",
-                "spread",
                 "disperser_throughput",
                 "optical_apply",
                 "optical_throughput",
@@ -1102,19 +1088,6 @@ def test_rate_array_like_components_set_precision(compile_forward, sequence):
 
     run = jax.jit(forward) if compile_forward else forward
     np.testing.assert_array_equal(run(jnp.zeros(1, np.float32)), [2e-50])
-
-
-def test_constant_resolution_uses_polynomial_precision():
-    """An identically zero derivative retains the explicitly wide coefficient dtype."""
-    model = canonical(_lenslet(dispersion_coeffs=jnp.array([2.0])), precision="float32")
-    model = eqx.tree_at(
-        lambda d: d.dispersion_coeffs, model, jnp.array([2.0], dtype=np.float64)
-    )
-    result = eqx.filter_jit(ox.LensletDisperser.spectral_resolution)(
-        model, jnp.float32(600)
-    )
-    assert result.dtype == np.float64
-    np.testing.assert_array_equal(result, 0)
 
 
 APERTURE_RULES = {

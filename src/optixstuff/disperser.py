@@ -33,42 +33,12 @@ class AbstractDisperser(eqx.Module):
         """
 
     @abc.abstractmethod
-    def spectral_resolution(self, wavelength_nm):
-        """Resolving power R = lambda / dlambda at the given wavelength.
-
-        Args:
-            wavelength_nm: Wavelength in nm.
-        """
-
-    @abc.abstractmethod
-    def spectral_sampling(self):
-        """Detector pixels per resolution element."""
-
-    @abc.abstractmethod
-    def n_pix_spread(self, low_nm, high_nm):
-        """Detector pixels a single spaxel spectrum spans across a band.
-
-        Args:
-            low_nm: Short edge of the band in nm.
-            high_nm: Long edge of the band in nm.
-        """
-
-    @abc.abstractmethod
     def throughput(self, wavelength_nm):
         """Disperser optical throughput in [0, 1] at the given wavelength.
 
         Args:
             wavelength_nm: Wavelength in nm.
         """
-
-
-def _polyval_deriv(coeffs, x):
-    """Evaluate the derivative of a descending-order polynomial at x."""
-    n = coeffs.shape[0]
-    if n <= 1:
-        return jnp.zeros_like(x)
-    powers = jnp.arange(n - 1, 0, -1, dtype=jnp.int32)
-    return jnp.polyval(coeffs[:-1] * powers, x)
 
 
 class LensletDisperser(AbstractDisperser):
@@ -156,50 +126,6 @@ class LensletDisperser(AbstractDisperser):
         wavelength_nm = jnp.asarray(wavelength_nm)
         u = jnp.log(wavelength_nm / self.lam_ref_nm)
         return jnp.polyval(self.dispersion_coeffs, u)
-
-    def spectral_resolution(self, wavelength_nm):
-        """R = (local px per unit log-lambda) / pixels-per-resolution-element.
-
-        Args:
-            wavelength_nm: Wavelength in nm.
-
-        Returns:
-            Resolving power R, dimensionless.
-        """
-        if isinstance(wavelength_nm, (tuple, list)):
-            wavelength_nm = jnp.asarray(wavelength_nm)
-        dtype = jnp.result_type(
-            wavelength_nm,
-            self.lam_ref_nm,
-            self.dispersion_coeffs,
-            self.pix_per_reselt,
-            1.0,
-        )
-        wavelength_nm = jnp.asarray(wavelength_nm, dtype=dtype)
-        u = jnp.log(wavelength_nm / self.lam_ref_nm)
-        local = jnp.abs(_polyval_deriv(self.dispersion_coeffs, u))
-        return local / self.pix_per_reselt
-
-    def spectral_sampling(self):
-        """Detector pixels per resolution element.
-
-        Returns:
-            Detector pixels per spectral resolution element.
-        """
-        return self.pix_per_reselt
-
-    def n_pix_spread(self, low_nm, high_nm):
-        """Spectral trace length [px] across a band, plus a PSFlet-width margin.
-
-        Args:
-            low_nm: Short edge of the band in nm.
-            high_nm: Long edge of the band in nm.
-
-        Returns:
-            Spectral trace length in detector pixels plus the PSFlet core width.
-        """
-        span = jnp.abs(self.dispersion_px(high_nm) - self.dispersion_px(low_nm))
-        return span + self.psflet_params[0]
 
     def throughput(self, wavelength_nm):
         """Disperser optical throughput in [0, 1], shaped like wavelength_nm.

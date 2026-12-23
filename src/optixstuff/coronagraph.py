@@ -3,16 +3,13 @@
 import abc
 import math
 from dataclasses import replace
-from inspect import signature
-from itertools import pairwise
-from typing import ClassVar, Literal, NamedTuple
+from typing import ClassVar, NamedTuple
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 from equinox import AbstractVar
-from hwoutils.leaves import is_traced
 from hwoutils.numerics import COARSEST
 from hwoutils.provenance import build_stamps, check_stamps
 from jax.typing import ArrayLike
@@ -23,7 +20,6 @@ from optixstuff.grids import (
     Measure,
     PixelGrid,
     _check_shift,
-    _checked_wavelength,
     _footprint_integral,
     _reads_footprint,
     _resample,
@@ -36,7 +32,6 @@ from optixstuff.grids import (
 from optixstuff.pupil import check_pupil_matches_frame
 from optixstuff.spectral import (
     Band,
-    Quadrature,
     same_wavelength,
     spectral_breaks,
     within_band,
@@ -451,81 +446,6 @@ class AbstractImagingCoronagraph(AbstractCoronagraph):
             Flux fraction per cell for each source and the per-source admission mask.
         """
 
-    def source_psfs_on(
-        self,
-        grid: PixelGrid | None,
-        wavelength_nm: ArrayLike,
-        offsets_xy_arcsec: ArrayLike,
-        *,
-        frame: Literal["detector", "sky"] = "detector",
-        band_center_nm: ArrayLike | None = None,
-        shift_xy_px: ArrayLike | None = None,
-    ) -> SourcePSFs:
-        """Render source fractions on science pixels or query native samples.
-
-        Args:
-            grid: Science grid in arcsec or lambda/D at wavelength_nm. None
-                requests unshifted native samples in detector axes.
-            wavelength_nm: Node wavelength in nm. For band-center support
-                queries pass the band center as the node.
-            offsets_xy_arcsec: (S, 2) angular offsets in arcsec.
-            frame: "detector" for product axes aligned with the detector or
-                "sky" for east and north on an oriented science grid.
-            band_center_nm: Observing band center, defaulting to the node.
-            shift_xy_px: Image displacement toward larger (column, row) indices.
-
-        Returns:
-            Images (S, Y, X) and validity (S,). Invalid sources give zeros.
-
-        Raises:
-            ValueError: For inconsistent frames, offsets or native shifts.
-        """
-        if frame not in ("detector", "sky"):
-            raise ValueError("frame must be detector or sky")
-        offsets = jnp.asarray(offsets_xy_arcsec)
-        if offsets.ndim != 2 or offsets.shape[1] != 2 or jnp.iscomplexobj(offsets):
-            raise ValueError("offsets_xy_arcsec must be real with shape (S, 2)")
-        require_grid_for_shift(grid, shift_xy_px)
-        if grid is not None and grid.unit not in ("arcsec", "lod"):
-            raise ValueError("science grid must be in arcsec or lod")
-        if frame == "sky" and (grid is None or grid.orientation is None):
-            raise ValueError("sky offsets require an oriented science grid")
-        if band_center_nm is None:
-            band_center_nm = wavelength_nm
-        if jnp.ndim(wavelength_nm) or jnp.ndim(band_center_nm):
-            raise ValueError("wavelength_nm and band_center_nm must be scalar")
-        _checked_wavelength(wavelength_nm)
-        _checked_wavelength(band_center_nm)
-        native = self.at_wavelength(wavelength_nm).source_grid
-        scale_nm = self.scale_wavelength_nm(wavelength_nm, band_center_nm)
-        scale = native.frame.lod_to_arcsec(scale_nm)
-        x, y = offsets.T
-        orientation = native.orientation
-        if frame == "sky":
-            # Unoriented products share the science axes. Otherwise transport
-            # the incident light into product axes and the image back out.
-            x, y = (native.orientation or grid.orientation).sky_to_detector(x, y)
-            if native.orientation is not None:
-                orientation = grid.orientation
-        target = None
-        if grid is not None:
-            angular = grid.to_arcsec(wavelength_nm) if grid.unit == "lod" else grid
-            target = replace(
-                angular.to_lod(scale_nm, native.frame), orientation=orientation
-            )
-        kwargs = {}
-        if shift_xy_px is not None:
-            # Existing optical adapters still declare shift_pix.
-            parameters = signature(self.source_psfs).parameters
-            name = "shift_xy_px" if "shift_xy_px" in parameters else "shift_pix"
-            kwargs[name] = _check_shift(shift_xy_px)
-        result = self.source_psfs(
-            wavelength_nm, x / scale, y / scale, grid=target, **kwargs
-        )
-        if grid is None:
-            return result
-        return SourcePSFs(replace(result.image, grid=grid), result.valid)
-
     @abc.abstractmethod
     def uniform_sky_map(
         self, wavelength_nm, *, grid: PixelGrid, shift_xy_px=None, shift_pix=None
@@ -748,45 +668,6 @@ class AbstractTableCoronagraph(AbstractImagingCoronagraph):
         )
 
 
-class BandRoute(eqx.Module):
-    """Original child indices in declaration order, with safe indices on a miss.
-
-    Attributes:
-        representative: Band-center or whole-band owners (B,).
-        child: Node owners (B, Q), including inactive real nodes.
-        covered: Validity (B, Q). A traced miss selects zero and sets False.
-        candidates: Distinct possible node owners in declaration order.
-    """
-
-    representative: jax.Array
-    child: jax.Array
-    covered: jax.Array
-    candidates: tuple[int, ...] = eqx.field(static=True)
-
-    def runs(self, quadrature: Quadrature) -> tuple:
-        """Group consecutive equal owners of real nodes on the host.
-
-        Args:
-            quadrature: Rule supplying the real prefix lengths.
-
-        Returns:
-            One tuple of (child index, start, stop) triples per band. Stops
-            are exclusive and a child may appear in more than one run.
-        """
-        if is_traced(self.child):
-            raise TypeError("runs requires concrete child indices")
-        if self.child.shape != quadrature.nodes_nm.shape:
-            raise ValueError("route and quadrature shapes differ")
-        result = []
-        for row, count in zip(
-            np.asarray(self.child), quadrature.real_counts, strict=True
-        ):
-            breaks = np.flatnonzero(np.diff(row[:count])) + 1
-            edges = [0, *breaks.tolist(), count]
-            result.append(tuple((int(row[a]), a, b) for a, b in pairwise(edges)))
-        return tuple(result)
-
-
 class MultiBandCoronagraph(AbstractCoronagraph):
     """Dispatch by declared bandpass, in input order at shared wavelengths.
 
@@ -916,49 +797,6 @@ class MultiBandCoronagraph(AbstractCoronagraph):
             edges = ", ".join(f"{edge:.12g} nm" for edge in boundaries)
             message += f", split the observing band at {edges}"
         raise ValueError(message)
-
-    def route(self, quadrature: Quadrature) -> BandRoute:
-        """Dispatch whole band averages or individual monochromatic nodes.
-
-        Args:
-            quadrature: Observing bands and padded spectral nodes.
-
-        Returns:
-            First covering child per read. Traced monochromatic nodes keep
-            every child as a candidate. Padding repeats the first real read.
-
-        Raises:
-            ValueError: A representative or concrete node has no owner.
-        """
-        representative = np.array(
-            [self._representative(b) for b in quadrature.bands], dtype=np.int32
-        )
-        nodes = quadrature.nodes_nm
-        traced = is_traced(nodes) and not self.band_averaged
-        if self.band_averaged:
-            child = np.broadcast_to(representative[:, None], nodes.shape)
-            covered = np.ones(nodes.shape, dtype=bool)
-        else:
-            xp = jnp if traced else np
-            waves = xp.take_along_axis(xp.asarray(nodes), quadrature.slots(), axis=1)
-            matches = self.covering(waves, xp=xp)
-            covered = matches.any(axis=-1)
-            if not traced and not covered.all():
-                raise ValueError(
-                    f"No coronagraph bandpass covers {waves[~covered][0]} nm"
-                )
-            child = matches.argmax(axis=-1).astype(xp.int32)
-        candidates = (
-            tuple(range(len(self.coronagraphs)))
-            if traced
-            else tuple(np.unique(child).tolist())
-        )
-        return BandRoute(
-            jnp.asarray(representative),
-            jnp.asarray(child),
-            jnp.asarray(covered),
-            candidates,
-        )
 
     def check_bands(self, bands, *, allow_wide_bands=False) -> None:
         """Require each observing band to fit one child's band average.

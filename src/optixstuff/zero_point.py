@@ -210,8 +210,6 @@ class ZeroPoint(eqx.Module):
             detector's gain and readout label (the detector owns both; see
             ``AbstractDetector.check_zero_point``).
         reference_spectrum: Spectral convention of the reference source.
-        with_reference_fraction: Scalar alias for callers migrating to
-            ``with_node_fractions``.
     """
 
     band: Band = eqx.field(static=True)
@@ -406,66 +404,13 @@ class ZeroPoint(eqx.Module):
             built_at=_zero_point_stamps(band, stamp_nodes, path, gain, readout),
         )
 
-    def with_node_fractions(self, fractions_q: ArrayLike) -> ZeroPoint:
-        """Normalize gains by the live throughput of the reference spectrum.
-
-        Each gain is multiplied by the old reference fraction divided by
-        the new one, so repeated updates divide out the throughput once.
-        The live fraction must be positive. Overshoots of one within
-        summation roundoff are clipped to one.
+    def with_reference_fraction(self, reference_fraction: ArrayLike) -> ZeroPoint:
+        """Return the zero point for another source fraction of the whole pupil.
 
         Args:
-            fractions_q: Fraction transmitted at each node, shape (Q,).
-
-        Returns:
-            Infinite-aperture calibration for the live optical configuration.
+            reference_fraction: Scalar fraction of the reference source that
+                reaches the detector.
         """
-        rates = self.reference_node_rates
-        fractions = jnp.asarray(as_float_leaf(fractions_q), dtype=rates.dtype)
-        if fractions.shape != rates.shape:
-            raise ValueError("fractions_q must match the reference nodes (Q,)")
-        tol = REFERENCE_FRACTION_ULPS * float(np.finfo(rates.dtype).eps)
-        require_range("fractions_q", fractions, 0, 1 + tol)
-        exponent = jnp.frexp(jax.lax.stop_gradient(jnp.max(rates)))[1]
-        relative = jnp.ldexp(rates, -exponent)
-        return self._with_reference_fraction(
-            jnp.sum(relative * fractions) / jnp.sum(relative)
-        )
-
-    def same_conversion(
-        self, other: ZeroPoint, *, flux_scale=1.0, other_flux_scale=1.0
-    ) -> bool:
-        """Compare the data conversion on the host at 64 relative epsilons.
-
-        Args:
-            other: Calibration to compare with this one.
-            flux_scale: Instrument scale of this calibration.
-            other_flux_scale: Instrument scale of the other calibration.
-
-        Returns:
-            Whether units, pixel solid angles, rate conversions and instrument
-            scales agree. The instrument scales are exact configuration values.
-        """
-        if self.data_unit != other.data_unit or float(flux_scale) != float(
-            other_flux_scale
-        ):
-            return False
-        rtol = 64 * max(np.finfo(point.node_gain.dtype).eps for point in (self, other))
-        values = ["pixel_solid_angle_sr"]
-        if self.data_unit is not None:
-            values.append("data_per_electron_rate")
-        return all(
-            np.isclose(
-                float(getattr(self, name)),
-                float(getattr(other, name)),
-                rtol=rtol,
-                atol=0,
-            )
-            for name in values
-        )
-
-    def _with_reference_fraction(self, reference_fraction: ArrayLike) -> ZeroPoint:
-        """Use with_node_fractions for a live reference spectrum."""
         if self.aperture.kind != "infinite":
             raise ValueError(
                 "a live reference fraction replaces the throughput of the whole "
@@ -485,8 +430,6 @@ class ZeroPoint(eqx.Module):
             node_gain=self.node_gain * (self.reference_fraction / fraction),
             reference_fraction=fraction,
         )
-
-    with_reference_fraction = _with_reference_fraction
 
     def from_data(self, image: Image, plane: str = "image") -> Image:
         """Convert a surface-brightness image or its uncertainty to electron rates.

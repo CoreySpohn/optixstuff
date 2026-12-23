@@ -11,6 +11,7 @@ from conftest import (
     SinusoidalSpeckle,
     make_instrument,
     make_linear_speckle,
+    record_from_basis,
     table_coronagraph,
 )
 from hwoutils.constants import d2s, s2d
@@ -688,7 +689,7 @@ def _bounded_record(n_modes=2):
     Unit modes on three grid points with a unit path gain: for two modes the
     bound of a displacement is its squared Euclidean norm.
     """
-    return ox.LinearRemainder.from_basis(
+    return record_from_basis(
         command_law="exponential",
         bounded=True,
         pure_phase=True,

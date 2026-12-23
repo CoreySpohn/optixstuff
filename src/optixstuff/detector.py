@@ -1085,11 +1085,6 @@ class AbstractFrameDetector(AbstractDetector):
             if self._qe.ndim != 0:
                 raise ValueError("constant QE must be scalar")
 
-    @property
-    def _qe_values(self):
-        """Use _qe_curve.values for the measured powers."""
-        return None if self._qe_curve is None else self._qe_curve.values
-
     def quantum_efficiency(self, wavelength_nm: ArrayLike) -> Array:
         """Return constant or linearly interpolated QE at every input wavelength.
 

@@ -8,6 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from conftest import record_from_basis
 from hwoutils.numerics import roundoff
 from hwoutils.precision import complex_of
 from hwoutils.testing import ulps
@@ -48,7 +49,7 @@ def _record(field, basis, scale, **kwargs):
         wavelength_domain_nm=(450.0, 550.0),
     )
     options.update(kwargs)
-    return LinearRemainder.from_basis(field=field, basis=basis, scale=scale, **options)
+    return record_from_basis(field=field, basis=basis, scale=scale, **options)
 
 
 def _assert_ulps(actual, expected, n):
@@ -452,7 +453,6 @@ def test_stochastic_tail_bracket(precision):
     field = jnp.zeros((8, 8), dtype=precision).at[0, :2].set(jnp.array([1.0, -1.0]))
     field = field / jnp.linalg.norm(field)
     mode = jnp.zeros_like(field).at[0, :2].set(jnp.array([1.0, -1.0]))
-    record = _record(field, mode[None], jnp.ones(1, dtype=precision))
     tolerance = 2e-4
     radius = np.sqrt(2 * tolerance)  # Unit row gain and path gain.
     sigma = jnp.asarray(radius / 2, dtype=precision)
@@ -470,7 +470,7 @@ def test_stochastic_tail_bracket(precision):
     region_norm = jnp.max(
         jnp.abs(jax.vmap(linear_pixel)(jnp.array([-radius, radius], dtype=precision)))
     )
-    delta = record.intensity_error_bound(region_norm, tolerance)
+    delta = tolerance * (2 * region_norm + tolerance)
     flux_at_sigma = jnp.abs(linear_pixel(sigma)) ** 2
     threshold = flux_at_sigma
     assert 0 < delta < threshold
@@ -496,26 +496,6 @@ def test_stochastic_tail_bracket(precision):
     budget = jnp.asarray(0.125, dtype=precision)
     assert tail_resolved(budget, budget / 10)
     assert not tail_resolved(budget, budget / 5)
-
-
-@vv.case("speckle-contract", "code-verification")
-def test_intensity_error_bound_in_dark_and_bright_pixels(precision):
-    """Kills dropping the squared field-error term or the interference term.
-
-    A collinear perturbation saturates the inequality to eight ulps.
-
-    Args:
-        precision: Floating-point dtype.
-    """
-    field = jnp.ones(1, dtype=precision)
-    record = _record(field, field[None], field)
-    for nominal in (0.0, 0.5):
-        pixel = jnp.asarray(nominal, dtype=precision)
-        perturbation = jnp.asarray(0.125, dtype=precision)
-        actual = (pixel + perturbation) ** 2 - pixel**2
-        bound = record.intensity_error_bound(jnp.abs(pixel), perturbation)
-        assert jnp.isfinite(bound) and 0 < actual <= bound
-        _assert_ulps(bound, actual, 8)
 
 
 @vv.case("speckle-contract", "code-verification")

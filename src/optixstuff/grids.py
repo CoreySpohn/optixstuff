@@ -1146,47 +1146,6 @@ class SkyMapping(eqx.Module):
         )
         return self.grid.unit_to_pixel(x, y)
 
-    def _to_sky(self, x, y):
-        if self.offset_xy_arcsec is not None:
-            x, y = x - self.offset_xy_arcsec[0], y - self.offset_xy_arcsec[1]
-        return self.orientation.detector_to_sky(x, y)
-
-    def pixel_to_sky(self, x_px, y_px) -> _Sky:
-        """Invert the detector projection.
-
-        Args:
-            x_px: Pixel column.
-            y_px: Pixel row.
-
-        Returns:
-            East and north offsets in arcseconds from the commanded target.
-        """
-        return self._to_sky(*self.grid.pixel_to_unit(x_px, y_px))
-
-    def sky_coordinates(self) -> _Sky:
-        """Evaluate the mapping at all pixel centers.
-
-        Returns:
-            Full (ny, nx) arrays of east and north offsets in arcseconds.
-        """
-        return self._to_sky(*self.grid.coordinates(dtype=self.roll_deg.dtype))
-
-    def sky_axes(self) -> _Sky:
-        """Read a separable sky grid with zero roll and a diagonal basis.
-
-        Returns:
-            East and north offsets along the column and row axes in arcseconds.
-        """
-        if is_traced(self.roll_deg) or not same_angle_deg(
-            float(self.roll_deg), 0, atol_deg=0
-        ):
-            raise ValueError("sky axes require an unrotated orientation")
-        x, y = self.grid.regular_axes()
-        dx, dy = (0, 0) if self.offset_xy_arcsec is None else self.offset_xy_arcsec
-        return _Sky(
-            self.parity * (like(x, self.roll_deg) - dx), like(y, self.roll_deg) - dy
-        )
-
 
 def can_reconstruct(cutoff_cycles_per_sample: tuple[float, float]) -> bool:
     """Test a frequency box against the reconstruction limit on the host.
