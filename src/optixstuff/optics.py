@@ -124,12 +124,16 @@ class AbstractOptics(eqx.Module):
     data do not reach carries ``PIXEL_UNKNOWN``.
 
     Attributes:
+        diameter_m: Width of the telescope's pupil that the optic is drawn for, in m, a
+            fixed number, or None for an optic that does not say. Its masks, grids and
+            tables are in units of it.
         support: An estimate of how far the light of a source reaches, or None if the
             optic has none, and then a source without a place makes the whole image
             unknown. A field or a property. One that follows from a mask that a fit or
             a design changes should be a property, so that it changes too.
     """
 
+    diameter_m: eqx.AbstractVar[float | None]
     support: eqx.AbstractVar[Support | None]
 
     @abstractmethod
@@ -194,7 +198,7 @@ class AbstractOptics(eqx.Module):
         None for an optic that does not say, and where the diameter is traced. This one
         reads ``diameter_m``.
         """
-        diameter = getattr(self, "diameter_m", None)
+        diameter = self.diameter_m
         if diameter is None or not is_concrete(diameter):
             return None
         return float(lambda_d_to_arcsec(1.0, wavelength_nm, diameter))
@@ -208,6 +212,19 @@ class AbstractOptics(eqx.Module):
         """
         return True
 
+    @property
+    def open_share(self) -> Array | float | None:
+        """Open area of the pupil over that of a full disk of ``diameter_m``.
+
+        This one reads ``entrance``: its light over that of its brightest sample, on a
+        grid that is measured in diameters. None for an optic that has no such pupil.
+        """
+        entrance = getattr(self, "entrance", None)
+        if entrance is None:
+            return None
+        power = jnp.abs(entrance.data) ** 2
+        return power.sum() / power.max() * entrance.grid.step**2 / (np.pi / 4)
+
     def open_area_m2(self) -> float | None:
         """Return the open area of the pupil that light enters, in m^2.
 
@@ -216,7 +233,7 @@ class AbstractOptics(eqx.Module):
         has no such pupil, and where the pupil is traced.
         """
         entrance = getattr(self, "entrance", None)
-        diameter = getattr(self, "diameter_m", None)
+        diameter = self.diameter_m
         if entrance is None or diameter is None or not is_concrete(entrance.data):
             return None
         power = np.abs(np.asarray(entrance.data)) ** 2

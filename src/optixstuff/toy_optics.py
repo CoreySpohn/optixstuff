@@ -95,6 +95,11 @@ class ToyCoronagraph(AbstractOptics):
         return float(lambda_d_to_arcsec(1.0, nm, self.diameter_m))
 
     @property
+    def open_share(self) -> float:
+        """The pupil is a whole disk."""
+        return 1.0
+
+    @property
     def reach_arcsec(self) -> float:
         """Largest distance along an axis at which the sum over the stop converges."""
         return (self.order - 12) / 3.5 * self._lod_arcsec(self.band.low_nm)
