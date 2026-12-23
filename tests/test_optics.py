@@ -20,6 +20,7 @@ from optixstuff.light import (
     SOURCE_UNKNOWN,
     BandRule,
     Image,
+    Lattice,
     Pose,
     Wavefront,
 )
@@ -143,20 +144,27 @@ def test_the_toy_adds_a_wavefront_to_its_own():
         replace(TOY, wavefront_nm=[1.0])
 
 
-def test_light_in_any_cells_is_summed_at_their_centers():
-    """Fails if ``apply`` puts the light on the cells of the optic instead."""
-    cells = PixelGrid.regular((1, 2), 0.3 * LOD, "arcsec", center=(-9.0, 4.0))
-    x, y = (np.asarray(axis)[0] for axis in cells.coordinates())
+def test_light_on_another_lattice_is_summed_at_its_points():
+    """Fails if ``apply`` puts the light on the lattice of the optic instead."""
+    points = PixelGrid.regular((1, 2), 0.3 * LOD, "arcsec", center=(-9.0, 4.0))
+    other = Lattice(points, 1 / LOD, half=None)
+    x, y = (np.asarray(axis)[0] for axis in points.coordinates())
     light = np.array([[[2.0, 0.5]], [[1.0, 3.0]]])
-    image = TOY.apply(light, RULE.nodes_nm, GRID, None, POSE, cells)
+    image = TOY.apply(light, RULE.nodes_nm, GRID, None, POSE, other)
     parts = [
         TOY.columns([x[i], y[i]], None, RULE.nodes_nm, GRID, None, POSE).data
         for i in (0, 1)
     ]
     expected = np.einsum("qyi,iqab->ab", light, np.stack(parts))
     np.testing.assert_allclose(image.data, expected, rtol=1e-12)
-    with pytest.raises(ValueError, match="one value per node and cell"):
+    with pytest.raises(ValueError, match="one value per node and point"):
         TOY.apply(light, RULE.nodes_nm, GRID)
+
+
+def few_points(optic, grid):
+    """A lattice of 81 points, so that a sum of columns over it is cheap."""
+    points = PixelGrid.regular((9, 9), 0.45 * LOD, "arcsec")
+    return Lattice(points, 1 / LOD, half=None)
 
 
 class Delivered(AbstractOptics):
@@ -176,8 +184,7 @@ class Delivered(AbstractOptics):
         lost = self.mark_source(placed, offset, None, grid)
         return Image(image.data[0], lost, grid, (), "density", image.cutoff)
 
-    def cells(self, grid):
-        return self.source.cells(grid)
+    lattice = few_points
 
     def coarse(self, rule, n):
         return rule.subset(n)
@@ -205,26 +212,23 @@ def test_an_optic_with_fixed_nodes_and_no_options_passes(support):
     )
 
 
-def test_apply_streams_over_the_cells():
+def test_the_base_apply_streams_over_the_points():
     """Fails if the memory of the base ``apply``, or of its gradient, grows with them.
 
-    Sixteen times the cells may add what the map of light itself takes.
+    Sixteen times the points may add what the map of light itself takes.
     """
-
-    class Fine(ToyCoronagraph):
-        split: int = eqx.field(static=True, default=1)
-
-        def cells(self, grid):
-            return super().cells(grid).refined(self.split)
+    optics = ToyCoronagraph(BAND, 6.0, 12 * LOD, order=36)
+    own = optics.lattice(GRID)
 
     def temporary(split, function):
-        optics = Fine(BAND, 6.0, 12 * LOD, order=36, split=split)
-        light = jnp.ones((2, *optics.cells(GRID).shape))
-        compiled = jax.jit(lambda *args: function(optics, *args)).lower(light, POSE)
+        other = Lattice(own.grid.refined(split), own.cutoff, own.half)
+        light = jnp.ones((2, *other.grid.shape))
+        compiled = jax.jit(lambda *args: function(other, *args)).lower(light, POSE)
         return compiled.compile().memory_analysis().temp_size_in_bytes, light.nbytes
 
-    def total(optics, light, pose):
-        return optics.apply(light, RULE.nodes_nm, GRID, None, pose).data.sum()
+    def total(other, light, pose):
+        args = light, RULE.nodes_nm, GRID, None, pose, other
+        return AbstractOptics.apply(optics, *args).data.sum()
 
     for function in (total, jax.grad(total, argnums=(1, 2))):
         (small, few), (large, many) = (temporary(n, function) for n in (1, 4))
@@ -241,7 +245,7 @@ def test_a_map_over_nodes_gives_the_images_before_their_sum():
     share = rng.uniform(size=2)
     rest = GRID, WAVEFRONT, POSE
     for method, light in (
-        (TOY.apply, rng.uniform(size=(2, *TOY.cells(GRID).shape))),
+        (TOY.apply, rng.uniform(size=(2, *TOY.lattice(GRID).grid.shape))),
         (TOY.uniform, rng.uniform(size=2)),
     ):
 
@@ -377,6 +381,7 @@ class ToyColumns(ToyCoronagraph):
 
     apply = AbstractOptics.apply
     uniform = AbstractOptics.uniform
+    lattice = few_points
 
     def change(self, image):
         return image
@@ -484,16 +489,22 @@ class EdgeCopy(ToyColumns):
 
 
 class FixedOperator(Bare):
-    def apply(self, light, nodes_nm, grid, wavefront=None, pose=None, cells=None):
+    def apply(self, light, nodes_nm, grid, wavefront=None, pose=None, lattice=None):
         pose = jax.lax.stop_gradient(pose)
-        return super().apply(light, nodes_nm, grid, wavefront, pose, cells)
+        return super().apply(light, nodes_nm, grid, wavefront, pose, lattice)
 
 
-class CellsNextToThose(Bare):
-    def apply(self, light, nodes_nm, grid, wavefront=None, pose=None, cells=None):
-        if cells is not None:
-            cells = replace(cells, center_x=cells.center_x + 1)
-        return super().apply(light, nodes_nm, grid, wavefront, pose, cells)
+class PointsNextToThose(Bare):
+    def apply(self, light, nodes_nm, grid, wavefront=None, pose=None, lattice=None):
+        if lattice is not None:
+            points = replace(lattice.grid, center_x=lattice.grid.center_x + 1)
+            lattice = Lattice(points, lattice.cutoff, lattice.half)
+        return super().apply(light, nodes_nm, grid, wavefront, pose, lattice)
+
+
+class TakesAnyLattice(Bare):
+    def accept_lattice(self, grid, lattice=None):
+        return self.lattice(grid) if lattice is None else lattice
 
 
 class SkyTotals(Bare):
@@ -532,7 +543,8 @@ class WrongSign(ToyColumns):
     [
         (SwappedCells, "apply is not the sum"),
         (ClipsLight, "not linear"),
-        (CellsNextToThose, "into the cells that it is given"),
+        (PointsNextToThose, "on the points of the lattice that it is given"),
+        (TakesAnyLattice, "refuse a lattice with a lower cutoff"),
         (SkyPerSquareArcsec, "uniform is not apply"),
         (Flipped, "has its peak at"),
         (PerLod, "of the light"),
