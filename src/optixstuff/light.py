@@ -682,7 +682,9 @@ class Passband(eqx.Module):
 
     An instrument makes it from its filter and its detector, with their values as they
     are now, so nobody stores one. A fit may move those values: the nodes stay where
-    they are, and light and slopes stay exact.
+    they are, and the light of the band and its slopes stay exact. The slope of a pixel
+    for one point of the curve is the image of a narrow slice of light: right near the
+    source, and off far from it, as for a line (:meth:`held_lod`).
 
     Attributes:
         rule: Where images are drawn, fixed numbers.
