@@ -8,7 +8,7 @@ import pytest
 from priorities import Factor
 
 from optixstuff.grids import PixelGrid
-from optixstuff.light import BandRule, Image
+from optixstuff.light import BandRule, Image, Passband
 from optixstuff.spectral import Band
 from optixstuff.spectrum import Measurement, SourceResponse, Spectrum, at_nodes
 
@@ -176,7 +176,7 @@ def test_parts_that_do_not_belong_together_are_refused():
     image = Image(np.ones((nodes, 3, 4)), 0, grid, ("node",), "total")
     good = dict(
         image=image,
-        rule=RULE,
+        passband=Passband(RULE),
         window_s=(0.0, 1.0),
         parent="x",
         target="a",

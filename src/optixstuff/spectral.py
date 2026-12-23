@@ -802,6 +802,9 @@ class Quadrature(eqx.Module):
         weights_nm: Quadrature weights in nm, shape (W, Q); zero on padding.
         pieces: Per band, the ``(low_nm, high_nm, order)`` of each piece, or
             None for a rule constructed by hand.
+        factor_nm: Breaks in nm of a factor that joins every table reduced here, such
+            as the curve of a filter, or None. See :meth:`Reduction.through`.
+        factor_degree: Polynomial degree of that factor between its breaks.
     """
 
     bands: tuple[Band, ...] = eqx.field(static=True)
@@ -810,8 +813,18 @@ class Quadrature(eqx.Module):
     pieces: tuple[tuple[tuple[float, float, int], ...], ...] | None = eqx.field(
         static=True
     )
+    factor_nm: HostGrid | None = eqx.field(static=True)
+    factor_degree: int = eqx.field(static=True)
 
-    def __init__(self, bands, nodes_nm, weights_nm, pieces=None):
+    def __init__(
+        self,
+        bands,
+        nodes_nm,
+        weights_nm,
+        pieces=None,
+        factor_nm=None,
+        factor_degree=0,
+    ):
         """Store nodes, weights and, for a built rule, the piece layout.
 
         Args:
@@ -820,6 +833,9 @@ class Quadrature(eqx.Module):
             weights_nm: Weights in nm, shape (W, Q).
             pieces: Per band, the ``(low_nm, high_nm, order)`` of each piece, or
                 None for a rule constructed by hand.
+            factor_nm: Breaks of a factor that joins every table, or None. The nodes
+                then need not be those of Gauss, and cannot be traced.
+            factor_degree: Degree of the factor between its breaks.
 
         Raises:
             ValueError: If the tables are not rectangular, a concrete node or
@@ -839,6 +855,7 @@ class Quadrature(eqx.Module):
                 for row in pieces
             )
         )
+        self.factor_nm, self.factor_degree = factor_nm, index(factor_degree)
 
     def __check_init__(self):
         """Validate the rectangular tables, the weight signs and the layout."""
@@ -1103,7 +1120,13 @@ class Quadrature(eqx.Module):
         available inside a traced program. It is the layout identity (see
         ``digest`` for the value identity) and is stamped as ``layout``.
         """
-        return _layout_digest(self.bands, self.pieces)
+        digest = _layout_digest(self.bands, self.pieces)
+        if digest is None or self.factor_nm is None:
+            return digest
+        # Such nodes do not follow from the pieces, so they are in the layout too.
+        nodes = HostGrid(np.ravel(self.nodes_nm)).digest
+        words = f"{digest} {nodes} {self.factor_nm.digest} {self.factor_degree}"
+        return hashlib.sha256(words.encode()).hexdigest()
 
     def integrate(self, values: jax.Array) -> jax.Array:
         """Sum values of shape (W, Q, ...) with the weights into (W, ...).
@@ -1466,6 +1489,26 @@ class Reduction(eqx.Module):
             n_knots=knots.size if kind == "table" else 0,
         )
 
+    def through(self, factor) -> "Reduction":
+        """Return the operator for light that has passed a factor.
+
+        ``apply`` then gives the value at each node that light has per unit of the
+        factor: ``sum(moment * factor * source) / sum(moment * factor)``. For a flat
+        source that is the source, whatever the factor.
+
+        Args:
+            factor: Function of wavelength in nm, a polynomial between the breaks
+                ``factor_nm`` of the quadrature. Its values may be traced.
+
+        Returns:
+            An operator of the fine kind. A node that gets nothing gives zero.
+        """
+        blocks = self.blocks * factor(self.fine_nm)[:, None, :]
+        whole = blocks.sum(axis=-1, keepdims=True)
+        lit = jnp.abs(whole) > _DARK * jnp.max(jnp.abs(whole))
+        blocks = jnp.where(lit, blocks / jnp.where(lit, whole, 1.0), 0.0)
+        return eqx.tree_at(lambda rule: rule.blocks, self, blocks)
+
     @property
     def nbytes(self) -> int:
         """Bytes held by the operator's arrays."""
@@ -1506,6 +1549,8 @@ class Reduction(eqx.Module):
         return flat[slots]
 
 
+_NARROW = 0.1  # tol: algorithm, cell over the finest detail of the nodes' polynomials
+_DARK = 1e-12  # tol: algorithm, share of the light under which a node gets none
 EDGE_GUARD = 1e-12  # tol: algorithm, 1e-12 dimensionless squared gap ratio
 """Largest ``(d / h) ** 2`` at which a knot near a piece edge counts as the edge."""
 
@@ -1540,18 +1585,42 @@ def _interior_knots(knots, lo, hi):
     return inside[keep]
 
 
+def _points_in_cells(edges, n, degree):
+    """Points and weights that integrate a table times a polynomial of ``n`` nodes.
+
+    Exact is ``ceil((n + degree) / 2)`` points in each cell. Over a narrow cell the
+    polynomial is a parabola to 1e-9, and then the points for that are enough.
+    """
+    full, few = math.ceil((n + degree) / 2), math.ceil((degree + 3) / 2)
+    # Toward its ends a polynomial of degree n changes over 1 / n^2 of the piece.
+    narrow = np.diff(edges) * n**2 < _NARROW * (edges[-1] - edges[0])
+    if few >= full or not narrow.any():
+        return gauss_legendre_cells(edges, full)
+    parts = []
+    for order, cells in ((few, narrow), (full, ~narrow)):
+        unit, weight = _legendre_rule(order)
+        low, width = edges[:-1][cells, None], np.diff(edges)[cells, None]
+        parts.append(((low + width * (unit + 1) / 2).ravel(), width * weight / 2))
+    (x, w), (more_x, more_w) = parts
+    return np.concatenate((x, more_x)), np.concatenate((w.ravel(), more_w.ravel()))
+
+
 def _build_arrays(quadrature, grid, degree, interpolant):
     """Host arrays of a Reduction: its kind, its slots and its padded blocks."""
     knots = _as_grid(grid).values
     nodes = np.asarray(quadrature.nodes_nm, dtype=float)
     weights = np.asarray(quadrature.weights_nm, dtype=float)
     n_bands, n_nodes = nodes.shape
-    identity = True
+    degree = degree + quadrature.factor_degree
+    identity = quadrature.factor_nm is None
     pieces = []  # (band, first node, nodes, weights, cell edges)
     for w, row in enumerate(quadrature.pieces):
         start = 0
         for lo, hi, n in row:
             inside = _interior_knots(knots, lo, hi)
+            if quadrature.factor_nm is not None:
+                more = quadrature.factor_nm.values
+                inside = np.union1d(inside, more[(more > lo) & (more < hi)])
             # Gauss on a piece is exact for the source times a response of
             # degree n - 1 only while the source's degree is at most n.
             identity &= inside.size == 0 and degree <= n
@@ -1569,7 +1638,10 @@ def _build_arrays(quadrature, grid, degree, interpolant):
     moments, points = [], []
     for _, _, piece_nodes, piece_weights, edges in pieces:
         n = piece_nodes.size
-        x, wx = gauss_legendre_cells(edges, math.ceil((n + degree) / 2))
+        if quadrature.factor_nm is None:
+            x, wx = gauss_legendre_cells(edges, math.ceil((n + degree) / 2))
+        else:
+            x, wx = _points_in_cells(edges, n, degree)
         moments.append(_lagrange(piece_nodes, x) * wx / piece_weights[:, None])
         points.append(x)
     m_max = max(x.size for x in points)
@@ -1584,7 +1656,7 @@ def _build_arrays(quadrature, grid, degree, interpolant):
         for r in range(piece_nodes.size):
             piece_of[w, start + r] = p * q_max + r
     slots = [[piece_of[w, j] for j in local[w]] for w in range(n_bands)]
-    if interpolant is None:
+    if interpolant is None or quadrature.factor_nm is not None:
         return "fine", _tuple(slots), {"blocks": blocks, "fine_nm": fine}
     composed = _compose(interpolant, knots.size, blocks, fine)
     t_max = max(block.shape[1] for _, block in composed)

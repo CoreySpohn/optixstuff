@@ -8,7 +8,8 @@ whoever measures one: what a source and the levels beside it add to an exposure.
 **What the data expect from a model spectrum is formed by the record**, by
 ``Spectrum.expected`` and ``Spectrum.likelihood``. A camera sees neither the values of a
 spectrum at the nodes of its wavelength rule nor its means in the channels: a line that
-is narrower than the spacing of the nodes counts by where it falls between them.
+is narrower than the spacing of the nodes counts by where it falls between them, and by
+what the filter passes there.
 
 A model spectrum is the flux of the source in photons/s/m^2/nm at the telescope, given
 as a function of wavelength in nm or as ``(wavelength_nm, flux)`` on a fine grid.
@@ -27,8 +28,8 @@ from hwoutils.precision import require_float64
 from jaxtyping import Array, ArrayLike
 from priorities import Factor
 
-from optixstuff.light import BandRule, Image
-from optixstuff.spectral import Band, Quadrature, Reduction
+from optixstuff.light import BandRule, Image, Passband, as_passband
+from optixstuff.spectral import Band
 
 __all__ = ["Measurement", "SourceResponse", "Spectrum", "at_nodes"]
 
@@ -40,14 +41,16 @@ def _as_levels(levels) -> dict[str, Array]:
     return {name: as_float_leaf(value) for name, value in levels.items()}
 
 
-def at_nodes(rule: BandRule, model, knots_nm=None, degree: int = 1) -> Array:
-    """Return the values of a spectrum that the camera sees at the nodes of a rule.
+def at_nodes(
+    passband: Passband | BandRule, model, knots_nm=None, degree: int = 1
+) -> Array:
+    """Return the values of a spectrum that a camera sees at its nodes.
 
-    They are its moments over each piece of the rule, not its values there. It is for
-    who makes a measurement: a fit asks the record.
+    They are its moments behind the filter (:meth:`~optixstuff.light.Passband.moments`)
+    and not its values there. It is for who makes a measurement: a fit asks the record.
 
     Args:
-        rule: A rule with pieces.
+        passband: Passband of the instrument, or a rule for an ideal filter.
         model: A function of wavelength in nm, or ``(wavelength_nm, flux)``.
         knots_nm: Wavelengths between which a function is a polynomial, or None for a
             fine grid over the band.
@@ -56,9 +59,8 @@ def at_nodes(rule: BandRule, model, knots_nm=None, degree: int = 1) -> Array:
     Returns:
         The values, shape (Q,).
     """
-    if rule.pieces is None:
-        raise ValueError("a spectrum needs a rule with pieces, from BandRule.from_band")
-    low, high = rule.band.low_nm, rule.band.high_nm
+    passband = as_passband(passband)
+    low, high = passband.rule.band.low_nm, passband.rule.band.high_nm
     if callable(model):
         read = model
         if knots_nm is None:
@@ -77,7 +79,7 @@ def at_nodes(rule: BandRule, model, knots_nm=None, degree: int = 1) -> Array:
         if knots_nm[0] > low or knots_nm[-1] < high:
             raise ValueError(f"the grid must cover {low:g} to {high:g} nm")
         inside = (knots_nm[1:] > low) & (knots_nm[:-1] < high)
-        step, gap = np.diff(knots_nm)[inside].max(), np.diff(rule.nodes_nm).min()
+        step, gap = np.diff(knots_nm)[inside].max(), np.diff(passband.nodes_nm).min()
         if step > gap:
             raise ValueError(
                 f"the model is sampled every {step:.3g} nm, and the camera tells "
@@ -88,14 +90,7 @@ def at_nodes(rule: BandRule, model, knots_nm=None, degree: int = 1) -> Array:
         def read(at_nm):
             return jnp.interp(at_nm, knots_nm, flux)
 
-    nodes, weights = rule.nodes_nm, rule.weights_nm
-    with jax.ensure_compile_time_eval():
-        quadrature = Quadrature(
-            (rule.band,), nodes[None], weights[None], (rule.pieces,)
-        )
-        reduction = Reduction.build(quadrature, knots_nm, degree=degree)
-    at_nm = nodes[None] if reduction.fine_nm is None else reduction.fine_nm
-    return reduction.apply(read(at_nm))[0]
+    return passband.moments(read, knots_nm, degree)
 
 
 class SourceResponse(eqx.Module):
@@ -107,7 +102,7 @@ class SourceResponse(eqx.Module):
     Attributes:
         image: What 1 photon/s/m^2/nm at each node adds to the record, with the weight
             of the node in it, with the axis ``"node"``.
-        rule: Wavelength rule of the instrument.
+        passband: Passband of the instrument.
         window_s: Start and stop of the light in seconds from the epoch of the scene,
             shape (2,).
         parent: Identity of the exposure.
@@ -121,7 +116,7 @@ class SourceResponse(eqx.Module):
     """
 
     image: Image
-    rule: BandRule
+    passband: Passband = eqx.field(converter=as_passband)
     window_s: Array = eqx.field(converter=as_float_leaf)
     parent: str = eqx.field(static=True)
     target: str = eqx.field(static=True)
@@ -131,7 +126,7 @@ class SourceResponse(eqx.Module):
 
     def __check_init__(self):
         """Refuse parts that do not belong to the nodes and pixels of the image."""
-        nodes = self.rule.nodes_nm.size
+        nodes = self.passband.nodes_nm.size
         if self.image.axes != ("node",) or self.image.data.shape[0] != nodes:
             raise ValueError(f"the image needs the axis 'node' with {nodes} entries")
         if self.star.shape != (nodes,) or self.held.shape != (nodes,):
@@ -174,7 +169,7 @@ class Measurement(eqx.Module):
 
     name: str = eqx.field(static=True)
     factor: Factor
-    _rule: BandRule
+    _passband: Passband = eqx.field(converter=as_passband)
     _responses: Array = eqx.field(converter=as_float_leaf)
     """Weight of the value at each node in each coordinate, shape (n, Q)."""
     edges_nm: tuple[float, ...] = eqx.field(
@@ -196,7 +191,7 @@ class Measurement(eqx.Module):
             raise ValueError("a measurement needs a name without a bracket or a colon")
         if len(self.edges_nm) < 2 or not np.all(np.diff(self.edges_nm) > 0):
             raise ValueError("edges_nm must increase, shape (C + 1,)")
-        count, nodes = len(self.factor.names), self._rule.nodes_nm.size
+        count, nodes = len(self.factor.names), self._passband.nodes_nm.size
         channels = len(self.edges_nm) - 1
         if self.factor.names[:channels] != self.channels:
             raise ValueError(f"the factor must start with {list(self.channels)}")
@@ -320,7 +315,7 @@ class Spectrum(eqx.Module):
         one = Measurement(
             name,
             factor,
-            rule,
+            Passband(rule),
             responses,
             edges,
             np.full((1, 2), np.nan),
@@ -364,7 +359,10 @@ class Spectrum(eqx.Module):
             measurements, with the levels at the value that they were measured from.
         """
         return jnp.concatenate(
-            [one._responses @ at_nodes(one._rule, model) for one in self.measurements]
+            [
+                one._responses @ at_nodes(one._passband, model)
+                for one in self.measurements
+            ]
         )
 
     def likelihood(self, model: Callable | tuple) -> Factor:
@@ -383,7 +381,7 @@ class Spectrum(eqx.Module):
         total = None
         for one in self.measurements:
             factor, channels = one.factor, len(one.edges_nm) - 1
-            flux = one._responses @ at_nodes(one._rule, model)
+            flux = one._responses @ at_nodes(one._passband, model)
             rest = factor.rhs - factor.rows @ (flux - factor.point)
             part = Factor(
                 one.levels,
@@ -460,7 +458,7 @@ class Spectrum(eqx.Module):
         for one in self.measurements:
             belief = one.factor.gaussian()
             matrix = one._responses @ jax.jacrev(
-                lambda f, rule=one._rule: at_nodes(rule, (grid, f))
+                lambda f, seen=one._passband: at_nodes(seen, (grid, f))
             )(jnp.zeros(grid.size))
             channels = len(one.edges_nm) - 1
             edges = np.asarray(one.edges_nm)
