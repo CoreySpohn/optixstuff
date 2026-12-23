@@ -151,21 +151,6 @@ def test_node_images_must_sit_on_the_padded_refined_grid():
         ox.check_node_images(ok, n_sources=2, n_nodes=3, grid=other, margin_px=2)
 
 
-def test_the_margin_helper_is_the_contract_test():
-    """Fails if the shared helper accepts a wrong margin or a non-integer factor.
-
-    Truth: ``grid.refined(q, margin)`` is accepted for its own margin and
-    refused for another margin, another native grid, or a rescaled pitch.
-    """
-    fine = GRID.refined(FACTOR, 2)
-    assert ox.is_refined_with_margin(fine, GRID, 2)
-    assert not ox.is_refined_with_margin(fine, GRID, 1)
-    assert not ox.is_refined_with_margin(
-        fine, PixelGrid.regular((4, 6), 0.4, "arcsec"), 2
-    )
-    assert not ox.is_refined_with_margin(GRID.refined(FACTOR, 0), GRID, 2)
-
-
 def test_node_images_refuse_the_wrong_carrier_or_counts():
     """Fails if a bare array, other axes, a density or another count is accepted."""
     images = _call(ToyOptics())
@@ -231,6 +216,12 @@ def test_a_stamped_surface_reads_through_the_contract():
         ox.surface_stamp("telescope", ox.AbstractSurface())
 
 
+def _stamp(optics):
+    """The path stamp of metric optics."""
+    parts = (optics.path, optics.pupil_grid, optics.ote_weight_digest)
+    return stamp_tree(parts, label="optics", coverage="full")
+
+
 def test_pupil_grid_stamp_rejects_coordinate_digest():
     """Fails if a legacy coordinate digest or a displaced grid passes calibration."""
     optics = ToyOptics()
@@ -256,13 +247,13 @@ def test_pupil_grid_stamp_rejects_coordinate_digest():
         reference_node_fractions=[1.0],
         pixel_solid_angle_sr=1e-12,
         electron_rate_per_jy_infinite=100.0,
-        path=optics.hardware_stamp,
+        path=_stamp(optics),
     )
-    ox.check_zero_point(point, rule, [1.0], optics.hardware_stamp)
+    ox.check_zero_point(point, rule, [1.0], _stamp(optics))
     moved = dataclasses.replace(
         optics, pupil_grid=dataclasses.replace(grid, center_x=0)
     )
-    for stamp in (old, moved.hardware_stamp):
+    for stamp in (old, _stamp(moved)):
         stale = dataclasses.replace(
             point,
             built_at=tuple(
@@ -271,7 +262,7 @@ def test_pupil_grid_stamp_rejects_coordinate_digest():
             ),
         )
         with pytest.raises(StampMismatchError, match="path"):
-            ox.check_zero_point(stale, rule, [1.0], optics.hardware_stamp)
+            ox.check_zero_point(stale, rule, [1.0], _stamp(optics))
     surface = _Screen(grid, jnp.zeros(grid.shape), optics.ote_weight_digest)
     telescope = ox.Telescope(
         ox.SimplePupil(circumscribed_diameter_m=4, collecting_area_m2=10),

@@ -15,7 +15,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.provenance import stamp_tree
 
 from optixstuff.epoch_state import InstrumentState
 from optixstuff.grids import Image, Measure, PixelGrid, require_band_limit
@@ -24,7 +23,6 @@ from optixstuff.placement import Outline
 __all__ = [
     "AbstractObservationOptics",
     "check_node_images",
-    "is_refined_with_margin",
 ]
 
 
@@ -125,17 +123,6 @@ class AbstractObservationOptics(eqx.Module):
             return jnp.stack(self.pupil_grid.coordinates())
         raise AttributeError(name)
 
-    @property
-    def hardware_stamp(self) -> str:
-        """Path stamp for ZeroPoint.build and check_zero_point on metric optics."""
-        if self.pupil_grid is None:
-            raise ValueError("rebuild optics with a metric pupil_grid before stamping")
-        return stamp_tree(
-            (self.path, self.pupil_grid, self.ote_weight_digest),
-            label="optics",
-            coverage="full",
-        )
-
     @abc.abstractmethod
     def response_at(self, nodes_nm: jax.Array) -> jax.Array:
         """Relative response at the nodes, as the zero point was built.
@@ -211,20 +198,6 @@ class AbstractObservationOptics(eqx.Module):
         Returns:
             Fractions, shape ``(Q,)``.
         """
-
-
-def is_refined_with_margin(fine: PixelGrid, grid: PixelGrid, margin_px: int) -> bool:
-    """Use fine.is_refinement_of(grid, margin=margin_px).
-
-    Args:
-        fine: Candidate fine grid.
-        grid: Native detector grid.
-        margin_px: Padding on each side in native pixels.
-
-    Returns:
-        Whether the padded grid matches the fine grid after subdivision.
-    """
-    return fine.is_refinement_of(grid, margin=margin_px)
 
 
 def check_node_images(

@@ -5,6 +5,7 @@
 
 from collections.abc import Callable
 from dataclasses import replace
+from functools import partial
 
 import equinox as eqx
 import jax
@@ -18,14 +19,30 @@ from optixstuff.camera import AbstractCamera
 from optixstuff.grids import PixelGrid
 from optixstuff.light import BandRule, Image
 from optixstuff.spectral import Band
-from optixstuff.testing_optics import _require, _require_close, _require_same
+from optixstuff.testing_optics import (
+    _check_slope,
+    _require,
+    _require_close,
+    _require_refusal,
+    _require_same,
+)
 
 __all__ = ["check_camera"]
+
+# Identities relative to the largest value, the largest ripple of a flat spectrum on
+# the rule of the camera, and the tolerance of a derivative.
+_RTOL = 1e-9  # tol: algorithm, rounding of a few sums in 64 bits
+_BEADS = 5e-3  # tol: algorithm, ripple over the largest value
+_SLOPE_RTOL = 1e-6  # tol: algorithm, central difference in 64 bits
 
 
 @eqx.filter_jit
 def _disperse(camera, light, nm, grid) -> Image:
     return camera.disperse(light, nm, grid)
+
+
+def _values(camera, light, nm, grid):
+    return _disperse(camera, light, nm, grid).data
 
 
 def _blob(cells, at, width) -> Image:
@@ -48,11 +65,7 @@ def check_camera(
     step_arcsec: ArrayLike,
     moved_arcsec: ArrayLike,
     refused_nm: float,
-    lost: float = 0.0,
-    rtol: float = 1e-9,
     reading_rtol: float = 1e-3,
-    beads: float = 5e-3,
-    slope_rtol: float = 1e-6,
 ) -> None:
     """Check a camera against the contract of ``AbstractCamera``.
 
@@ -75,13 +88,8 @@ def check_camera(
         step_arcsec: The way (x, y) from one entrance to another.
         moved_arcsec: The way (x, y) of the light on the detector that follows.
         refused_nm: A wavelength that the camera cannot disperse.
-        lost: Share of the light that the camera says it loses.
-        rtol: Tolerance of identities, relative to the largest value.
         reading_rtol: Tolerance of what depends on reading between the samples: the
             light in the frame, its place in units of the width, and a step.
-        beads: Largest ripple of a flat spectrum on the rule of the camera, relative to
-            the largest value.
-        slope_rtol: Tolerance of the derivative in the wavelength.
 
     Raises:
         AssertionError: If the camera breaks the contract. The message says how.
@@ -106,8 +114,8 @@ def check_camera(
         _require(not np.any(image.status), "light without marks came out with marks")
         values = np.asarray(image.data) * grid.pixel_area
         total = values.sum()
-        message = f"{total} of the light at {nm} nm arrives, and {1 - lost} should"
-        _require(abs(total - (1 - lost)) <= reading_rtol, message)
+        message = f"{total} of the light at {nm} nm arrives, and all of it should"
+        _require(abs(total - 1) <= reading_rtol, message)
         found = np.array([values.sum(0) @ x, values.sum(1) @ y]) / total
         due = np.asarray(trace(float(nm)), float)
         message = f"light of {nm} nm falls at {found} arcsec, and its trace is at {due}"
@@ -122,10 +130,10 @@ def check_camera(
             reading_rtol,
             "a step from one entrance to another does not move the light as it should",
         )
-    _check_sums(camera, light, grid, tries, rtol)
-    _check_rule(camera, light, grid, band, beads)
+    _check_sums(camera, light, grid, tries)
+    _check_rule(camera, light, grid, band)
     _check_marks(camera, light, grid, source, tries[1])
-    _check_slopes(camera, light, grid, tries[1], slope_rtol)
+    _check_slopes(camera, light, grid, tries[1])
     _check_refusals(camera, light, grid, tries[1], refused_nm)
     camera.check_detector(detector)
     try:
@@ -137,7 +145,7 @@ def check_camera(
     raise AssertionError("check_detector must refuse a detector beside the light")
 
 
-def _check_sums(camera, light, grid, tries, rtol) -> None:
+def _check_sums(camera, light, grid, tries) -> None:
     """It is linear, keeps the axes, and a map over wavelengths is the loop."""
     nm = tries[1]
     one = _disperse(camera, light, nm, grid)
@@ -161,9 +169,9 @@ def _check_sums(camera, light, grid, tries, rtol) -> None:
         "density",
         one.cutoff,
     )
-    _require_same(both, expected, rtol, "disperse is not linear")
+    _require_same(both, expected, _RTOL, "disperse is not linear")
     _require_same(
-        camera.disperse(light, nm, grid), one, rtol, "disperse changes when compiled"
+        camera.disperse(light, nm, grid), one, _RTOL, "disperse changes when compiled"
     )
     weights = jnp.linspace(1.0, 2.0, len(tries))
     images = jax.vmap(lambda nm: _disperse(camera, light, nm, grid))(tries)
@@ -175,7 +183,7 @@ def _check_sums(camera, light, grid, tries, rtol) -> None:
     _require_same(
         images.weigh("node", weights),
         replace(one, data=loop),
-        rtol,
+        _RTOL,
         "a map over wavelengths is not the loop",
     )
 
@@ -194,7 +202,7 @@ def _flat(camera, light, grid, rule) -> np.ndarray:
     return np.asarray(total(camera, jnp.array(rule.nodes_nm), rule.weights_nm))
 
 
-def _check_rule(camera, light, grid, band, beads) -> None:
+def _check_rule(camera, light, grid, band) -> None:
     """The rule of the camera gives a smooth spectrum, and a wide one is refused."""
     rule = camera.rule(band)
     camera.check_rule(rule)
@@ -202,7 +210,7 @@ def _check_rule(camera, light, grid, band, beads) -> None:
     fine = BandRule.from_band(band, order=4, breaks_nm=edges)
     frames = [_flat(camera, light, grid, each) for each in (rule, fine)]
     message = "a flat spectrum has beads on the rule that the camera asks for"
-    _require_close(*frames, beads * np.max(frames[1]), message)
+    _require_close(*frames, _BEADS * np.max(frames[1]), message)
     try:
         camera.check_rule(BandRule.from_band(band, order=1))
     except ValueError:
@@ -241,28 +249,16 @@ def _check_marks(camera, light, grid, source, nm) -> None:
     _require(np.any(is_unknown(image.status)), "a value that is not finite has no mark")
 
 
-def _check_slopes(camera, light, grid, nm, slope_rtol) -> None:
-    """The slope in the wavelength is that of a difference, and reverse is forward."""
+def _check_slopes(camera, light, grid, nm) -> None:
+    """The slopes in the light and the wavelength, forward and reverse."""
 
-    def data(values, nm):
-        return _disperse(camera, replace(light, data=values), nm, grid).data
+    def disperse(at):
+        lit = replace(light, data=at["light"])
+        return _disperse(camera, lit, at["wavelength"], grid).data
 
-    zero = jnp.zeros_like(light.data)
-    _, slope = jax.jvp(data, (light.data, nm), (zero, 1.0))
-    step = 1e-5 * nm
-    ends = [data(light.data, nm + sign * step) for sign in (1, -1)]
-    difference = np.asarray(ends[0] - ends[1]) / (2 * step)
-    message = "the slope in the wavelength is not that of a difference"
-    _require_close(slope, difference, slope_rtol * np.max(np.abs(difference)), message)
-    weights = jnp.asarray(np.random.default_rng(0).normal(size=grid.shape))
-    value, pull = jax.vjp(data, light.data, nm)
-    to_light, to_nm = pull(weights)
-    both = float(jnp.vdot(to_light, light.data)), float(to_nm)
-    due = float(jnp.vdot(weights, value)), float(jnp.vdot(weights, slope))
-    sizes = [float(jnp.sum(jnp.abs(weights * x))) for x in (value, slope)]
-    for got, want, size in zip(both, due, sizes, strict=True):
-        message = "the reverse slope is not the transpose of the forward one"
-        _require_close(got, want, 1e-9 * size, message)
+    start = {"light": light.data, "wavelength": jnp.asarray(nm, light.data.dtype)}
+    along = {"light": light.data, "wavelength": start["wavelength"] / 100}
+    _check_slope(disperse, start, along, _SLOPE_RTOL, _RTOL, "disperse")
 
 
 def _check_refusals(camera, light, grid, nm, refused_nm) -> None:
@@ -279,8 +275,5 @@ def _check_refusals(camera, light, grid, nm, refused_nm) -> None:
         "a wavelength outside its band": (light, refused_nm),
     }
     for name, (light, nm) in wrong.items():
-        try:
-            jax.block_until_ready(_disperse(camera, light, jnp.asarray(nm), grid).data)
-        except (ValueError, RuntimeError):
-            continue
-        raise AssertionError(f"disperse must refuse {name}")
+        call = partial(_values, camera, light, jnp.asarray(nm), grid)
+        _require_refusal(name, "disperse", call)

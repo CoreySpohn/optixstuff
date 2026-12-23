@@ -5,11 +5,9 @@ from __future__ import annotations
 import dataclasses
 
 import equinox as eqx
-import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import arcsec2mas
 from hwoutils.provenance import build_stamps, compare_stamps
-from jax.typing import ArrayLike
 from jaxtyping import Array
 from orbix.observatory import AbstractObserver
 
@@ -19,7 +17,6 @@ from optixstuff.detector import (
 )
 from optixstuff.disperser import AbstractDisperser
 from optixstuff.exposure import Exposure, FramePlan, Pointing
-from optixstuff.grids import Image, Measure
 from optixstuff.instrument import Instrument, WarmEmission, train_throughput
 from optixstuff.optical_elements import AbstractOpticalElement, check_element_names
 from optixstuff.pupil import AbstractPupil, check_pupil_matches_frame
@@ -36,7 +33,6 @@ __all__ = [
     "Observatory",
     "SelectedInstrument",
     "Telescope",
-    "contract_node_images",
     "require_selected",
 ]
 
@@ -58,39 +54,6 @@ def require_selected(selected) -> None:
             "expected the view returned by Observatory.select(name), got "
             f"{type(selected).__name__}; pass observatory.select(name)"
         )
-
-
-def contract_node_images(
-    fractions: Image,
-    node_flux: ArrayLike,
-    node_gain: ArrayLike,
-    *,
-    flux_scale: ArrayLike,
-) -> Array:
-    """Sum source spectra and node gains against integral pixel fractions.
-
-    Args:
-        fractions: Unweighted integral image with axes (source, node, y, x).
-        node_flux: Photon flux densities per source and node, shape (S, Q).
-        node_gain: Electron rate per unit flux density, shape (Q,).
-        flux_scale: Scalar instrument calibration applied once after summation.
-
-    Returns:
-        Electron rate per pixel, shape (Y, X).
-    """
-    flux, gain = jnp.asarray(node_flux), jnp.asarray(node_gain)
-    if (
-        fractions.leading_axes != ("source", "node")
-        or fractions.measure != Measure.integral()
-    ):
-        raise ValueError("require integral fractions with (source, node) axes")
-    if (
-        flux.shape != fractions.data.shape[:2]
-        or gain.shape != flux.shape[1:]
-        or jnp.ndim(flux_scale)
-    ):
-        raise ValueError("require flux (S, Q), gain (Q,) and scalar flux_scale")
-    return flux_scale * jnp.einsum("sq,sqyx->yx", gain * flux, fractions.data)
 
 
 class Telescope(eqx.Module):

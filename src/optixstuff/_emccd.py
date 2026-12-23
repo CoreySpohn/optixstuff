@@ -11,7 +11,6 @@ import jax.scipy.special as jsp
 import numpy as np
 from hwoutils.leaves import as_float_leaf, require_range
 from hwoutils.precision import float_dtype, require_float64
-from hwoutils.random import poisson
 from jaxtyping import Array
 
 from optixstuff.detector import (
@@ -558,32 +557,6 @@ class EMCCDDetector(AbstractFrameDetector):
         rare = jax.random.binomial(key, frames, rare_p, dtype=float_dtype())
         count = jnp.where(misses, frames - rare, rare)
         return offset_mean(jnp.where(failed, jnp.nan, count), offset)
-
-    def simulate_frames(self, key, lam):
-        """Simulate physical register outputs and threshold one frame per entry.
-
-        Args:
-            key: JAX random key.
-            lam: Expected input electron counts including dark and CIC.
-
-        Returns:
-            Boolean hit for each independently realized frame.
-        """
-        require_float64("EMCCD frame simulation")
-        lam, gain, noise, threshold = jnp.broadcast_arrays(
-            jnp.asarray(lam, dtype=float_dtype()),
-            self.em_gain,
-            self.read_noise_e_rms,
-            self.threshold_e,
-        )
-        input_key, gain_key, read_key = jax.random.split(key, 3)
-        electrons = poisson(input_key, lam)
-        output = (
-            jax.random.gamma(gain_key, jnp.maximum(electrons, 1), dtype=lam.dtype)
-            * gain
-        )
-        read = noise * jax.random.normal(read_key, shape=lam.shape, dtype=lam.dtype)
-        return jnp.where(electrons > 0, output, 0.0) + read > threshold
 
     def information(self, observation, rates, *, offset=None):
         """Return the binomial information factor with the pedestal held fixed.

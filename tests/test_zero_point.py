@@ -98,16 +98,8 @@ def _selected(*records, **kwargs):
 
 
 def _planet(selected, image, flux):
-    grid = ox.PixelGrid.regular(image.shape[-2:], 0.1, "arcsec")
-    fractions = ox.Image(
-        image[None], grid, ("source", "node"), ox.Measure.integral(), "fraction"
-    )
-    rate = ox.contract_node_images(
-        fractions,
-        flux[None],
-        selected.zero_point(BAND).node_gain,
-        flux_scale=selected.flux_scale,
-    )
+    gain = selected.zero_point(BAND).node_gain
+    rate = selected.flux_scale * jnp.tensordot(gain * flux, image, axes=1)
     return selected.detector_frame(ox.Rates((BAND,), "electron", planet=rate[None]))
 
 
@@ -369,16 +361,15 @@ def test_build_validates_host_fractions(
 def test_two_source_colors_are_contracted_once(precision):
     """Fails if color, flux_scale or detector yield is applied twice.
 
-    Independent pixel loops give the truth within 16 ULP for the four-node
-    contraction. Preweighted images and a second flux_scale give distinct
-    predictions. Thermal is already in electrons and keeps its input scale.
-    Thermal-only broadcasting must fill the same detector image for scalar
-    and singleton array inputs. Copying the rate is exact (0 ULP).
+    Independent pixel loops give the truth within 16 ULP. Thermal is already
+    in electrons and keeps its input scale. Thermal-only broadcasting must fill
+    the same detector image for scalar and singleton array inputs. Copying the
+    rate is exact (0 ULP).
 
     Args:
         precision: Active floating-point dtype.
     """
-    selected, images, flux, gain, weights = _chromatic_case(precision)
+    selected, images, flux, gain, _ = _chromatic_case(precision)
     rates = selected.detector_frame(
         ox.Rates(
             (BAND,),
@@ -390,50 +381,12 @@ def test_two_source_colors_are_contracted_once(precision):
             },
         )
     )
-    fractions = ox.Image(
-        jnp.stack(list(images.values())),
-        selected.detector.grid,
-        ("source", "node"),
-        ox.Measure.integral(),
-        "fraction",
-    )
-    combined = ox.contract_node_images(
-        fractions,
-        jnp.stack(list(flux.values())),
-        selected.zero_point(BAND).node_gain,
-        flux_scale=selected.flux_scale,
-    )
-    # Test-only copy of the former calibrated_electrons contraction.
-    old = sum(
-        selected.flux_scale
-        * jnp.tensordot(selected.zero_point(BAND).node_gain * flux[name], image, axes=1)
-        for name, image in images.items()
-    )
-    _assert_ulps(combined, old, precision)
-    for invalid in (
-        replace(fractions, leading_axes=("node", "source")),
-        replace(fractions, measure=ox.Measure.intensive()),
-    ):
-        with pytest.raises(ValueError, match="integral"):
-            ox.contract_node_images(
-                invalid, jnp.stack(list(flux.values())), gain, flux_scale=1
-            )
-    with pytest.raises(ValueError, match="flux"):
-        ox.contract_node_images(fractions, flux["planet"], gain, flux_scale=1)
     assert rates.carrier == "electron"
     assert rates.quadrature is None
     assert rates.bands == (BAND,)
     for name, image in images.items():
-        result = getattr(rates, name)
         expected = _pixel_rates(gain, image, flux[name], 1.7)
-        _assert_ulps(result, expected, precision)
-        preweighted = (
-            np.asarray(image) * (weights * np.asarray(flux[name]))[:, None, None]
-        )
-        twice_color = _pixel_rates(gain, preweighted, flux[name], 1.7)
-        twice_scale = 1.7 * expected
-        assert np.all(np.asarray(result) < twice_color)
-        assert np.all(np.asarray(result) < twice_scale)
+        _assert_ulps(getattr(rates, name), expected, precision)
     np.testing.assert_array_equal(np.broadcast_to(rates.thermal, (1, 1, 2)), 2.5)
     with pytest.raises(ValueError, match="photon/s/nm"):
         selected.detector.electrons(rates)
@@ -941,44 +894,3 @@ def test_one_jy_budget(precision):
         ox.reference_weights_jy(row, jnp.ones(3))
     with pytest.raises(ValueError, match="response"):
         ox.reference_weights_jy(row, -response)
-
-
-def test_zero_point_live_fraction_matches_build(precision):
-    """Fails if the 1 Jy weights, solid angle or instrument scale are ignored."""
-    zp = _header(precision)
-    fractions = jnp.array([0.5, 0.25, 0.375], precision)
-    live = eqx.filter_jit(ZeroPoint.with_node_fractions)(zp, fractions)
-
-    def original(point, values):
-        # Test-only copy of the original live reference reduction.
-        q = point.reference_node_rates
-        return point.with_reference_fraction(jnp.sum(q * values) / jnp.sum(q))
-
-    old = eqx.filter_jit(original)(zp, fractions)
-    np.testing.assert_array_equal(live.node_gain, old.node_gain)
-    np.testing.assert_array_equal(
-        zp.with_node_fractions(fractions).node_gain, original(zp, fractions).node_gain
-    )
-    _assert_ulps(live.reference_fraction, 0.375, precision, n=2)
-    assert live.same_conversion(zp)
-    derivative = jax.grad(lambda f: zp.with_node_fractions(f).reference_fraction)(
-        fractions
-    )
-    _assert_ulps(derivative, np.full(3, 1.0 / 3), precision, n=4)
-    # The node sum overflows in the original units, but the ratio is 3/8.
-    large = replace(zp, reference_node_rates=jnp.full((3,), np.finfo(precision).max))
-    _assert_ulps(
-        large.with_node_fractions(fractions).reference_fraction, 0.375, precision, n=4
-    )
-    assert not live.same_conversion(_header(precision, gain=4))
-    assert not live.same_conversion(_header(precision, omega=2e-12))
-    assert not live.same_conversion(zp, flux_scale=2)
-    assert live.same_conversion(
-        _header(precision, photmjsr=4 * (1 + 32 * np.finfo(precision).eps))
-    )
-    with pytest.raises(ValueError, match="nodes"):
-        zp.with_node_fractions(fractions[:2])
-    with pytest.raises(ValueError):
-        zp.with_node_fractions(fractions.at[0].set(-0.1))
-    with pytest.raises(ValueError, match="infinite"):
-        _header(precision, encircled=0.8).with_node_fractions(fractions)

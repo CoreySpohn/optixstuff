@@ -5,6 +5,7 @@
 
 import itertools
 from dataclasses import dataclass, replace
+from functools import partial
 from math import ceil
 
 import equinox as eqx
@@ -349,19 +350,20 @@ def _check_refusals(case, diameter, refused_nm) -> None:
         jax.block_until_ready(_values(case.optics, method, *light, *case.rest))
         for name, change in wrong:
             rest = replace(case, **change).rest
-            _require_refusal(name, case.optics, method, *light, *rest)
+            call = partial(_values, case.optics, method, *light, *rest)
+            _require_refusal(name, method, call)
     coarser = Lattice(own.grid, 0.99 * own.cutoff, own.half, own.values_error)
-    _require_refusal(
-        "a lattice with a lower cutoff", case.optics, "apply", dark, *case.rest, coarser
-    )
+    call = partial(_values, case.optics, "apply", dark, *case.rest, coarser)
+    _require_refusal("a lattice with a lower cutoff", "apply", call)
     if diameter is None:
         light = case.offset, jnp.asarray(1e-3)
-        _require_refusal("a diameter", case.optics, "columns", *light, *case.rest)
+        call = partial(_values, case.optics, "columns", *light, *case.rest)
+        _require_refusal("a diameter", "columns", call)
 
 
-def _require_refusal(name, optics, method, *args) -> None:
+def _require_refusal(name, method, call) -> None:
     try:
-        jax.block_until_ready(_values(optics, method, *args))
+        jax.block_until_ready(call())
     except (ValueError, RuntimeError):
         return
     raise AssertionError(f"{method} must refuse {name}, also when it is compiled")

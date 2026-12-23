@@ -28,7 +28,7 @@ from hwoutils.leaves import (
 )
 from hwoutils.map_coordinates import map_coordinates
 from hwoutils.numerics import COARSEST
-from hwoutils.precision import host_build, like, precision_of
+from hwoutils.precision import host_build, like
 from scipy.interpolate import PchipInterpolator
 from scipy.optimize import root_scalar
 from scipy.sparse import csr_array, vstack
@@ -1451,31 +1451,6 @@ class SampledProfile(eqx.Module):
         value = self.evaluate(separation)
         return value, self.supported(separation) & jnp.isfinite(value)
 
-    @staticmethod
-    def read_modes(profiles, separation_arcsec):
-        """Read a common angular response across modes with different grids.
-
-        Args:
-            profiles: Nonempty sequence of arcsecond profiles in mode order,
-                measuring the same quantity in the same unit.
-            separation_arcsec: Scalar or array of common radii in arcseconds.
-
-        Returns:
-            Values and support with mode before the query axes.
-        """
-        if not profiles:
-            raise ValueError("at least one mode is required")
-        first = profiles[0]
-        if any(
-            p.separation_arcsec is None
-            or p.quantity != first.quantity
-            or p.unit != first.unit
-            for p in profiles
-        ):
-            raise ValueError("modes must share an angular quantity and unit")
-        values, masks = zip(*(p.read(separation_arcsec) for p in profiles), strict=True)
-        return jnp.stack(values), jnp.stack(masks)
-
     def _linear_read(self, separation):
         """Return held values and support without multiplying a NaN by zero."""
         axis = self.separation_arcsec if self.frame is None else self.separation_lod
@@ -1563,46 +1538,6 @@ def ring_azimuth_samples(shape, center):
         Number of equally spaced position angles per ring.
     """
     return int(np.ceil(2 * np.pi * np.max(profile_radii(shape, center))))
-
-
-def ring_symmetrized(image, grid=None, n_theta=None):
-    """Return ``image`` with every pixel replaced by the mean of its ring.
-
-    This radial projection tabulates a profile at native pixel centers.
-
-    The ring mean at radius r is the mean of the map at ``n_theta`` equally
-    spaced angles (in-image arcs only), evaluated at the radii of
-    :func:`profile_radii` and linear in r between them. ``n_theta`` defaults to
-    :func:`ring_azimuth_samples`.
-
-    This host preparation step builds the map in float64 to retain faint
-    stellar leakage and returns it at the precision of ``image``.
-
-    ``grid`` is the pixel grid of the result, for example the PSF grid when it
-    differs from the image's: each pixel takes the ring mean at its own angular
-    radius, in flux fraction per pixel of ``grid``, and zero beyond the image
-    footprint. The default is the image's own grid.
-
-    Args:
-        image: Stellar Image to symmetrize.
-        grid: Pixel grid of the result; the image's own grid when None.
-        n_theta: Number of position angles per ring; ``ring_azimuth_samples`` when
-            None.
-
-    Returns:
-        Image on ``grid`` with each pixel set to the mean of its ring, in flux
-        fraction per pixel of ``grid``, at the precision of ``image``.
-    """
-    _require_host_photometry(image, grid, n_theta)
-    image = image.integrated()
-    return host_build(
-        _ring_symmetrized_f64,
-        image,
-        grid,
-        n_theta,
-        dtype=precision_of(image.data),
-        what="ring_symmetrized",
-    )
 
 
 def _ring_symmetrized_f64(image, grid=None, n_theta=None):

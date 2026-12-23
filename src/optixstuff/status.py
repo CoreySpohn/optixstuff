@@ -48,7 +48,6 @@ __all__ = [
     "OUT_OF_CALIBRATION_DOMAIN",
     "OUT_OF_LINEAR_RANGE",
     "UNVERIFIED_BITS",
-    "apply_status",
     "merge_status",
     "status_names",
     "status_ok",
@@ -75,21 +74,6 @@ def merge_status(*words: ArrayLike | None) -> Array:
         if word is not None:
             merged = merged | jnp.asarray(word, dtype=jnp.int32)
     return merged
-
-
-def apply_status(value: ArrayLike, status: ArrayLike) -> Array:
-    """Apply the trial wall to a value or array of values.
-
-    Args:
-        value: Score before applying status.
-        status: Broadcast-compatible status word or words.
-
-    Returns:
-        The score where status is zero and negative infinity elsewhere.
-    """
-    usable = jnp.asarray(status) == 0
-    safe = jnp.where(usable, value, 0)
-    return jnp.where(usable, safe, -jnp.inf)
 
 
 def status_ok(

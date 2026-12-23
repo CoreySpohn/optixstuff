@@ -5,7 +5,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.constants import arcsec2rad
 from hwoutils.testbudget import compiles
 from hwoutils.testing import ulps
 from jax.test_util import check_grads
@@ -124,12 +123,14 @@ def test_aperture_area_is_exact():
             aperture = rule.weights_on(grid, center)
             assert not aperture.clipped
             np.testing.assert_allclose(
-                aperture.sum_w, area, rtol=0, atol=ulps(32, aperture.sum_w)
+                aperture.weights.sum(), area, rtol=0, atol=ulps(32, area)
             )
     small = Circular(0.125)
     half = small.weights_on(grid, (-0.5, 4))
     assert half.clipped
-    np.testing.assert_allclose(half.sum_w, np.pi / 8, rtol=0, atol=ulps(8, half.sum_w))
+    np.testing.assert_allclose(
+        half.weights.sum(), np.pi / 8, rtol=0, atol=ulps(8, half.weights.sum())
+    )
     quarter = small.weights_on(grid, (3.5, 4.5))
     np.testing.assert_allclose(
         quarter.weights[4:6, 3:5],
@@ -139,14 +140,14 @@ def test_aperture_area_is_exact():
     )
     assert not small.weights_on(grid, (0, 0)).clipped
     outside = small.weights_on(grid, (-1, 3))
-    assert outside.clipped and outside.sum_w == 0
+    assert outside.clipped and outside.weights.sum() == 0
 
 
-def test_aperture_noise_and_angular_scale():
-    """Fails if variance uses unsquared weights or drops covariance.
+def test_aperture_scales_with_wavelength():
+    """Fails if the aperture ignores the wavelength or takes a skewed grid.
 
     A split unit disk with half its area in each pixel gives two equal
-    weights. The angular Jacobian and contractions allow 16 roundings.
+    weights, within 16 roundings.
     """
     pitch = FRAME.lod_to_arcsec(500)
     grid = PixelGrid((1, 2), 0.5, 0, ((0, pitch), (-pitch, 0)), "arcsec", frame=FRAME)
@@ -154,24 +155,10 @@ def test_aperture_noise_and_angular_scale():
     aperture = rule.weights_on(grid, (0.5, 0), wavelength_nm=500.0)
     w = np.pi / 8
     np.testing.assert_allclose(
-        aperture.sum_w2, 2 * w * w, rtol=0, atol=ulps(16, aperture.sum_w2)
-    )
-    solid = aperture.solid_angle_sr(grid)
-    np.testing.assert_allclose(
-        solid, 2 * w * (pitch * arcsec2rad) ** 2, rtol=0, atol=ulps(16, solid)
+        aperture.weights, [[w, w]], rtol=0, atol=ulps(16, aperture.weights.max())
     )
     double = rule.weights_on(grid, (0.5, 0), wavelength_nm=1000)
-    assert double.clipped and double.sum_w > aperture.sum_w
-    pixels = jnp.array([[2.0, 4.0]])
-    flux, var = aperture.moments(pixels, variance=pixels + 1)
-    np.testing.assert_allclose(flux, 6 * w, rtol=0, atol=ulps(16, flux))
-    np.testing.assert_allclose(var, 8 * w * w, rtol=0, atol=ulps(16, var))
-    _, corr = aperture.moments(
-        pixels, covariance_action=lambda x: x @ jnp.array([[3, 1], [1, 5]])
-    )
-    np.testing.assert_allclose(corr, 10 * w * w, rtol=0, atol=ulps(16, corr))
-    with pytest.raises(ValueError, match="covariance_action"):
-        aperture.moments(pixels)
+    assert double.clipped and double.weights.sum() > aperture.weights.sum()
     with pytest.raises(ValueError, match="wavelength"):
         rule.weights_on(grid, (0, 0))
     for basis in (((1, 0), (0, 2)), ((1, 1), (0, 1))):
@@ -222,7 +209,7 @@ def test_detection_kernel():
             float((weights**2).sum()),
             float(weights[3, 5]),
         )
-    assert hard.sum() == 13 and soft.sum() < exact.sum_w < hard.sum()
+    assert hard.sum() == 13 and soft.sum() < exact.weights.sum() < hard.sum()
     assert soft[3, 5] == 0.5 and 0 < exact.weights[3, 5] < 0.5
 
 

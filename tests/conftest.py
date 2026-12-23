@@ -17,6 +17,7 @@ import optixstuff as ox
 from optixstuff import SimplePupil
 from optixstuff.apertures import DEFAULT_APERTURE_RULE
 from optixstuff.grids import Image, Measure, PixelGrid
+from optixstuff.linear_remainder import peak_row_norm
 from optixstuff.performance import PerformanceCurves
 from optixstuff.spectral import Band
 
@@ -340,3 +341,38 @@ def displaced_gaussian_source():
         return source, star
 
     return build
+
+
+def record_from_basis(
+    *,
+    command_law,
+    bounded,
+    pure_phase,
+    path_gain,
+    field,
+    basis,
+    scale,
+    factor=1.0,
+    wavelength_domain_nm,
+    exact=None,
+):
+    """Return a remainder record of a command basis, with empty diagnostics."""
+    field = jnp.asarray(field)
+    factored = jnp.asarray(factor) * jnp.asarray(basis)
+    dtype = jnp.result_type(field.real, factored.real, 1.0)
+    scale = jnp.asarray(scale, dtype=dtype)
+    return ox.LinearRemainder(
+        command_law=command_law,
+        is_exact=(bounded and command_law == "affine") if exact is None else exact,
+        bounded=bounded,
+        pure_phase=pure_phase,
+        path_gain=jnp.asarray(path_gain, dtype=dtype),
+        row_gain=peak_row_norm(factored, jnp.ones_like(scale), scale, field),
+        scale=scale,
+        wavelength_domain_nm=jnp.asarray(wavelength_domain_nm, dtype=dtype),
+        center=0,
+        probe_radii=jnp.empty((0, 0), dtype=dtype),
+        probe_errors=jnp.empty((0, 0), dtype=dtype),
+        suggested_radius=jnp.zeros((), dtype=dtype),
+        exceedance_upper=jnp.ones((), dtype=dtype),
+    )

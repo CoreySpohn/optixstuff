@@ -173,42 +173,13 @@ class ApertureTable(eqx.Module):
         where such a reduction sets in. For smooth sums the error falls with the third
         power of the step.
 
-        The sum over pixels is not smooth: it changes as the circle moves across a
-        pixel. So the step has to resolve a *pixel*, and resolving lambda/D is not
-        enough. The largest errors for a circle of 0.7 lambda/D on pixels of half a
-        lambda/D, over 200 places in a model coronagraph and relative to the largest
-        value:
-
-        =============== ============= =============
-        Steps per pixel Light         Squared
-        =============== ============= =============
-        1               0.7 percent   3 percent
-        2               0.6 percent   2 percent
-        4               0.4 percent   1 percent
-        8               0.03 percent  0.1 percent
-        =============== ============= =============
-
-        An ideal circle has no pixels. With four steps per lambda/D its error against
-        the value is 0.1 percent where half of the best place's light passes, and 0.8
-        percent down to a tenth of it. Two steps give 1.3 and 5 percent behind a vortex,
-        which is too coarse near the mask. Use four.
-
-        **Near a deep null** the error against the value itself is what counts, and it
-        depends on the steps from the null alone. For an ideal circle near a mask whose
-        light falls as the fourth power of the distance, at any of the spacings above:
-
-        =============== ========================
-        Steps from null Largest error of a value
-        =============== ========================
-        0 to 1          too large by any factor
-        1 to 2          25 percent
-        2 to 3          3 percent
-        3 to 4          1 percent
-        more than 4     0.4 percent
-        =============== ========================
-
-        So a table for planets at small separations needs a step of a third of the
-        smallest separation, or of a pixel's eighth if that is less.
+        Two rules for the step of a table. The sum over pixels is not smooth, since it
+        changes as the circle moves across a pixel: resolve a *pixel*, not only
+        lambda/D, with four steps per lambda/D for an ideal circle. Near a deep null
+        the error against the value itself depends on the steps from the null: a
+        planet closer to the mask than three steps is wrong by percents or worse, so
+        take a step of a third of the smallest separation, or of an eighth of a pixel
+        if that is less.
 
         Args:
             offset_arcsec: Place (x, y) of the planet and its aperture, shape (2,).

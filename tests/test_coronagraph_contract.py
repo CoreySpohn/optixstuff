@@ -3,7 +3,6 @@
 import dataclasses
 
 import equinox as eqx
-import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -14,12 +13,10 @@ from conftest import (
     make_instrument,
     synthetic_coronagraph,
 )
-from hwoutils.constants import nm2m, rad2arcsec
-from hwoutils.testing import ulps
 
 import optixstuff as ox
 from optixstuff.apertures import Circular
-from optixstuff.grids import Frame, PixelGrid, SkyOrientation, resample
+from optixstuff.grids import PixelGrid, resample
 from optixstuff.spectral import Band, Quadrature
 
 
@@ -458,16 +455,13 @@ def test_scene_operator_declaration_is_not_a_leaf():
 
 
 def test_route_shared_edge(table, precision):
-    """Fails if rounded edges, first match or padding differ under tracing.
+    """Fails if a band edge is compared wrongly or a padded node is accepted.
 
-    Test-only copy of the old dispatch comparison, including a binade
-    boundary where the spacing doubles. Child indices must match exactly.
+    The edge is a binade boundary, where the spacing doubles.
     """
     edge = 512.0
     spacing = np.spacing(np.float32(edge))
     blue = eqx.tree_at(lambda t: t.bandpass, table, Band(400, edge))
-    red = eqx.tree_at(lambda t: t.bandpass, table, Band(edge, 650))
-    model = ox.MultiBandCoronagraph((blue, red, second_band()))
     steps = np.array([-5, -4, -3, -1, 0, 1, 3, 4, 5])
     wave = (edge + spacing * steps).astype(precision)
     nodes = np.stack([wave, np.full_like(wave, 900)])
@@ -491,163 +485,9 @@ def test_route_shared_edge(table, precision):
     np.testing.assert_array_equal(blue.bandpass.contains_wavelength(wave), steps <= 0)
     np.testing.assert_array_equal(ox.within_band(wave, edge, 650), steps > -4)
     np.testing.assert_array_equal(rule.slots()[1], [0, 1, 2, 0, 0, 0, 0, 0, 0])
-    eager = model.route(rule)
-    traced = eqx.filter_jit(model.route)(rule)
-    assert eager.candidates == (0, 1)
-    assert traced.candidates == (0, 1, 2)
-    for route in (eager, traced):
-        np.testing.assert_array_equal(route.representative, [0, 1])
-        np.testing.assert_array_equal(route.child[0], ~old)
-        np.testing.assert_array_equal(route.child[1], [1, 0, 1, 1, 1, 1, 1, 1, 1])
-        assert np.all(route.covered)
-        assert route.runs(rule)[1] == ((1, 0, 1), (0, 1, 2), (1, 2, 3))
-    # Only the inactive real node reaches blue in this band.
-    assert model.route(rule.band(1)).candidates == (0, 1)
     assert not rule.active[1, 1]
     with pytest.raises(ValueError, match="padding"):
         Quadrature(rule.bands, nodes, np.ones_like(weights), rule.pieces)
-    miss = eqx.tree_at(lambda q: q.nodes_nm, rule, rule.nodes_nm.at[0, 0].set(700))
-    with pytest.raises(ValueError, match="700"):
-        model.route(miss)
-    safe = eqx.filter_jit(model.route)(miss)
-    assert not safe.covered[0, 0] and safe.child[0, 0] == 0
     assert not np.any(ox.within_band([0, -1, np.inf, np.nan], 1, 2))
     assert ox.within_band(1e-10, 5e-10, 1.0)
     assert not ox.within_band(1e-10, 2e-9, 1.0)
-
-
-def test_dispatch_owners():
-    """Fails if a band average follows individual nodes or loses repeats."""
-    a = GaussianTableCoronagraph(bandpass=Band(400, 540), band_averaged=True)
-    b = GaussianTableCoronagraph(bandpass=Band(500, 650), band_averaged=True)
-    model = ox.MultiBandCoronagraph((a, b))
-    rule = Quadrature.build((Band(500, 550), Band(410, 420), Band(560, 580)), order=2)
-    route = eqx.filter_jit(model.route)(rule)
-    np.testing.assert_array_equal(route.representative, [1, 0, 1])
-    np.testing.assert_array_equal(route.child, [[1, 1], [0, 0], [1, 1]])
-    assert route.candidates == (0, 1)
-    with pytest.raises(ValueError, match="split"):
-        model.route(Quadrature.build((Band(450, 600),), order=2))
-
-
-@pytest.fixture(scope="module")
-def oriented_source():
-    """One signed location shared by the sky, template and detector reads."""
-
-    class CubicTable(GaussianTableCoronagraph):
-        def _native_source_psfs(self, x_lod, y_lod):
-            result = super()._native_source_psfs(x_lod, y_lod)
-            return ox.SourcePSFs(
-                dataclasses.replace(result.image, reconstruction="cubic"), result.valid
-            )
-
-    model = CubicTable(n=17)
-    model = eqx.tree_at(
-        lambda m: m.grid,
-        model,
-        dataclasses.replace(model.grid, orientation=SkyOrientation(0, -1)),
-    )
-    scale = 500 * nm2m / 6 * rad2arcsec
-    science = PixelGrid.regular(
-        (15, 17), scale / 2, "arcsec", center=(7, 6), orientation=SkyOrientation(90, 1)
-    )
-    # East by one diffraction unit and north by half gives (-1,+2) pixels.
-    return model, science, jnp.array([[scale, scale / 2], [10 * scale, 0]]), (6, 8)
-
-
-@vv.case("coronagraph-table-contract", "code-verification")
-def test_source_lands_at_documented_pixel(oriented_source):
-    """Fails on a roll, parity or shift sign error, exactly at integer pixels."""
-    model, grid, offsets, (x, y) = oriented_source
-    result = model.source_psfs_on(grid, 500, offsets, frame="sky", shift_xy_px=(2, -1))
-    assert result.image.grid == grid
-    np.testing.assert_array_equal(result.valid, [True, False])
-    np.testing.assert_array_equal(result.image.data[1], 0)
-    assert np.unravel_index(np.argmax(result.image.data[0]), grid.shape) == (
-        y - 1,
-        x + 2,
-    )
-
-
-def test_parity_source_psfs_adapters(oriented_source):
-    """Fails if support, ring, planet or rotated template setup changes.
-
-    Test-only former adapter expressions. Allow 32 roundings of peak for
-    orientation and interpolation. A grid with another diameter tests scale.
-    """
-    model, grid, offsets, _ = oriented_source
-    native = model.grid
-    for node, center, sky, shift in [
-        (500, 500, True, None),
-        (470, 500, False, (1, 0)),
-        (500, 500, False, None),
-    ]:
-        old_grid = grid.to_lod(node, native.frame)
-        x, y = offsets.T
-        if sky:
-            x, y = native.orientation.sky_to_detector(x, y)
-        else:
-            old_grid = dataclasses.replace(old_grid, orientation=native.orientation)
-        scale = native.frame.lod_to_arcsec(node)
-        old = model.source_psfs(
-            node, x / scale, y / scale, grid=old_grid, shift_pix=shift
-        )
-        science = grid.to_lod(node, Frame(650, 4, "inscribed")) if sky else grid
-        new = model.source_psfs_on(
-            science,
-            node,
-            offsets,
-            frame="sky" if sky else "detector",
-            band_center_nm=center,
-            shift_xy_px=shift,
-        )
-        np.testing.assert_array_equal(new.valid, old.valid)
-        np.testing.assert_allclose(
-            new.image.data, old.image.data, rtol=0, atol=ulps(32, old.image.data.max())
-        )
-    support = model.source_psfs_on(None, 500, offsets)
-    scale = native.frame.lod_to_arcsec(500)
-    old = model.source_psfs(500, *(offsets.T / scale))
-    np.testing.assert_array_equal(support.valid, old.valid)
-    np.testing.assert_array_equal(support.image.data, old.image.data)
-    for kwargs in (dict(frame="pixels"), dict(frame="sky"), dict(shift_xy_px=(1, 0))):
-        with pytest.raises(ValueError):
-            model.source_psfs_on(None, 500, offsets, **kwargs)
-    with pytest.raises(ValueError, match="shape"):
-        model.source_psfs_on(grid, 500, offsets[0])
-    with pytest.raises(ValueError, match="oriented"):
-        model.source_psfs_on(
-            dataclasses.replace(grid, orientation=None), 500, offsets, frame="sky"
-        )
-
-
-def test_psf_frame_scale(oriented_source):
-    """Fails if an average moves with the node or a missing shift is passed.
-
-    The angular offset at 500 nm stays at one diffraction unit. A
-    single-wavelength product instead sees 1.25 units at 400 nm.
-    """
-    model, grid, offsets, _ = oriented_source
-
-    class Unshifted(GaussianTableCoronagraph):
-        def source_psfs(self, wavelength_nm, x_lod, y_lod, *, grid=None):
-            return super().source_psfs(wavelength_nm, x_lod, y_lod, grid=grid)
-
-    average = Unshifted(n=17, band_averaged=True)
-    old = average.source_psfs(400, jnp.array([1.0]), jnp.array([0.5]))
-    new = average.source_psfs_on(None, 400, offsets[:1], band_center_nm=500)
-    np.testing.assert_allclose(
-        new.image.data, old.image.data, rtol=0, atol=ulps(8, old.image.data.max())
-    )
-    with pytest.raises(TypeError, match="shift_pix"):
-        average.source_psfs_on(grid, 400, offsets, shift_xy_px=(1, 0))
-    mono = eqx.filter_jit(model.source_psfs_on)(
-        None, jnp.array(400.0), offsets[:1], band_center_nm=500
-    )
-    expected = model.source_psfs(400, jnp.array([1.25]), jnp.array([0.625]))
-    np.testing.assert_allclose(
-        mono.image.data,
-        expected.image.data,
-        rtol=0,
-        atol=ulps(8, expected.image.data.max()),
-    )

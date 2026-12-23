@@ -1,6 +1,6 @@
 """Relative field error bounds for first-order command models."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from math import sqrt
 from typing import Literal, final
 
@@ -224,21 +224,6 @@ class LinearRemainder(eqx.Module):
         return jnp.where(finite, word, jnp.int32(NONFINITE))
 
     @staticmethod
-    def intensity_error_bound(region_norm: ArrayLike, delta: ArrayLike) -> Array:
-        """Bound summed intensity error from a relative field-error bound.
-
-        Args:
-            region_norm: Linear field norm in the region divided by the
-                fixed input field norm.
-            delta: Relative bound on the field error in the region.
-
-        Returns:
-            The intensity-error bound as a fraction of incident flux.
-        """
-        delta = jnp.asarray(delta)
-        return delta * (2 * jnp.asarray(region_norm) + delta)
-
-    @staticmethod
     def pointwise_bound(
         path_gain: ArrayLike,
         field: ArrayLike,
@@ -294,61 +279,6 @@ class LinearRemainder(eqx.Module):
         relative = l2_norm(normalized_field * pointwise, axis=grid_axes)
         relative = relative / jnp.linalg.norm(normalized_field)
         return jnp.where(path_gain == 0, 0, gain * relative)
-
-    @classmethod
-    def from_basis(
-        cls,
-        *,
-        command_law: Literal["affine", "exponential"],
-        bounded: bool,
-        pure_phase: bool,
-        path_gain: ArrayLike,
-        field: ArrayLike,
-        basis: ArrayLike,
-        scale: ArrayLike,
-        factor: ArrayLike = 1.0,
-        wavelength_domain_nm: ArrayLike | Sequence[float],
-        center: ArrayLike = 0,
-        exact: bool | None = None,
-    ) -> "LinearRemainder":
-        """Compute a field-error bound from a command basis.
-
-        Args:
-            command_law: Static field dependence on the command.
-            bounded: Whether the field path has a declared norm bound.
-            pure_phase: Whether the perturbation is purely imaginary.
-            path_gain: Product of the subsequent field operator-norm bounds.
-            field: Reference input field on the grid.
-            basis: Command basis with shape ``(m, *grid)``.
-            scale: Physical command scale for each of the m modes.
-            factor: Real or complex multiplier broadcastable over the field grid.
-            wavelength_domain_nm: Lower and upper wavelengths in nm.
-            center: Integer digest words identifying the expansion center.
-            exact: Explicit affine proof, inferred for bounded affine bases if omitted.
-
-        Returns:
-            A record with the maximum scaled row norm and empty diagnostics.
-        """
-        field = jnp.asarray(field)
-        factored_basis = jnp.asarray(factor) * jnp.asarray(basis)
-        dtype = jnp.result_type(field.real, factored_basis.real, 1.0)
-        scale = jnp.asarray(scale, dtype=dtype)
-        row_gain = peak_row_norm(factored_basis, jnp.ones_like(scale), scale, field)
-        return cls(
-            command_law=command_law,
-            is_exact=(bounded and command_law == "affine") if exact is None else exact,
-            bounded=bounded,
-            pure_phase=pure_phase,
-            path_gain=jnp.asarray(path_gain, dtype=dtype),
-            row_gain=row_gain,
-            scale=scale,
-            wavelength_domain_nm=jnp.asarray(wavelength_domain_nm, dtype=dtype),
-            center=center,
-            probe_radii=jnp.empty((0, 0), dtype=dtype),
-            probe_errors=jnp.empty((0, 0), dtype=dtype),
-            suggested_radius=jnp.zeros((), dtype=dtype),
-            exceedance_upper=jnp.ones((), dtype=dtype),
-        )
 
     def probe(
         self,
