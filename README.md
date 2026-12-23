@@ -104,24 +104,10 @@ its declared reconstruction over each pixel, on axis-aligned grids only. Consume
 unsupported aperture through `Rates.supported` rather than a number. NaN is
 reserved for terminal statistics such as `snr` and `exposure_time`.
 
-A speckle field is a product too, and its grid usually covers less of the
-detector than the static coronagraph products. `Rates.supported` is the strict
-flag: True where every product the render reads covers the pixel, the speckle
-field included. `Rates.static_supported` is the same flag without the speckle
-field, so `static_supported & ~supported` marks the pixels that lack only the
-drift model; None means the record does not distinguish the two, and a reader
-falls back to `supported`. Terminal statistics read `supported` alone. A
-renderer may offer, on request, to keep the static light where only the field
-is missing; such a record carries both flags beside its values, and the excess
-it holds there is the field's stored samples, zero-filled, under the field's
-own reconstruction. For reconstructions of finite reach (nearest, linear and
-cubic) that excess is exactly zero beyond the field's footprint grown by the
-margin `coverage` uses; `cubic_spline` and `band_limited` fields carry no such
-bound. A field whose array is wider than its data (values on a list of pixels,
-zero elsewhere) says so through `data_mask()`, and
-`coverage(..., valid=mask, reconstruction=..., measure=...)` then refuses every
-pixel whose read reaches a cell without data. A mask is accepted only for
-reconstructions of finite reach.
+Where a product holds values on a list of pixels and nothing elsewhere, as a
+delivered dark hole does, `coverage(..., valid=mask, reconstruction=...,
+measure=...)` refuses every pixel whose read reaches a cell without data. A mask is
+accepted only for reconstructions of finite reach.
 
 The coronagraph slot is the image capability only: a frame, a bandpass and the
 image methods above. Summary curves are a separate characterization record,
@@ -136,46 +122,39 @@ rest as unsupported, never as a measurement. `HalfMaximum` and `Circular` are th
 built for; import them from `optixstuff`.
 `MultiBandCoronagraph` selects the first declared bandpass covering the wavelength.
 Coronagraph timestamps use `time_d`, days from the scene epoch; exposure
-durations remain seconds. A speckle field runs on its own clock: its methods
-take `elapsed_s`, seconds since its clock origin, and `field.elapsed_s(time_d)`
-converts scene days.
+durations remain seconds.
 
-### Linear speckle fields
+### Starlight that answers a wavefront
 
-Subclass `LinearSpeckleField` and implement `coefficients(*, elapsed_s)`.
-Build its `FocalResponse` on a native `lod` grid with amplitude densities
-`e_nom[L, Y, X]`, sensitivities `G[L, M, Y, X]`, and one `input_energy` and
-`wavelengths_nm` entry per plane. Keep the plane axis for one wavelength.
+A `FocalResponse` holds the star's field behind a path and its change for each
+mode of the wavefront, on a native `lod` grid: amplitude densities `e_nom[L, Y, X]`,
+sensitivities `G[L, M, Y, X]`, one `input_energy` and `wavelengths_nm` entry per
+plane, and the `names` of the modes. Keep the plane axis for one wavelength.
 For `wavelength_law="opd"`, sensitivity scales by the ratio of the reference
 wavelength to the query wavelength. Use `"amplitude"` for constant
-sensitivity and `None` for a table.
+sensitivity and `None` for a table. `physicaloptix.linearize` makes one.
 
 `response.increment(eps)` predicts the change in amplitude density.
 `response.field(eps)` returns the total field and a status per plane.
-Both take real floating commands. The excess stellar flux fraction uses
-`[2 Re(conj(e_nom) G eps) + |G eps|^2] / input_energy` with amplitudes
-converted to per-pixel units.
+Both take real floating commands. The word is zero only where the `remainder`
+record of the response bounds the linear law within its `tolerance` at that
+wavelength; a response with no record reports `NO_LINEAR_BOUND`, a displacement
+past the bound reports `OUT_OF_LINEAR_RANGE`, and a nonfinite input or pixel
+reports `NONFINITE`.
 
-`realize(wavelength_nm=..., elapsed_s=...)` returns a `SpeckleRealization`: an
-`Image` on the field's own grid, with `Measure.integral()`,
-`stellar_flux_fraction` and `band_limited` metadata (zero past its grid), and
-an int32 status word per wavelength and time. The word is zero only where the
-response's `remainder` record bounds the linear law within its `tolerance` at
-that wavelength; a response with no record reports `NO_LINEAR_BOUND`, a
-displacement past the bound reports `OUT_OF_LINEAR_RANGE`, and a nonfinite
-input or pixel reports `NONFINITE`. Merge it into the status of
-whatever is built from the image. Wavelength arrays, including quadrature nodes `(W, Q)`, become leading
-axes. Each native lambda/D coordinate uses the node wavelength: convert with
-`image.grid.to_arcsec(node_nm)` before resampling that node onto a detector.
+A camera takes the star of such a response as an optic, and what the wavefront did
+as a history on its telescope:
 
-`broadened(quadrature=..., elapsed_s=...)` averages realized nodes at fixed native
-lambda/D coordinates, normalizing the nm weights to sum to one per band.
-Detector-band images instead require resampling and spectral weighting at each
-node before integration. `realize_average(..., exposure_s=..., start_elapsed_s=...)`
-retains its midpoint time-average meaning. Enable JAX x64 for deep contrast.
-With a nonzero `epoch_d`, `elapsed_s(time_d)` refuses a time that is not
-binary64. Nonlinear replay models
-continue to implement `AbstractSpeckleField` directly.
+```python notest
+from optixstuff.delivered_star import star_of
+from optixstuff.history import WavefrontHistory
+
+star = star_of(response, rest, reach_nm=0.1)  # rest: the optic for all other light
+history = WavefrontHistory(response.names, times_s, modes_nm, held="linear")
+```
+
+`star_from_series` makes the two from fields or images at some times, and
+`DeliveredStar` takes a field that somebody else worked out.
 
 ### Detector chain
 

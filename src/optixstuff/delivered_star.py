@@ -11,7 +11,8 @@ planets, dust and sky. ``DeliveredStar`` is the two together as one optic::
     print(star.compare())        # is it the right way up, and in the right unit?
 
 What the wavefront did is another fact, a ``WavefrontHistory``. For a series of fields
-or images without any modes, :func:`star_from_series` makes both.
+or images without any modes, :func:`star_from_series` makes both. For a path that was
+linearized here, :func:`star_of` makes the star.
 """
 
 import math
@@ -39,6 +40,7 @@ from hwoutils.status import (
 )
 from jaxtyping import Array, ArrayLike
 
+from optixstuff.focal_response import FocalResponse
 from optixstuff.grids import Image as NativeImage
 from optixstuff.grids import Measure, PixelGrid, can_reconstruct, coverage, resample
 from optixstuff.history import WavefrontHistory
@@ -46,7 +48,7 @@ from optixstuff.light import BandRule, Image, Lattice, Pose, Wavefront
 from optixstuff.optics import AbstractOptics, Support
 from optixstuff.spectral import Band, within_band
 
-__all__ = ["DeliveredStar", "StarComparison", "star_from_series"]
+__all__ = ["DeliveredStar", "StarComparison", "star_from_series", "star_of"]
 
 _SAME_ANGLE = 1e-3  # tol: physical, lambda/D between places or sizes that are one
 _SAME_SIZE = 0.01  # tol: physical, one diameter written with two or three digits
@@ -617,6 +619,62 @@ def _liken(mine, its) -> tuple[float, float]:
     # The root keeps the brightest pixels from being all that counts.
     likeness = np.corrcoef(np.sqrt(mine), np.sqrt(its))[0, 1]
     return likeness, mine.sum() / its.sum()
+
+
+def star_of(
+    response: FocalResponse,
+    rest: AbstractOptics,
+    reach_nm: ArrayLike,
+    *,
+    band: Band | None = None,
+) -> DeliveredStar:
+    """Make the star of a camera from a linearized path.
+
+    The response is one coherent field, so the star is a point on the axis. Its modes
+    keep their names, and a history or a drift with these names moves it::
+
+        response = linearize(path, field, basis, wavelength_nm=550.0).response
+        star = star_of(response, rest, reach_nm=0.1)
+
+    Its light is all that arrives, the leak of the still optics included, as a share of
+    the light that entered the path.
+
+    A response with a law for its wavelengths follows that law exactly over ``band``.
+    One with planes at some wavelengths lies between them as :class:`DeliveredStar`
+    says.
+
+    Args:
+        response: The field behind the path and its change for each mode.
+        rest: The optic for all light but the star's.
+        reach_nm: How far the line holds, one number for each mode or for all, in the
+            unit of the modes. The ``remainder`` of the response is not read.
+        band: Wavelengths to use it for. None is for those of the response, which for
+            one with a law is the one that it was made at.
+    """
+    grid, knots = response.grid, response.wavelengths_nm
+    field = response.e_nom.reshape((-1, *grid.shape))
+    slopes = response.G.reshape((len(field), -1, *grid.shape))
+    energy = jnp.broadcast_to(response.input_energy, (len(field),))
+    if response.wavelength_law is not None and band is not None:
+        # The star reads a line between two planes, times 1/nm. With the two ends of
+        # the band this is a field that stays, and one that falls as 1/nm.
+        ends = jnp.asarray(sorted({band.low_nm, band.high_nm}))
+        falls = knots / ends if response.wavelength_law == "opd" else ends / ends
+        knots, field = ends, jnp.repeat(field, ends.size, 0)
+        slopes = falls[:, None, None, None] * slopes
+        energy = jnp.repeat(energy, ends.size)
+    root = jnp.sqrt(energy)[:, None, None]
+    return DeliveredStar(
+        rest,
+        grid=grid,
+        wavelengths_nm=knots,
+        names=response.names,
+        field=(field / root)[:, None],
+        response=jnp.moveaxis(slopes / root[:, None], 1, 0)[:, :, None],
+        reach_nm=reach_nm,
+        diameter_arcsec=0.0,
+        band=band,
+    )
 
 
 def star_from_series(

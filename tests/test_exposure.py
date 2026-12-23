@@ -5,7 +5,6 @@ gates, never a call to the helper under test. Times are multiples of 2**-20 d
 where a test needs exact binary64 sums.
 """
 
-import dataclasses
 from types import SimpleNamespace
 
 import equinox as eqx
@@ -16,7 +15,6 @@ import pytest
 from conftest import (
     GaussianTableCoronagraph,
     make_instrument,
-    make_linear_speckle,
     table_coronagraph,
 )
 from hwoutils.epoch import Epoch
@@ -964,37 +962,6 @@ def test_sampling_nodes_are_live_leaves():
     )
     assert np.all(np.asarray(grad.nodes_nm)[~np.asarray(rule.active)] == 0.0)
     assert len(jax.tree.leaves(sampling)) == 2
-
-
-def test_hardware_clock_reads_the_event_on_the_field_epoch():
-    """Fails if a field reads a scene day, or two events for one instant disagree.
-
-    Closed form on exactly representable days: events for one instant stated on
-    the field epoch and on an epoch ten days later give equal elapsed seconds
-    in binary64. The scene
-    translation is a different number. A field built without an epoch, or with
-    a non-epoch, raises ``TypeError``.
-    """
-    field_epoch = Epoch(2460000.5, 0.0)
-    later = Epoch(2460000.5, 10.0)
-    scene_epoch = Epoch(2460000.5, 3.0)
-    field = make_linear_speckle(epoch_d=0.125, epoch=field_epoch)
-    time_d = 1.0 + K
-    on_field = event(time_d, epoch=field_epoch)
-    on_later = event(time_d - 10.0, epoch=later)
-    first = field.elapsed_s(on_field.on_epoch(field.epoch).time_d)
-    second = field.elapsed_s(on_later.on_epoch(field.epoch).time_d)
-    np.testing.assert_array_equal(first, second)
-    np.testing.assert_array_equal(first, (time_d - 0.125) * 86400.0)
-    scene_days = on_field.on_epoch(scene_epoch).time_d
-    assert field.elapsed_s(scene_days) != first
-    fields = {f.name: getattr(field, f.name) for f in dataclasses.fields(field)}
-    fields.pop("epoch")
-    with pytest.raises(TypeError):
-        type(field)(**fields)
-    with pytest.raises(TypeError, match="Epoch"):
-        type(field)(**fields, epoch=2460000.5)
-    assert not any(leaf is field.epoch for leaf in jax.tree.leaves(field))
 
 
 def test_a_view_with_no_coronagraph_against_a_declared_one_raises_in_check_event():

@@ -512,7 +512,6 @@ def test_t12_the_view_owns_nothing():
             ("detector", view.detector),
             ("coronagraph", None),
             ("disperser", None),
-            ("speckle", None),
             ("warm_emission", None),
             ("flux_scale", view.flux_scale),
             ("pupil", view.pupil),
@@ -533,39 +532,6 @@ def test_t12_the_view_owns_nothing():
     assert all(x is y for x, y in zip(kept, shared_leaves, strict=True))
     changed = jax.tree.leaves(replaced.select("a").detector)
     assert not all(x is y for x, y in zip(changed, shared_leaves, strict=True))
-
-
-@vv.case("observatory", "code-verification")
-def test_t13_speckle_route_keeps_the_released_sign(linear_speckle):
-    """Fails if the view returns another field or flips the speckle sign.
-
-    Truth: the intensity change |E + dE|^2 - |E|^2 for the released field
-    (computed here from its arrays), basis floating-point with 32 operations at
-    the nominal scale, as in the released law test.
-    """
-    field = linear_speckle
-    view = ox.Observatory(
-        ox.Telescope(_pupil()), (_config("a", speckle=field),)
-    ).select("a")
-    assert view.speckle is field
-    time = 0.17
-    eps = np.array([0.03, -0.02]) + np.array([0.05, 0.04]) * np.sin(
-        time * np.array([2.0, 3.0])
-    )
-    nominal, g = np.asarray(field.response.e_nom[0]), np.asarray(field.response.G[0])
-    expected = (
-        (np.abs(nominal + np.einsum("m,myx->yx", eps, g)) ** 2 - np.abs(nominal) ** 2)
-        * field.grid.pixel_area
-        / 7.3
-    )
-    np.testing.assert_allclose(
-        view.speckle.realize(wavelength_nm=500.0, elapsed_s=time).image.data,
-        expected,
-        rtol=0,
-        atol=float(
-            ulps(32, np.max(np.abs(nominal) ** 2) * field.grid.pixel_area / 7.3)
-        ),
-    )
 
 
 def test_t14_empty_train_dtype_follows_the_wavelength():
@@ -869,7 +835,6 @@ def _listed_by_hand(view):
         view.owner_path("pupil"),
         "telescope.attenuating_elements",
         f"{view.owner_path()}.attenuating_elements",
-        view.owner_path("speckle"),
         view.owner_path("warm_emission"),
         view.owner_path("flux_scale"),
     }
@@ -879,7 +844,7 @@ def test_image_reads_equal_the_hand_listed_paths_of_an_imaging_view():
     """Fails if a part of the telescope or the configuration drops out of the reads.
 
     Exact set equality with the paths the consumers listed by hand: the detector,
-    pupil, both element trains, speckle, warm emission and flux scale. The
+    pupil, both element trains, warm emission and flux scale. The
     coronagraph and an absent disperser are not listed, and every path resolves.
     """
     observatory = _two_filters()

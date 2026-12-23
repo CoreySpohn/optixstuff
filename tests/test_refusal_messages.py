@@ -138,9 +138,8 @@ def test_n_frames_refusal_message():
 
 
 @pytest.mark.parametrize("bad", [0.0, -1.0, np.nan, np.inf])
-def test_input_energy_refusal_message(linear_speckle, bad):
+def test_input_energy_refusal_message(small_response, bad):
     """Fails if the input-energy refusal changes wording."""
-    response = linear_speckle.response
     with pytest.raises(ValueError) as err:
-        replace(response, input_energy=jnp.asarray(bad))
+        replace(small_response, input_energy=jnp.asarray(bad))
     assert str(err.value) == "input_energy must be finite and in (0.0, inf)"

@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from conftest import make_instrument, make_linear_speckle, synthetic_coronagraph
+from conftest import make_instrument, make_small_response, synthetic_coronagraph
 from hwoutils.epoch import Epoch
 from hwoutils.leaves import canonical
 from hwoutils.numerics import roundoff
@@ -489,9 +489,7 @@ def _optics_case(entry):
     telescope = ox.Telescope(
         model.pupil, attenuating_elements=(ox.ConstantThroughput(0.75), element)
     )
-    speckle = make_linear_speckle()
-    elapsed = jnp.array(0.5)
-    quadrature = ox.Quadrature.build((ox.Band(550.0, 800.0),), order=3)
+    response = make_small_response()
     return {
         "dispersion": (ox.LensletDisperser.dispersion_px, (lenslet, wavelength), 16),
         "disperser_throughput": (
@@ -554,28 +552,11 @@ def _optics_case(entry):
             (warm, jnp.array([7000.0, 9000.0])),
             32,
         ),
-        "focal_per_pixel": (ox.FocalResponse.per_pixel, (speckle.response,), 4),
-        "elapsed": (ox.AbstractSpeckleField.elapsed_s, (speckle, elapsed), 1),
-        "elapsed_scalar": (lambda f: f.elapsed_s(0.5), (speckle,), 1),
-        "speckle_average_scalars": (
-            lambda f: f.realize_average(wavelength_nm=600.0, exposure_s=2.0).image.data,
-            (speckle,),
-            64,
-        ),
-        "speckle": (
-            lambda f, w, t: f.realize(wavelength_nm=w, elapsed_s=t).image.data,
-            (speckle, wavelength, elapsed),
-            48,
-        ),
-        "speckle_average": (
-            lambda f, w, t: f.realize_average(wavelength_nm=w, exposure_s=t).image.data,
-            (speckle, wavelength, elapsed),
-            64,
-        ),
-        "speckle_broadened": (
-            lambda f, q, t: f.broadened(quadrature=q, elapsed_s=t).image.data,
-            (speckle, quadrature, elapsed),
-            64,
+        "focal_per_pixel": (ox.FocalResponse.per_pixel, (response,), 4),
+        "focal_field": (
+            lambda r, eps: r.field(eps)[0],
+            (response, jnp.array([0.375, -0.25])),
+            12,
         ),
     }[entry]
 
@@ -713,12 +694,7 @@ def _optics_case(entry):
                 "thermal_warm",
                 "photon_radiance",
                 "focal_per_pixel",
-                "elapsed",
-                "elapsed_scalar",
-                "speckle_average_scalars",
-                "speckle",
-                "speckle_average",
-                "speckle_broadened",
+                "focal_field",
             )
         ),
     ],
@@ -772,9 +748,8 @@ def test_forward_precision_closed(group, entry, monkeypatch):
     (the refined peak moves by the float32 rounding of the image, and subpixel
     coordinates near 150 carry about 2e-5 of absolute roundoff), and the
     support is identical.
-    Planck allows 32 for exponent sensitivity with x near six. Speckle
-    intensities allow 48 for the complex two-mode dot and cross terms,
-    or 64 with eight time samples or a three-node spectral mean.
+    Planck allows 32 for exponent sensitivity with x near six. A focal field
+    allows 12 for its complex two-mode dot, one scale and one sum.
     """
     if group == "spectral":
         fn, args, n_ops = _spectral_cases()[entry]
@@ -947,51 +922,6 @@ def test_close_host_knots(compile_forward, entry):
         actual[1], expected[1], rtol=0, atol=ulps(6, expected[1])
     )
     assert_precision_closed(fn, *args)
-
-
-@pytest.mark.parametrize("compile_forward", [False, True], ids=["eager", "jit"])
-def test_speckle_midpoints_include_field_precision(compile_forward):
-    """Binary64 midpoint times survive a narrow wavelength or narrow field."""
-    field = make_linear_speckle()
-    start, duration = 2**24 + 0.125, 0.5
-    wave = jnp.float32(600)
-
-    def average(f, w, t):
-        return f.realize_average(
-            wavelength_nm=w, exposure_s=duration, start_elapsed_s=t
-        ).image.data
-
-    run = eqx.filter_jit(average) if compile_forward else average
-    expected = (
-        sum(
-            field.realize(
-                wavelength_nm=wave, elapsed_s=start + (i + 0.5) / 16
-            ).image.data
-            for i in range(8)
-        )
-        / 8
-    )
-    # The same eight dyadic midpoints and a short sum.
-    np.testing.assert_allclose(
-        run(field, wave, start), expected, rtol=0, atol=ulps(8, expected.max())
-    )
-    narrow = canonical(field, precision="float32")
-    explicit = jnp.asarray(start, dtype=np.float64)
-    expected = (
-        sum(
-            narrow.realize(
-                wavelength_nm=wave, elapsed_s=explicit + (i + 0.5) / 16
-            ).image.data
-            for i in range(8)
-        )
-        / 8
-    )
-    np.testing.assert_allclose(
-        run(narrow, wave, explicit),
-        expected,
-        rtol=0,
-        atol=ulps(8, jnp.max(jnp.abs(expected))),
-    )
 
 
 @pytest.mark.parametrize("compile_forward", [False, True], ids=["eager", "jit"])

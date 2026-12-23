@@ -5,7 +5,7 @@ import dataclasses
 import equinox as eqx
 import jax.numpy as jnp
 import pytest
-from conftest import make_linear_speckle
+from conftest import make_small_response
 from jaxtyping import Array
 from test_linear_remainder import _record
 
@@ -24,7 +24,6 @@ EXTENSIBLE = (
     ox.FocalResponse,
     GridArray,
     ox.Image,
-    ox.LinearSpeckleField,
 )
 # Positional defaults kept because other libraries pass them positionally.
 EXEMPT = {
@@ -127,7 +126,7 @@ def test_record_subclass_check():
     check_record_subclass(
         _AffineRemainder(**nan_errors, linear_path=True), ox.LinearRemainder
     )
-    response = make_linear_speckle().response
+    response = make_small_response()
     response_fields = {
         f.name: getattr(response, f.name) for f in dataclasses.fields(response)
     } | {

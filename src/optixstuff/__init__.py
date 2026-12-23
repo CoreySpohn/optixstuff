@@ -60,6 +60,7 @@ from optixstuff.exposure import (
     RampPlan,
     frames_for_time,
 )
+from optixstuff.focal_response import FocalResponse
 from optixstuff.grids import (
     PLANE_QUANTITIES,
     GridRelation,
@@ -134,13 +135,6 @@ from optixstuff.sampling import (
     quadrature_facts,
     require_tiling,
 )
-from optixstuff.speckle import (
-    AbstractSpeckleField,
-    FocalResponse,
-    LinearSpeckleField,
-    SpeckleRealization,
-    spectral_axis_names,
-)
 from optixstuff.spectral import (
     Band,
     ProductKey,
@@ -192,7 +186,6 @@ __all__ = [  # noqa: RUF022
     "AbstractOpticalElement",
     "AbstractPupil",
     "AbstractSceneCoronagraph",
-    "AbstractSpeckleField",
     "AbstractInformation",
     "AbstractStampedOpdSurface",
     "AbstractSurface",
@@ -227,7 +220,6 @@ __all__ = [  # noqa: RUF022
     "LensletDisperser",
     "LINEAR_BITS",
     "LinearRemainder",
-    "LinearSpeckleField",
     "Measure",
     "MultiBandCoronagraph",
     "NONFINITE",
@@ -267,8 +259,6 @@ __all__ = [  # noqa: RUF022
     "SelectedInstrument",
     "SimplePupil",
     "SourcePSFs",
-    "SpeckleRealization",
-    "spectral_axis_names",
     "SpectralResponse",
     "SpectralRow",
     "SpectralSampling",

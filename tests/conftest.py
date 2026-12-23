@@ -10,7 +10,6 @@ import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.epoch import Epoch
 from hypothesis import settings
 
 import optixstuff as ox
@@ -262,53 +261,25 @@ def throughput_element():
     return ox.ConstantThroughput(throughput=0.8, name="test_filter")
 
 
-class SinusoidalSpeckle(ox.LinearSpeckleField):
-    """Two-mode deterministic trajectory; coefficient unit is nm of OPD."""
-
-    offset_nm: object
-    amplitude_nm: object
-    angular_frequency_per_s: object
-
-    def coefficients(self, *, elapsed_s):
-        import jax.numpy as jnp
-
-        dtype = jnp.result_type(
-            elapsed_s, self.offset_nm, self.amplitude_nm, self.angular_frequency_per_s
-        )
-        t = jnp.asarray(elapsed_s, dtype=dtype)
-        return self.offset_nm + self.amplitude_nm * jnp.sin(
-            t[..., None] * self.angular_frequency_per_s
-        )
-
-
-def make_linear_speckle(epoch_d=0.0, epoch=None):
-    """Small asymmetric complex field in the active precision."""
-    import jax.numpy as jnp
-
+def make_small_response():
+    """Two modes in nm of the path on a small asymmetric complex field."""
     pupil = ox.SimplePupil(circumscribed_diameter_m=6.0, collecting_area_m2=28.0)
     grid = PixelGrid.regular((3, 4), 0.37, "lod", frame=pupil.frame(500.0))
     y, x = np.indices(grid.shape)
-    return SinusoidalSpeckle(
-        ox.FocalResponse(
-            ((1 + 0.1 * x) + 1j * (0.4 - 0.2 * y))[None],
-            np.stack([(0.3 + 0.2j) * (x + 1), (-0.2 + 0.4j) * (y + 1)])[None],
-            grid,
-            [7.3],
-            wavelengths_nm=[500.0],
-            wavelength_law="opd",
-        ),
-        offset_nm=jnp.array([0.03, -0.02]),
-        amplitude_nm=jnp.array([0.05, 0.04]),
-        angular_frequency_per_s=jnp.array([2.0, 3.0]),
-        epoch=Epoch() if epoch is None else epoch,
-        epoch_d=epoch_d,
+    return ox.FocalResponse(
+        ((1 + 0.1 * x) + 1j * (0.4 - 0.2 * y))[None],
+        np.stack([(0.3 + 0.2j) * (x + 1), (-0.2 + 0.4j) * (y + 1)])[None],
+        grid,
+        [7.3],
+        wavelengths_nm=[500.0],
+        wavelength_law="opd",
     )
 
 
 @pytest.fixture
-def linear_speckle():
-    """Small asymmetric complex field in the active precision."""
-    return make_linear_speckle()
+def small_response():
+    """Two modes in nm of the path on a small asymmetric complex field."""
+    return make_small_response()
 
 
 @pytest.fixture

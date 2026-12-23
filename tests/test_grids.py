@@ -2,14 +2,12 @@
 
 from dataclasses import FrozenInstanceError, replace
 
-import equinox as eqx
 import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.constants import arcsec2rad
-from hwoutils.epoch import Epoch
 from hwoutils.numerics import eps
 from hwoutils.precision import complex_of
 from hwoutils.testing import precision_pair, ulps
@@ -1322,9 +1320,8 @@ def test_coverage_data_mask_contract():
     every pixel whose grown footprint reaches it, and no other; a JAX mask
     under ``jit`` gives the host answer; ``cubic_spline`` and ``band_limited``
     with a mask, a mask without ``reconstruction``, and a mask of the wrong
-    shape raise. A bare speckle field holds data in every cell.
+    shape raise.
     """
-    from optixstuff import AbstractSpeckleField, SpeckleRealization
     from optixstuff.grids import coverage
 
     n = 24
@@ -1370,22 +1367,6 @@ def test_coverage_data_mask_contract():
         coverage(grid, detector, valid=every)
     with pytest.raises(ValueError, match="shape"):
         coverage(grid, detector, valid=every[:-1], **keywords)
-
-    native = grid
-
-    class Bare(AbstractSpeckleField):
-        grid: PixelGrid = native
-        epoch: Epoch = eqx.field(static=True, default=Epoch())
-        epoch_d: float = eqx.field(static=True, default=0.0)
-
-        def spectral_breaks_nm(self):
-            return np.empty(0)
-
-        def realize(self, *, wavelength_nm, elapsed_s=0.0):
-            image = Image(jnp.zeros((n, n)), native, (), Measure.integral(), "x")
-            return SpeckleRealization(image, 0)
-
-    assert Bare().data_mask() is None
 
 
 def test_padded_refinement_keeps_every_native_footprint_on_a_sheared_crop():
