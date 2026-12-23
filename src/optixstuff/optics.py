@@ -233,11 +233,13 @@ class AbstractOptics(eqx.Module):
         """Return the same optic with its focal mask taken out, stops left in.
 
         An optic may leave this out, and then refuses. It says what a contrast is
-        counted from: the peak of the star's image through this optic.
+        counted from, the peak of the star's image through this optic, and what the
+        stops pass of light that no mask sees, from warm parts behind them.
         """
         raise NotImplementedError(
-            f"{type(self).__name__} cannot take its mask out, which the light of "
-            "errors that nobody names is counted from"
+            f"{type(self).__name__} cannot take its mask out, which is needed for the "
+            "light of errors that nobody names and for the glow of warm parts behind "
+            "the stop"
         )
 
     @abstractmethod

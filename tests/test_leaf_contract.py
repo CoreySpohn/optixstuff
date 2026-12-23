@@ -67,6 +67,7 @@ BUILDERS = {
         n_rings=1, segment_point_to_point_m=1.5, segment_gap_m=0.01
     ),
     "warm_emission": lambda: ox.WarmEmission(290.0, 0.5),
+    "warm_surface": lambda: ox.WarmSurface(290.0, 0.5),
     "constant_throughput": lambda: ox.ConstantThroughput(0.8),
     "lenslet_disperser": _lenslet,
     "rates_python_numbers": lambda: ox.Rates(
