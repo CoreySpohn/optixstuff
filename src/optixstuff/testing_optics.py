@@ -17,6 +17,7 @@ from optixstuff.grids import PixelGrid
 from optixstuff.light import (
     BandRule,
     Image,
+    Lattice,
     Pose,
     Wavefront,
     _as_float64,
@@ -30,6 +31,10 @@ __all__ = ["check_optics"]
 _FAINT_WAVE = 1e-6  # tol: algorithm, singular value over the largest
 _STEPS = (1e-4, 1e-3, 3e-3, 1e-2)
 """Steps of the differences, in units over which an image changes by about one."""
+
+
+_LIT_POINTS = 128
+"""Points of a lattice that hold light where ``apply`` is compared with ``columns``."""
 
 
 def _require(condition, message) -> None:
@@ -333,7 +338,8 @@ def _check_refusals(case, diameter, refused_nm) -> None:
         wrong.append(("a pose", dict(pose=Pose([0.0, 0.0]))))
 
     count = case.nodes.size
-    dark = jnp.zeros((count, *case.optics.cells(case.grid).shape))
+    own = case.optics.lattice(case.grid)
+    dark = jnp.zeros((count, *own.grid.shape))
     calls = {
         "columns": (case.offset, None),
         "apply": (dark,),
@@ -344,6 +350,10 @@ def _check_refusals(case, diameter, refused_nm) -> None:
         for name, change in wrong:
             rest = replace(case, **change).rest
             _require_refusal(name, case.optics, method, *light, *rest)
+    coarser = Lattice(own.grid, 0.99 * own.cutoff, own.half, own.values_error)
+    _require_refusal(
+        "a lattice with a lower cutoff", case.optics, "apply", dark, *case.rest, coarser
+    )
     if diameter is None:
         light = case.offset, jnp.asarray(1e-3)
         _require_refusal("a diameter", case.optics, "columns", *light, *case.rest)
@@ -450,8 +460,8 @@ def _check_slopes(case, slope_rtol) -> None:
             wavefront = eqx.tree_at(lambda w: w.mean_nm, wavefront, mean)
         return case.nodes, case.grid, wavefront, pose
 
-    # Light in the one cell nearest to the source.
-    x, y = case.optics.cells(case.grid).coordinates()
+    # Light on the one point of the lattice nearest to the source.
+    x, y = case.optics.lattice(case.grid).grid.coordinates()
     apart = jnp.hypot(x - case.offset[0], y - case.offset[1])
     lit = jnp.where(apart == jnp.min(apart), 1.0, 0.0)
     light = jnp.broadcast_to(lit, (case.nodes.size, *lit.shape))
@@ -505,40 +515,51 @@ def _check_slope(function, start, along, slope_rtol, rtol, method) -> None:
 def _check_light(case, sky_rtol) -> None:
     """``apply`` is linear and the sum of ``columns``, and ``uniform`` applies ones."""
     optics, rest, count = case.optics, case.rest, case.nodes.size
-    cells = optics.cells(case.grid)
+    own = optics.lattice(case.grid)
+    points = own.grid
     rng = np.random.default_rng(0)
-    one, two = jnp.asarray(rng.uniform(0.0, 1.0, (2, count, *cells.shape)))
+    # Light on a few points spread over the lattice, so their columns are soon summed.
+    every = points.shape[0] * points.shape[1]
+    lit = np.sort(rng.choice(every, min(every, _LIT_POINTS), replace=False))
+    one, two = np.zeros((2, count, every))
+    one[:, lit], two[:, lit] = rng.uniform(0.0, 1.0, (2, count, lit.size))
+    one, two = (jnp.asarray(a.reshape(count, *points.shape)) for a in (one, two))
 
     @eqx.filter_jit
-    def sum_columns(optics, light, cells, rest):
-        def image(cell):
-            offset, values = cell
+    def sum_columns(optics, light, offsets, rest):
+        def image(point):
+            offset, values = point
             return optics.columns(offset, None, *rest).weigh("node", values)
 
-        offsets = jnp.stack([jnp.ravel(axis) for axis in cells.coordinates()], axis=-1)
-        parts = jax.lax.map(image, (offsets, light.reshape(count, -1).T))
+        parts = jax.lax.map(image, (offsets, light.T))
         parts = replace(parts, axes=("source",))
         return parts.weigh("source", jnp.ones(len(offsets)))
 
-    total = sum_columns(optics, one, cells, rest)
+    def offsets_of(grid):
+        return jnp.stack([jnp.ravel(axis) for axis in grid.coordinates()], axis=-1)
+
+    total = sum_columns(
+        optics, one.reshape(count, -1)[:, lit], offsets_of(points)[lit], rest
+    )
     first = _image(optics, "apply", one, *rest)
     _require(not np.all(is_unknown(first.status)), "apply knows no sample of the grid")
     _require_same(first, total, case.rtol, "apply is not the sum of columns")
-    # Six cells of half the width, inside those of the optic and away from the middle.
-    half = cells.refined(2)
-    left, down = (n // 3 for n in cells.shape[::-1])
+    # Six points half as far apart, inside those of the optic and away from the middle.
+    half = points.refined(2)
+    left, down = (n // 3 for n in points.shape[::-1])
     few = replace(
         half,
         shape=(2, 3),
         center_x=half.center_x - left,
         center_y=half.center_y - down,
     )
+    other = Lattice(few, own.cutoff, half=None)
     light = jnp.asarray(rng.uniform(0.0, 1.0, (count, 2, 3)))
     _require_same(
-        _image(optics, "apply", light, *rest, few),
-        sum_columns(optics, light, few, rest),
+        _image(optics, "apply", light, *rest, other),
+        sum_columns(optics, light.reshape(count, -1), offsets_of(few), rest),
         case.rtol,
-        "apply does not put the light into the cells that it is given",
+        "apply does not put the light on the points of the lattice that it is given",
     )
     second = _values(optics, "apply", two, *rest)
     mixed = _image(optics, "apply", one - 0.5 * two, *rest)
@@ -546,11 +567,11 @@ def _check_light(case, sky_rtol) -> None:
     _require_same(mixed, apart, 10 * case.rtol, "apply is not linear in the light")
 
     radiance = rng.uniform(0.5, 1.5, count)
-    ones = radiance[:, None, None] * cells.cell_area("sr") * np.ones(one.shape)
+    ones = radiance[:, None, None] * points.cell_area("sr") * np.ones(one.shape)
     even = _image(optics, "apply", ones, *rest)
     sky = _image(optics, "uniform", radiance, *rest)
     if np.any(even.status):
-        # An override may know sky that the cells cannot place, and never less.
+        # An override may know sky that the points cannot place, and never less.
         _require(not np.any(sky.status & ~even.status), "uniform adds a mark")
         even = replace(even, status=sky.status)
     _require_same(sky, even, sky_rtol, "uniform is not apply of ones")

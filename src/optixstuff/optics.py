@@ -36,12 +36,15 @@ from optixstuff.light import (
     SOURCE_UNKNOWN,
     BandRule,
     Image,
+    Lattice,
     Pose,
     Wavefront,
     _as_float64,
 )
 
 __all__ = ["AbstractOptics", "Support"]
+
+_SAME_CUTOFF = 1e-12  # tol: algorithm, rounding of one cutoff worked out twice
 
 
 class Support(eqx.Module):
@@ -100,7 +103,7 @@ class Support(eqx.Module):
 class AbstractOptics(eqx.Module):
     """One linear map from sky light to the focal plane.
 
-    An implementation writes ``support``, ``columns`` and ``cells``. It may override
+    An implementation writes ``support``, ``columns`` and ``lattice``. It may override
     ``apply`` and ``uniform`` with something faster, which must give the same images.
     ``optixstuff.testing_optics.check_optics`` compares them.
 
@@ -238,21 +241,53 @@ class AbstractOptics(eqx.Module):
         )
 
     @abstractmethod
-    def cells(self, grid: PixelGrid) -> PixelGrid:
-        """Return the cells in which this optic wants extended light.
+    def lattice(self, grid: PixelGrid) -> Lattice:
+        """Return the points on which this optic takes extended light.
 
-        Every cell counts as a point at its center. The cells should reach past
-        ``grid`` by the radius of the support. A sum over cells no wider than the
-        shortest wavelength over the pupil's width samples the optic well enough. The
-        light may need smaller cells, and the optic cannot know that. Who has such
-        light gives its own cells to :meth:`apply`.
+        Behind a pupil of width D the response to the sky holds nothing finer than one
+        cycle per lambda/D, so light on points closer than half of the shortest wave
+        holds all that reaches the image. Whoever has light at other places puts it on
+        the points with :meth:`~optixstuff.light.Lattice.deposit` or
+        :meth:`~optixstuff.light.Lattice.deposit_cells`. The lattice is worked out from
+        the optic, its band and ``grid``, and nobody types it.
 
         Args:
             grid: Points on which the image will be sampled.
 
         Returns:
-            A grid in arcsec, on the same axes and with the same origin.
+            A lattice in arcsec, from the optical axis. Its ``cutoff`` is that of the
+            optic at the blue edge of the band, and its room reaches past ``grid`` by
+            the radius of the support where the optic has data that far.
         """
+
+    def accept_lattice(
+        self, grid: PixelGrid, lattice: Lattice | None = None
+    ) -> Lattice:
+        """Return the lattice that ``apply`` takes the light on, or refuse one.
+
+        Points that were laid for a coarser optic cannot hold what this one sees, so a
+        lattice with a lower cutoff than :meth:`lattice` states is refused.
+
+        Args:
+            grid: Points on which the image will be sampled.
+            lattice: The lattice of the light, or None for the optic's own.
+
+        Returns:
+            The lattice.
+
+        Raises:
+            ValueError: If the cutoff of the lattice is below that of the optic.
+        """
+        own = self.lattice(grid)
+        if lattice is None:
+            return own
+        if lattice.cutoff < own.cutoff * (1 - _SAME_CUTOFF):
+            raise ValueError(
+                f"the lattice holds responses up to {lattice.cutoff:.6g} cycles per "
+                f"arcsec, and this optic reaches {own.cutoff:.6g}: take the lattice "
+                "of this optic"
+            )
+        return lattice
 
     def apply(
         self,
@@ -261,14 +296,14 @@ class AbstractOptics(eqx.Module):
         grid: PixelGrid,
         wavefront: Wavefront | None = None,
         pose: Pose | None = None,
-        cells: PixelGrid | None = None,
+        lattice: Lattice | None = None,
     ) -> Image:
-        """Return the image of a map of light, summed over the wavelengths.
+        """Return the image of light on a lattice, summed over the wavelengths.
 
-        It is the sum of ``columns`` over the cells, one at a time, so memory does not
-        grow with their number and time does. A cell that the optic cannot place marks
-        the image even when it is dark. An override that is made for some cells hands
-        all others to this method.
+        It is the sum of ``columns`` over the points, one at a time, so memory does not
+        grow with their number and time does. A point that the optic cannot place marks
+        the image even when it is dark. The light on a point can be negative. An
+        override that is made for its own lattice hands all others to this method.
 
         The sum over wavelengths belongs to the optic, which can do it first when its
         image is the same at every node. A detector whose response depends on the
@@ -282,52 +317,52 @@ class AbstractOptics(eqx.Module):
             images = dataclasses.replace(images, axes=("node",))
 
         Args:
-            light: Light in each cell, shape (Q, *cells.shape), with the weights of the
-                wavelength rule in it.
+            light: Light on each point, shape (Q, *lattice.grid.shape), with the
+                weights of the wavelength rule in it.
             nodes_nm: Wavelengths in nm, shape (Q,).
             grid: Points on which to sample the image, in arcsec.
             wavefront: As for :meth:`columns`.
             pose: As for :meth:`columns`.
-            cells: Cells in arcsec, on the axes and with the origin of ``grid``, such
-                as ``self.cells(grid).refined(2)``. None means ``self.cells(grid)``.
+            lattice: The lattice that the light is on. None means
+                ``self.lattice(grid)``.
 
         Returns:
             A density per square arcsec without named axes.
         """
-        cells = self.cells(grid) if cells is None else cells
+        points = self.accept_lattice(grid, lattice).grid
         light, nodes_nm = _as_float64(light), _as_float64(nodes_nm)
-        if light.shape != (nodes_nm.size, *cells.shape):
+        if light.shape != (nodes_nm.size, *points.shape):
             raise ValueError(
-                f"light must have shape {(nodes_nm.size, *cells.shape)}: one value "
-                f"per node and cell, got {light.shape}"
+                f"light must have shape {(nodes_nm.size, *points.shape)}: one value "
+                f"per node and point of the lattice, got {light.shape}"
             )
 
         def columns(offset, nodes):
             return self.columns(offset, None, nodes, grid, wavefront, pose)
 
-        offsets = jnp.stack([jnp.ravel(axis) for axis in cells.coordinates()], axis=-1)
+        offsets = jnp.stack([jnp.ravel(axis) for axis in points.coordinates()], axis=-1)
         # Node by node, whatever depends on the wavelength alone is worked out once per
-        # node and not in every cell. One pass serves an image that is always the same.
+        # node and not at every point. One pass serves an image that is always the same.
         kind = jax.eval_shape(columns, offsets[0], nodes_nm)
         together = 1 if "node" in kind.axes else nodes_nm.size
 
         # A scan needs no barrier against merging, and one would undo the sharing above.
         @partial(jax.checkpoint, prevent_cse=False)
-        def one_cell(offset, nodes, values):
+        def one_point(offset, nodes, values):
             return columns(offset, nodes).weigh("node", values)
 
         def add_nodes(total, part):
             nodes, values = part
 
-            def add_cell(total, cell):
-                offset, values = cell
-                return total + one_cell(offset, nodes, values), None
+            def add_point(total, point):
+                offset, values = point
+                return total + one_point(offset, nodes, values), None
 
-            return jax.lax.scan(add_cell, total, (offsets, values.T))[0], None
+            return jax.lax.scan(add_point, total, (offsets, values.T))[0], None
 
         nodes = nodes_nm.reshape(-1, together)
         values = light.reshape(-1, together, len(offsets))
-        kind = jax.eval_shape(one_cell, offsets[0], nodes[0], values[0, :, 0])
+        kind = jax.eval_shape(one_point, offsets[0], nodes[0], values[0, :, 0])
         dark = jax.tree.map(lambda leaf: jnp.zeros(leaf.shape, leaf.dtype), kind)
         return jax.lax.scan(add_nodes, dark, (nodes, values))[0]
 
@@ -341,8 +376,8 @@ class AbstractOptics(eqx.Module):
     ) -> Image:
         """Return the image of a sky that is equally bright everywhere.
 
-        It is ``apply`` of the same light in every cell, so sky outside the cells is
-        missing from it. An override may include that sky.
+        It is ``apply`` of the same light on every point of the lattice, so sky outside
+        the points is missing from it. An override may include that sky.
 
         Args:
             light: Light per steradian, shape (Q,), with the weights of the wavelength
@@ -355,10 +390,11 @@ class AbstractOptics(eqx.Module):
         Returns:
             A density per square arcsec without named axes.
         """
-        cells = self.cells(grid)
-        per_cell = _as_float64(light)[:, None, None] * cells.cell_area("sr")
-        per_cell = jnp.broadcast_to(per_cell, (per_cell.shape[0], *cells.shape))
-        return self.apply(per_cell, nodes_nm, grid, wavefront, pose)
+        lattice = self.lattice(grid)
+        points = lattice.grid
+        each = _as_float64(light)[:, None, None] * points.cell_area("sr")
+        each = jnp.broadcast_to(each, (each.shape[0], *points.shape))
+        return self.apply(each, nodes_nm, grid, wavefront, pose, lattice)
 
     def coarse(self, rule: BandRule, n: int) -> BandRule:
         """Return a rule with fewer nodes, all of which this optic can apply.

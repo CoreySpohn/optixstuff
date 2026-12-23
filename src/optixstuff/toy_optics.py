@@ -19,7 +19,7 @@ from jaxtyping import Array
 
 from optixstuff.camera import AbstractCamera, mark_spots, require_on_detector
 from optixstuff.grids import PixelGrid
-from optixstuff.light import PIXEL_UNKNOWN, Image, Wavefront, _as_float64
+from optixstuff.light import PIXEL_UNKNOWN, Image, Lattice, Wavefront, _as_float64
 from optixstuff.optics import AbstractOptics, Support
 from optixstuff.spectral import Band
 
@@ -119,14 +119,19 @@ class ToyCoronagraph(AbstractOptics):
         )
         return Support(radius_lod * self._lod_arcsec(nm), leak, basis)
 
-    def cells(self, grid: PixelGrid) -> PixelGrid:
-        """Return square cells of 0.8 lambda/D that cover ``grid`` and the support."""
-        pitch = 0.8 * self._lod_arcsec(self.band.low_nm)
-        half = np.abs(grid.corners()).max() + 4 * self._lod_arcsec(self.band.high_nm)
-        count = 2 * int(min(np.ceil(half / pitch), self.reach_arcsec // pitch)) + 1
-        return PixelGrid.regular(
-            (count, count), pitch, "arcsec", orientation=grid.orientation
-        )
+    def lattice(self, grid: PixelGrid) -> Lattice:
+        """Return points 0.25 lambda/D apart for ``grid`` and the support around it.
+
+        A read uses 10 points on each side of a place, so the room for light ends 9
+        points inside the reach.
+        """
+        lod = self._lod_arcsec(self.band.low_nm)
+        step = lod / 4
+        square = np.abs(grid.corners()).max() + 4 * self._lod_arcsec(self.band.high_nm)
+        room = int(min(np.ceil(square / step), self.reach_arcsec // step - 9))
+        count = 2 * (room + 9) + 1
+        points = PixelGrid.regular((count, count), step, "arcsec")
+        return Lattice(points, 1 / lod, half=10)
 
     def _accept(self, nodes_nm, grid, wavefront) -> tuple[Array, Wavefront | None]:
         """Return the nodes and the matched wavefront, or refuse them."""
@@ -151,14 +156,21 @@ class ToyCoronagraph(AbstractOptics):
         cutoff = 1 / self._lod_arcsec(self.band.low_nm)
         return Image(data, status, grid, axes, "density", cutoff)
 
-    def _density(self, offset, coefficients_nm, nm, grid, shift) -> Array:
-        """Return the image of a point for one wavefront, per square arcsec."""
+    def _stop(self, coefficients_nm, nm, shift):
+        """Return the stop, and what each copy of the pupil brings to its points.
+
+        Returns:
+            Cycles per arcsec and per diameter of the pupil, the places (u, v) of the
+            points in diameters, the three copies as (move along u, weighted field of
+            a source on the axis), and the factor from a squared sum to a density.
+        """
         per_arcsec = arcsec_to_lambda_d(1.0, nm, self.diameter_m)
         across, up, weights = _disk_rule(self.order)
-        # Positions in the stop are in diameters of the pupil.
         u, v = self.stop / 2 * across, self.stop / 2 * up[:, None]
-        field = 0.0
+        # The pose is a ramp behind the mask.
+        ramp = jnp.exp(1j * two_pi * per_arcsec * (shift[0] * u + shift[1] * v))
         copy = 1 / (self.period_arcsec * per_arcsec)
+        copies = []
         for moved, amplitude in ((0.0, 0.5), (-copy, -0.25), (copy, -0.25)):
             a, b = 2 * (u + moved), 2 * v
             modes = (
@@ -167,18 +179,61 @@ class ToyCoronagraph(AbstractOptics):
                 np.sqrt(6) * (a**2 - b**2),
             )
             path = sum(c * mode for c, mode in zip(coefficients_nm, modes, strict=True))
-            tilt = per_arcsec * (offset[0] * a + offset[1] * b) / 2
-            field = field + amplitude * jnp.exp(1j * two_pi * (path / nm + tilt))
-        # The pose is a ramp behind the mask, so the waves below depend on no source.
-        ramp = jnp.exp(1j * two_pi * per_arcsec * (shift[0] * u + shift[1] * v))
-        x, y = grid.regular_axes()
-        rows = jnp.exp(-1j * two_pi * per_arcsec * x[:, None, None] * u)
-        rows = jnp.einsum("xkt,kt->xk", rows, field * ramp * weights)
-        columns = jnp.exp(-1j * two_pi * per_arcsec * y[:, None] * v[:, 0])
-        focal = jnp.einsum("yk,xk->yx", columns, rows)
+            field = amplitude * jnp.exp(1j * two_pi * path / nm)
+            copies.append((moved, field * ramp * weights))
         # The mean over the stop becomes its integral, per light on the pupil.
         scale = np.pi / 4 * self.stop**4 * per_arcsec**2
+        return per_arcsec, u, v[:, 0], copies, scale
+
+    def _density(self, offset, coefficients_nm, nm, grid, shift) -> Array:
+        """Return the image of a point for one wavefront, per square arcsec."""
+        per_arcsec, u, v, copies, scale = self._stop(coefficients_nm, nm, shift)
+        turn = 1j * two_pi * per_arcsec
+        field = sum(
+            f * jnp.exp(turn * (offset[0] * (u + moved) + offset[1] * v[:, None]))
+            for moved, f in copies
+        )
+        x, y = grid.regular_axes()
+        rows = jnp.exp(-turn * x[:, None, None] * u)
+        rows = jnp.einsum("xkt,kt->xk", rows, field)
+        columns = jnp.exp(-turn * y[:, None] * v)
+        focal = jnp.einsum("yk,xk->yx", columns, rows)
         return scale * (focal.real**2 + focal.imag**2)
+
+    def _extended(self, light, axes, coefficients_nm, nm, grid, shift) -> Array:
+        """Return the image of light on points along x and y, per square arcsec.
+
+        The field of a source at (x, y) is a sum over the chords of the stop of a
+        factor of y times a factor of x, so it is formed for all points at once.
+        """
+        per_arcsec, u, v, copies, scale = self._stop(coefficients_nm, nm, shift)
+        turn = 1j * two_pi * per_arcsec
+        at_x, at_y = axes
+        x, y = grid.regular_axes()
+        of_x = sum(
+            f * jnp.exp(turn * at_x[:, None, None] * (u + moved)) for moved, f in copies
+        )
+        of_x = jnp.einsum("ikt,xkt->ikx", of_x, jnp.exp(-turn * x[:, None, None] * u))
+
+        def add_row(total, row):
+            place, values = row
+            of_y = jnp.exp(turn * (place - y[:, None]) * v)
+            focal = jnp.einsum("yk,ikx->iyx", of_y, of_x)
+            power = focal.real**2 + focal.imag**2
+            return total + jnp.einsum("i,iyx->yx", values, power), None
+
+        dark = jnp.zeros(grid.shape)
+        return scale * jax.lax.scan(add_row, dark, (at_y, light))[0]
+
+    def _drift(self, wavefront) -> tuple[Array, np.ndarray, np.ndarray]:
+        """Return the coefficients, the steps away from them and their weights."""
+        mean, draws, odds = self.wavefront_nm, np.zeros((1, 3)), np.ones(1)
+        if wavefront is not None:
+            mean = mean + wavefront.mean_nm
+            if wavefront.spread_nm is not None:
+                z, odds = _normal_rule(5, wavefront.spread_nm.shape[1])
+                draws = z @ wavefront.spread_nm.T
+        return mean, draws, odds
 
     def columns(
         self, offset_arcsec, diameter_arcsec, nodes_nm, grid, wavefront=None, pose=None
@@ -203,12 +258,7 @@ class ToyCoronagraph(AbstractOptics):
         placed = jnp.all(jnp.abs(offset) + radius <= self.reach_arcsec)
         offset = jnp.where(placed, offset, 0.0)
 
-        mean, draws, odds = self.wavefront_nm, np.zeros((1, 3)), np.ones(1)
-        if wavefront is not None:
-            mean = mean + wavefront.mean_nm
-            if wavefront.spread_nm is not None:
-                z, odds = _normal_rule(5, wavefront.spread_nm.shape[1])
-                draws = z @ wavefront.spread_nm.T
+        mean, draws, odds = self._drift(wavefront)
 
         def at_node(nm):
             def one(point, draw):
@@ -220,6 +270,43 @@ class ToyCoronagraph(AbstractOptics):
         data = jnp.where(placed, jax.lax.map(at_node, nodes), 0.0)
         lost = self.mark_source(placed, offset_arcsec, diameter_arcsec, grid, pose)
         return self._image(data, status | lost, grid, ("node",))
+
+    def apply(
+        self, light, nodes_nm, grid, wavefront=None, pose=None, lattice=None
+    ) -> Image:
+        """Return the image of light on a lattice, summed over the wavelengths.
+
+        Points along x and y within the reach are summed as two products of matrices,
+        which is the sum of ``columns`` over them and takes about as long as a few of
+        them. Any others are summed one by one.
+        """
+        points = self.accept_lattice(grid, lattice).grid
+        (_, b), (c, _) = points.basis
+        axes = points.regular_axes() if not (b or c) else None
+        if axes is None or max(np.abs(at).max() for at in axes) > self.reach_arcsec:
+            return super().apply(light, nodes_nm, grid, wavefront, pose, lattice)
+        nodes, wavefront = self._accept(nodes_nm, grid, wavefront)
+        light = _as_float64(light)
+        if light.shape != (nodes.size, *points.shape):
+            raise ValueError(
+                f"light must have shape {(nodes.size, *points.shape)}: one value "
+                f"per node and point of the lattice, got {light.shape}"
+            )
+        shift, status = self._place(grid, pose)
+        mean, draws, odds = self._drift(wavefront)
+
+        def add_node(total, node):
+            nm, values = node
+
+            def one(draw):
+                coefficients = mean + draw
+                return self._extended(values, axes, coefficients, nm, grid, shift)
+
+            each = jax.lax.map(one, jnp.asarray(draws))
+            return total + jnp.einsum("d,dyx->yx", odds, each), None
+
+        data = jax.lax.scan(add_node, jnp.zeros(grid.shape), (nodes, light))[0]
+        return self._image(data, status, grid, ())
 
     def uniform(self, light, nodes_nm, grid, wavefront=None, pose=None) -> Image:
         """Return the image of an even sky without an edge, in closed form.
