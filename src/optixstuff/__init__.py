@@ -174,6 +174,7 @@ from optixstuff.status import (
     status_ok,
 )
 from optixstuff.surface import AbstractStampedOpdSurface, AbstractSurface, surface_stamp
+from optixstuff.warm_surface import WarmSurface
 from optixstuff.zero_point import (
     ReferenceAperture,
     ReferenceWeights,
@@ -286,6 +287,7 @@ __all__ = [  # noqa: RUF022
     "TransmissiveElement",
     "UNVERIFIED_BITS",
     "WarmEmission",
+    "WarmSurface",
     "ZeroPoint",
     "__version__",
     "apply_status",

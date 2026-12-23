@@ -186,6 +186,24 @@ class TestInstrument:
             with pytest.raises(ValueError):
                 ox.WarmEmission(*bad)
 
+        # One surface, with its emissivity as a number or by wavelength.
+        table = Transmission([500.0, 1000.0, 2000.0], [0.638, 0.638, 0.319])
+        for emissivity, share in ((0.638, 0.638), (table, [0.638, 0.638, 0.319])):
+            np.testing.assert_allclose(
+                ox.WarmSurface(290.0, emissivity).photon_radiance(wavelength),
+                radiance * np.asarray(share),
+                rtol=float(ulps(8, 1 + exponent.max())),
+                atol=0,
+            )
+        for bad in (
+            (0.0, 0.5),
+            (290.0, 1.2),
+            (290.0, [0.1, 0.2]),
+            (290.0, Transmission([500.0, 600.0], [0.5, 1.5])),
+        ):
+            with pytest.raises(ValueError):
+                ox.WarmSurface(*bad)
+
     def test_system_throughput_single_element(self, simple_pupil, simple_detector):
         el = ox.ConstantThroughput(throughput=0.7)
         path = _select(simple_pupil, simple_detector, (el,))
