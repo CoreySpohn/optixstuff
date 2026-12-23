@@ -21,7 +21,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import as_complex_leaf, as_float_leaf
+from hwoutils.leaves import as_complex_leaf, as_float_leaf, optional
 from jaxtyping import Array
 
 from optixstuff.grids import PixelGrid
@@ -155,6 +155,8 @@ class Starlight(eqx.Module):
         wavelength_nm: Wavelength of each sample, shape ``(S,)``.
         read: Reads the points at each place in each pixel, shape ``(G, P, J)``.
         tau_s: Memory of each mode and then of each unknown, shape ``(M + U,)``.
+        settle_s: Settling time of each, zero for one that follows at once, shape
+            ``(M + U,)``, or None where all of them do.
     """
 
     known: Array = eqx.field(converter=as_complex_leaf)
@@ -165,6 +167,7 @@ class Starlight(eqx.Module):
     wavelength_nm: Array = eqx.field(converter=as_float_leaf)
     read: Array = eqx.field(converter=as_float_leaf)
     tau_s: Array = eqx.field(converter=as_float_leaf)
+    settle_s: Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
 
     def __check_init__(self):
         """Refuse shapes that do not belong together."""
@@ -178,6 +181,7 @@ class Starlight(eqx.Module):
             or self.wavelength_nm.shape != samples[:1]
             or self.read.shape[2:] != samples[1:]
             or self.tau_s.shape != (len(self.modes) + len(self.path_nm2),)
+            or (self.settle_s is not None and self.settle_s.shape != self.tau_s.shape)
         ):
             raise ValueError("fields, powers and memories do not fit together")
 
@@ -211,17 +215,19 @@ class Starlight(eqx.Module):
         powers = (jnp.moveaxis(x, 1, 0) for x in (path, amplitude))
         return self.ripples.turn_y, *powers
 
-    def covariance(self, other: "Starlight") -> tuple[Array, Array]:
+    def covariance(self, other: "Starlight") -> tuple[Array, Array, Array]:
         """Return how the light here varies together with the light of another view.
 
         The covariance of the mean light of two exposures is the sum of ``T`` parts,
-        each a matrix over pixels times how alike the two windows are for one memory::
+        each a matrix over pixels times how alike the two windows are for the times of
+        two histories::
 
-            memories_s, parts = here.covariance(there)
-            alike = [average(a, b) for a, b in memories_s]  # each (E, E)
+            memories_s, settle_s, parts = here.covariance(there)
+            alike = [average(a, b) for a, b in zip(memories_s, settle_s)]  # (E, E)
             covariance = jnp.einsum("tef,tpq->epfq", jnp.stack(alike), parts)
 
-        Here ``average`` is that of ``exp(-lag / a) * exp(-lag / b)`` over two windows,
+        Here ``average`` is that of the product of the two correlations
+        (``priorities.correlation``) over two windows,
         ``priorities.window_correlation`` of this product: a part where two errors meet
         varies with both histories. Every term is there with its sign.
 
@@ -236,8 +242,9 @@ class Starlight(eqx.Module):
 
         Returns:
             The memories of the two histories of each part, shape ``(T, 2)``, the second
-            infinite where there is one only, and the part in squared electrons per
-            second, shape ``(T, P, P')``.
+            infinite where there is one only. Their settling times in the same way,
+            zero for a history that follows at once or where there is none. And the
+            part in squared electrons per second, shape ``(T, P, P')``.
         """
         if any(
             len(here) != len(there)
@@ -285,10 +292,17 @@ class Starlight(eqx.Module):
             return jnp.sum(jax.lax.map(of_place, self.read), axis=0)
 
         each = self.known, jnp.moveaxis(self.modes, 1, 0), *self._unnamed(other)
-        alone = jnp.stack((self.tau_s, jnp.full(self.tau_s.shape, jnp.inf)), axis=1)
-        pairs = jnp.stack((self.tau_s[i], self.tau_s[j]), axis=1)
+
+        def times(one, absent):
+            alone = jnp.stack((one, jnp.full(one.shape, absent)), axis=1)
+            return jnp.concatenate((alone, jnp.stack((one[i], one[j]), axis=1)))
+
+        settle_s = self.settle_s
+        if settle_s is None:
+            settle_s = jnp.zeros_like(self.tau_s)
         return (
-            jnp.concatenate((alone, pairs)),
+            times(self.tau_s, jnp.inf),
+            times(settle_s, 0.0),
             jnp.sum(jax.lax.map(of_sample, each), axis=0),
         )
 

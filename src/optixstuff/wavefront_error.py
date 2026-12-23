@@ -21,6 +21,7 @@ from hwoutils.constants import rad2arcsec
 from hwoutils.conversions import lambda_d_to_arcsec
 from hwoutils.leaves import as_float_leaf, is_concrete, optional, require_range
 from jaxtyping import Array, ArrayLike
+from priorities import correlation
 
 from optixstuff.optics import AbstractOptics
 from optixstuff.starlight import Ripples, spread_power, turned_grid, wave_axis
@@ -50,6 +51,9 @@ class WavefrontError(eqx.Module):
         amplitude: Power of the logarithm of the amplitude, in the same way.
         tau_s: Memory in seconds: an error forgets as ``exp(-lag / tau_s)``. Infinite
             for errors that stay.
+        settle_s: Time in seconds in which an error follows what drives it, or None for
+            one that follows at once. With it the memory is that of the drive, and the
+            error moves smoothly over short times, as ``priorities.correlation`` says.
         cycles_per_m: Frequencies of the values, increasing, shape ``(R,)``, or None.
             The spectrum is straight between them, and the first and the last value go
             on.
@@ -61,6 +65,9 @@ class WavefrontError(eqx.Module):
     cycles_per_m: Array | None = eqx.field(
         default=None, converter=optional(as_float_leaf)
     )
+    settle_s: Array | None = eqx.field(
+        default=None, converter=optional(as_float_leaf), kw_only=True
+    )
 
     def __check_init__(self):
         """Refuse negative power and values that do not fit their frequencies."""
@@ -70,8 +77,11 @@ class WavefrontError(eqx.Module):
         wanted = () if places is None else places.shape
         if self.path_nm2.shape != wanted or self.amplitude.shape != wanted:
             raise ValueError("expected one power, or one for each frequency")
-        if self.tau_s.shape:
-            raise ValueError("expected one memory")
+        settle = self.settle_s
+        if self.tau_s.shape or (settle is not None and settle.shape):
+            raise ValueError("expected one memory, and one settling time or None")
+        if settle is not None and is_concrete(settle) and not 0 < settle < jnp.inf:
+            raise ValueError(f"settle_s must be above 0 and finite, got {settle}")
         if is_concrete((self.tau_s, places)):
             if not self.tau_s > 0:
                 raise ValueError(f"tau_s must be above 0, got {self.tau_s}")
@@ -102,6 +112,7 @@ class WavefrontError(eqx.Module):
         tau_s: ArrayLike,
         *,
         amplitude_rms: ArrayLike,
+        settle_s: ArrayLike | None = None,
     ) -> "WavefrontError":
         """State an rms with a power law, as a polishing or a stability budget does.
 
@@ -115,6 +126,7 @@ class WavefrontError(eqx.Module):
             amplitude_rms: Rms of the logarithm of the amplitude with the same slope. No
                 number in nm says it, so it has no default. The light is even between
                 the two where it is ``2 * pi * path_rms_nm / wavelength_nm``.
+            settle_s: Settling time of these errors, or None.
         """
         low, high = map(float, cycles_per_m)
         if not 0 < low < high:
@@ -131,11 +143,15 @@ class WavefrontError(eqx.Module):
         path, log_amplitude = (
             as_float_leaf(x) ** 2 for x in (path_rms_nm, amplitude_rms)
         )
-        return cls(path * power, log_amplitude * power, tau_s, f)
+        return cls(path * power, log_amplitude * power, tau_s, f, settle_s=settle_s)
 
 
 def changing_light(
-    change: ArrayLike, light: ArrayLike, lag_s: ArrayLike, tau_s: ArrayLike
+    change: ArrayLike,
+    light: ArrayLike,
+    lag_s: ArrayLike,
+    tau_s: ArrayLike,
+    settle_s: ArrayLike | None = None,
 ) -> Array:
     """Return the light of changing errors from how much two images differ.
 
@@ -151,12 +167,16 @@ def changing_light(
         light: All the light of the star there, known or not, in the same unit.
         lag_s: Time between the two images.
         tau_s: Memory of the changing errors.
+        settle_s: Their settling time, or None.
 
     Returns:
         Light in the same unit, such as a contrast for :func:`fit_contrast`.
     """
     change, light = as_float_leaf(change), as_float_leaf(light)
-    forgotten = -jnp.expm1(-as_float_leaf(lag_s) / tau_s)
+    if settle_s is None:
+        forgotten = -jnp.expm1(-as_float_leaf(lag_s) / tau_s)
+    else:
+        forgotten = 1 - correlation(lag_s, tau_s, settle_s)
     left = light**2 - change**2 / 2
     slack = 1e-9 * light  # tol: roundoff, where all of the light changes
     least = light * (1 - forgotten) - slack
@@ -178,6 +198,7 @@ def fit_contrast(
     masked: bool = False,
     amplitude_share: float = 0.5,
     rounds: int = 30,
+    settle_s: ArrayLike | None = None,
 ) -> tuple[WavefrontError, Array]:
     """Find the errors on the pupil that make a contrast in an image.
 
@@ -206,6 +227,7 @@ def fit_contrast(
         amplitude_share: Share of the light that comes from errors of amplitude, at this
             wavelength. A half is the safe one.
         rounds: Steps of the fit.
+        settle_s: Settling time of these errors, or None.
 
     Returns:
         The errors, and the contrast that they make at each separation. Where that
@@ -281,4 +303,5 @@ def fit_contrast(
     power = power.reshape(curve.shape)
     path = power * (1 - amplitude_share) * (wavelength_nm / (2 * jnp.pi)) ** 2
     amplitude = power * amplitude_share
-    return WavefrontError(path, amplitude, tau_s, None if even else knots), made
+    knots = None if even else knots
+    return WavefrontError(path, amplitude, tau_s, knots, settle_s=settle_s), made

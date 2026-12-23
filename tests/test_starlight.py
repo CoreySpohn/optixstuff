@@ -84,7 +84,8 @@ def test_every_term_and_sign():
     here = view(rng, 4, 5, [500.0, 550.0], PUPILS[0])
     there = view(rng, 3, 4, [700.0, 800.0], PUPILS[1])
     lag_s = 200.0
-    tau_s, parts = map(np.asarray, here.covariance(there))
+    tau_s, settle_s, parts = map(np.asarray, here.covariance(there))
+    assert not np.any(settle_s)
     found = np.tensordot(np.exp(-lag_s / tau_s).prod(axis=1), parts, 1)
 
     slopes, curves = [], []
@@ -98,7 +99,7 @@ def test_every_term_and_sign():
     pairs = np.outer(alike, alike)
     expected += 2 * np.einsum("pyz,yz,qyz->pq", curves[0], pairs, curves[1])
     np.testing.assert_allclose(found, expected, rtol=1e-11)
-    _, back = there.covariance(here)
+    *_, back = there.covariance(here)
     np.testing.assert_allclose(back, np.swapaxes(parts, 1, 2), rtol=1e-9)
     light = np.einsum("pzz->pz", curves[0])[:, MODES:].reshape(4, -1, UNKNOWN, 2)
     np.testing.assert_allclose(here.unknown(), light.sum((1, 3)).T, rtol=1e-11)
@@ -112,7 +113,7 @@ def test_an_error_that_is_not_there_has_a_slope():
     def total(size):
         path = light.path_nm2 * jnp.array([size, 0.0])[:, None, None]
         there = eqx.tree_at(lambda x: x.path_nm2, light, path)
-        return jnp.sum(there.covariance(there)[1] ** 2)
+        return jnp.sum(there.covariance(there)[-1] ** 2)
 
     slope = jax.grad(total)(1.0)
     found = (total(1 + 1e-5) - total(1 - 1e-5)) / 2e-5
