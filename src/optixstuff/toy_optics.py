@@ -179,8 +179,8 @@ class ToyCoronagraph(AbstractOptics):
         scale = np.pi / 4 * self.stop**4 * per_arcsec**2
         return per_arcsec, u, v[:, 0], copies, scale
 
-    def _focal(self, offset, coefficients_nm, nm, grid, shift) -> Array:
-        """Return the field of a point for one wavefront, per arcsec."""
+    def _focal(self, offset, coefficients_nm, nm, grid, shift) -> tuple[Array, Array]:
+        """Return the field of a point for one wavefront, and what scales its square."""
         per_arcsec, u, v, copies, scale = self._stop(coefficients_nm, nm, shift)
         turn = 1j * two_pi * per_arcsec
         field = sum(
@@ -191,12 +191,12 @@ class ToyCoronagraph(AbstractOptics):
         rows = jnp.exp(-turn * x[:, None, None] * u)
         rows = jnp.einsum("xkt,kt->xk", rows, field)
         columns = jnp.exp(-turn * y[:, None] * v)
-        return jnp.sqrt(scale) * jnp.einsum("yk,xk->yx", columns, rows)
+        return jnp.einsum("yk,xk->yx", columns, rows), scale
 
     def _density(self, *args) -> Array:
         """Return the image of a point for one wavefront, per square arcsec."""
-        focal = self._focal(*args)
-        return focal.real**2 + focal.imag**2
+        focal, scale = self._focal(*args)
+        return scale * (focal.real**2 + focal.imag**2)
 
     def _extended(self, light, axes, coefficients_nm, nm, grid, shift) -> Array:
         """Return the image of light on points along x and y, per square arcsec.
@@ -265,7 +265,8 @@ class ToyCoronagraph(AbstractOptics):
         def at_node(nm):
             def one(point):
                 place = offset + point
-                return self._focal(place, coefficients_nm, nm, grid, shift)
+                focal, scale = self._focal(place, coefficients_nm, nm, grid, shift)
+                return jnp.sqrt(scale) * focal
 
             return np.sqrt(chances)[:, None, None] * jax.vmap(one)(points)
 
