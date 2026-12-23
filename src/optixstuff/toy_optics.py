@@ -186,8 +186,8 @@ class ToyCoronagraph(AbstractOptics):
         scale = np.pi / 4 * self.stop**4 * per_arcsec**2
         return per_arcsec, u, v[:, 0], copies, scale
 
-    def _density(self, offset, coefficients_nm, nm, grid, shift) -> Array:
-        """Return the image of a point for one wavefront, per square arcsec."""
+    def _focal(self, offset, coefficients_nm, nm, grid, shift) -> tuple[Array, Array]:
+        """Return the field of a point for one wavefront, and what scales its square."""
         per_arcsec, u, v, copies, scale = self._stop(coefficients_nm, nm, shift)
         turn = 1j * two_pi * per_arcsec
         field = sum(
@@ -198,7 +198,11 @@ class ToyCoronagraph(AbstractOptics):
         rows = jnp.exp(-turn * x[:, None, None] * u)
         rows = jnp.einsum("xkt,kt->xk", rows, field)
         columns = jnp.exp(-turn * y[:, None] * v)
-        focal = jnp.einsum("yk,xk->yx", columns, rows)
+        return jnp.einsum("yk,xk->yx", columns, rows), scale
+
+    def _density(self, *args) -> Array:
+        """Return the image of a point for one wavefront, per square arcsec."""
+        focal, scale = self._focal(*args)
         return scale * (focal.real**2 + focal.imag**2)
 
     def _extended(self, light, axes, coefficients_nm, nm, grid, shift) -> Array:
@@ -236,6 +240,45 @@ class ToyCoronagraph(AbstractOptics):
                 draws = z @ wavefront.spread_nm.T
         return mean, draws, odds
 
+    @staticmethod
+    def _disk(diameter_arcsec):
+        """Return the radius of a source, points on it, and their shares."""
+        if diameter_arcsec is None:
+            return 0.0, np.zeros((1, 2)), np.ones(1)
+        radius = _as_float64(diameter_arcsec) / 2
+        radius = eqx.error_if(radius, ~(radius >= 0), "a diameter is not negative")
+        across, up, weights = _disk_rule(4)
+        up = np.broadcast_to(up[:, None], across.shape)
+        points = radius * np.stack([across.ravel(), up.ravel()], axis=-1)
+        return radius, points, weights.ravel()
+
+    def fields(
+        self, offset_arcsec, diameter_arcsec, nodes_nm, grid, wavefront=None, pose=None
+    ) -> Array:
+        """Return the field of one source of unit light, shape ``(Q, C, y, x)``.
+
+        The copies are the points on a star. What :meth:`columns` marks is an error.
+        """
+        if wavefront is not None and wavefront.spread_nm is not None:
+            raise ValueError("a field belongs to one wavefront, without a spread")
+        nodes, wavefront = self._accept(nodes_nm, grid, wavefront)
+        shift, status = self._place(grid, pose)
+        radius, points, chances = self._disk(diameter_arcsec)
+        offset = _as_float64(offset_arcsec)
+        beyond = jnp.any(jnp.abs(offset) + radius > self.reach_arcsec) | jnp.any(status)
+        nodes = eqx.error_if(nodes, beyond, "the source or a sample lies too far out")
+        coefficients_nm, _, _ = self._drift(wavefront)
+
+        def at_node(nm):
+            def one(point):
+                place = offset + point
+                focal, scale = self._focal(place, coefficients_nm, nm, grid, shift)
+                return jnp.sqrt(scale) * focal
+
+            return np.sqrt(chances)[:, None, None] * jax.vmap(one)(points)
+
+        return jax.lax.map(at_node, nodes)
+
     def columns(
         self, offset_arcsec, diameter_arcsec, nodes_nm, grid, wavefront=None, pose=None
     ) -> Image:
@@ -247,15 +290,7 @@ class ToyCoronagraph(AbstractOptics):
         nodes, wavefront = self._accept(nodes_nm, grid, wavefront)
         shift, status = self._place(grid, pose)
         offset = _as_float64(offset_arcsec)
-        points, chances = np.zeros((1, 2)), np.ones(1)
-        radius = 0.0
-        if diameter_arcsec is not None:
-            radius = _as_float64(diameter_arcsec) / 2
-            radius = eqx.error_if(radius, ~(radius >= 0), "a diameter is not negative")
-            across, up, weights = _disk_rule(4)
-            up = np.broadcast_to(up[:, None], across.shape)
-            points = radius * np.stack([across.ravel(), up.ravel()], axis=-1)
-            chances = weights.ravel()
+        radius, points, chances = self._disk(diameter_arcsec)
         placed = jnp.all(jnp.abs(offset) + radius <= self.reach_arcsec)
         offset = jnp.where(placed, offset, 0.0)
 

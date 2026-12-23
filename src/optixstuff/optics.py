@@ -174,6 +174,15 @@ class AbstractOptics(eqx.Module):
             "that propagates the field"
         )
 
+    def point_wavefront(self, wavefront: Wavefront | None) -> Wavefront | None:
+        """Return the part of a wavefront that the image of a point depends on.
+
+        What is kept about a point, such as the light of a planet at every place, serves
+        all wavefronts with the same part. This one returns all of it. An optic whose
+        points do not follow the wavefront returns None.
+        """
+        return wavefront
+
     def lod_arcsec(self, wavelength_nm: float) -> float | None:
         """Return one wavelength over the diameter of the telescope, in arcsec.
 
