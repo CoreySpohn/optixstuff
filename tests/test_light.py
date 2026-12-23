@@ -718,5 +718,8 @@ def test_only_a_rule_that_left_the_number_open_gets_nodes():
     _same(far.weights_nm.sum(), free.weights_nm.sum())
     assert not far.open
     assert free.reaching(1.0).nodes_nm.size == free.nodes_nm.size
-    for said in (BandRule.from_band(BAND, order=4), BandRule.from_band(BAND, field_lod=3)):
+    for said in (
+        BandRule.from_band(BAND, order=4),
+        BandRule.from_band(BAND, field_lod=3),
+    ):
         assert said.reaching(60.0) is said
