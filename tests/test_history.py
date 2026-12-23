@@ -87,7 +87,7 @@ def test_coarse_samples_are_right_on_average(kind):
     """Fails if starlight is lost between two samples.
 
     Samples every 2000 s of modes that change in that time. A line between the modes,
-    and not between the light, loses 25 percent of the starlight for the turns and 16
+    and not between the light, loses 17 percent of the starlight for the turns and 12
     percent for the walk.
     """
     fine_s = np.arange(0.0, 12001.0, 20.0)
