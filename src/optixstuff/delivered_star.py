@@ -1,0 +1,650 @@
+"""A star whose light somebody else worked out, in front of a table for all other light.
+
+A model of a whole observatory, or a data challenge, delivers the star's field behind
+the coronagraph and how it answers the wavefront, and beside it a package of images for
+planets, dust and sky. ``DeliveredStar`` is the two together as one optic::
+
+    star = DeliveredStar(
+        table, grid=grid, wavelengths_nm=[525, 550, 575], names=modes,
+        field=field, response=response, reach_nm=0.1, diameter_arcsec=0.0,
+    )
+    print(star.compare())        # is it the right way up, and in the right unit?
+
+What the wavefront did is another fact, a ``WavefrontHistory``. For a series of fields
+or images without any modes, :func:`star_from_series` makes both.
+"""
+
+import math
+from collections.abc import Iterable
+from dataclasses import replace
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+from hwoutils.leaves import as_complex_leaf, as_float_leaf, is_concrete, require_range
+from hwoutils.linalg import eigh
+from hwoutils.precision import require_float64
+from hwoutils.status import (
+    BLUR_LEFT_OUT,
+    OUT_OF_LINEAR_RANGE,
+    PIXEL_UNKNOWN,
+    is_unknown,
+)
+from jaxtyping import Array, ArrayLike
+
+from optixstuff.grids import Image as NativeImage
+from optixstuff.grids import Measure, PixelGrid, can_reconstruct, coverage, resample
+from optixstuff.history import WavefrontHistory
+from optixstuff.light import BandRule, Image, Lattice, Pose, Wavefront
+from optixstuff.optics import AbstractOptics, Support
+from optixstuff.spectral import Band, within_band
+
+__all__ = ["DeliveredStar", "StarComparison", "star_from_series"]
+
+_SAME_ANGLE = 1e-3  # tol: physical, lambda/D between places or sizes that are one
+_SAME_SIZE = 0.01  # tol: physical, one diameter written with two or three digits
+_AS_LIKE = 1e-3  # tol: physical, likeness of orientations that nobody can tell apart
+_ROOM = 1e-9  # tol: algorithm, rounding of the largest coefficient of a series
+
+_DENSITY = Measure.density("grid")
+
+_ORIENTATIONS = {
+    "as it is": lambda image: image,
+    "mirrored left to right": lambda image: image[:, ::-1],
+    "mirrored up to down": lambda image: image[::-1],
+    "turned by 180 degrees": lambda image: image[::-1, ::-1],
+    "transposed": lambda image: image.T,
+    "turned by 90 degrees": lambda image: image.T[:, ::-1],
+    "turned by 270 degrees": lambda image: image.T[::-1],
+    "transposed along the other diagonal": lambda image: image.T[::-1, ::-1],
+}
+"""What makes a delivery fit, by name. Each takes a square image with +y up."""
+
+
+class StarComparison(eqx.Module):
+    """The starlight of a delivery beside that of the table in front of which it stands.
+
+    **It refuses nothing.** A delivered field may hold errors that the design of the
+    table lacks, and then the two are not alike in any orientation. Where they are, the
+    best one says how the delivery has to be turned. If the starlight of the two does
+    not agree, it does not say which of them is wrong.
+
+    Attributes:
+        orientations: What was done to the delivery.
+        likeness: How alike the two are then, 1 for the same pattern and 0 for nothing
+            in common: the correlation of the roots of their light, pixel by pixel.
+        ratio: Light of the delivery over that of the table, in the pixels that both
+            know.
+    """
+
+    orientations: tuple[str, ...] = eqx.field(static=True)
+    likeness: Array
+    ratio: Array
+
+    @property
+    def best(self) -> tuple[str, ...]:
+        """The orientations that fit best, more than one where nobody can tell them."""
+        enough = np.asarray(self.likeness) >= float(self.likeness.max()) - _AS_LIKE
+        return tuple(np.array(self.orientations)[enough].tolist())
+
+    def __str__(self) -> str:
+        """Return a line for each orientation, and what follows from them."""
+        rows = zip(self.orientations, self.likeness, self.ratio, strict=True)
+        lines = [f"{'delivery':36s} likeness  light over that of the table"]
+        lines += [f"{name:36s} {like:8.3f}  {ratio:.3g}" for name, like, ratio in rows]
+        first = int(np.argmax(np.asarray(self.likeness)))
+        verdict = f"It fits best {' or '.join(self.best)}"
+        if len(self.best) > 1:
+            verdict += ", and this starlight cannot tell which"
+        lines.append(
+            f"{verdict}. It has {float(self.ratio[first]):.3g} times the light."
+        )
+        return "\n".join(lines)
+
+
+class DeliveredStar(AbstractOptics):
+    """The star's light from a delivered field, and all other light from another optic.
+
+    **The star.** Its field is a line in named modes of the wavefront: ``field`` where
+    all of them are zero, plus the coefficients times ``response``. The mean light over
+    the scatter of a wavefront is then exact for any scatter. The modes that are named
+    here are those that a drift, a history and a mirror command may name.
+
+    **Everything else** comes from ``rest``: planets, dust, the sky. These images do not
+    follow the wavefront. At 0.03 nm in each of ten modes a planet is then wrong by 1e-3
+    of its peak, and by 1e-2 at 1 nm. The starlight of ``rest`` is not used, so no leak
+    counts twice, with one exception:
+
+    **A star of another size** than the one that was delivered gets the difference
+    between the two in ``rest``, and carries ``BLUR_LEFT_OUT``. Where the mask is
+    sensitive to the size, that is right to 1e-4 of the light. But ``rest`` knows the
+    design and not the errors. In a hole of 3e-10 behind a mask of the fourth order the
+    light was too low by 5 percent at 0.05 lambda/D and by 17 percent at 0.1. A star
+    that is delivered with its size is exact. Points on it are copies along ``C``, which
+    do not interfere.
+
+    **Marks.** ``OUT_OF_LINEAR_RANGE`` on the whole image of the star, if the rms of a
+    mode over the wavefront is beyond ``reach_nm``. ``PIXEL_UNKNOWN`` where the
+    delivered grid ends. A star that is not on the optical axis, within 1e-3 lambda/D,
+    has no place: in a dark hole such a step changes a pixel by 12 percent.
+
+    **How fine the samples have to be.** The field is read at the pixels and then
+    squared, because light has twice the detail. With samples 0.25 lambda/D apart a
+    pixel in a hole of 3e-10 is right to 5e-3 of its light. A detector with slanted
+    pixels is read with a kernel that is 20 times worse, and needs samples twice as
+    fine. Give the whole of the frame: zeros in place of what was left out make rings.
+
+    **Unit and orientation** cannot be seen in the numbers. Start with :meth:`compare`.
+
+    Attributes:
+        rest: The optic for all other light, such as a ``TableOptics`` of yippy.
+        grid: Samples of the field in lambda/D at each wavelength, with the axes of the
+            detector: +x to the right, +y up, and the optical axis at its center.
+        wavelengths_nm: Wavelengths of the field, which grow, shape ``(L,)``.
+        names: The modes that it answers.
+        field: The field at a star of unit light, shape ``(L, C, ny, nx)``. Its square
+            is the share of the photons on the entrance pupil that arrive per square
+            lambda/D. A field in roots of contrast has to be multiplied by the root of
+            the peak of a planet's image in that unit. For images, the light itself,
+            with ``C`` = 1.
+        response: Its change per nm of each mode, shape ``(M, L, C, ny, nx)``.
+        reach_nm: Largest rms of each mode, with the others there too, up to which the
+            line holds, shape ``(M,)``. Whoever delivers it has to say. As a guide, the
+            worst pixel is wrong by 0.06 of the starlight per nm in each of ten modes at
+            550 nm.
+        diameter_arcsec: Diameter of the star that the field was made for, 0 for a
+            point.
+        band: Wavelengths that it serves. Between two of ``wavelengths_nm`` the field
+            lies on a line, times 1/nm, as for an error of the optical path. Beyond the
+            last one that field is used. Over a band of 9 percent one wavelength gave 27
+            percent too little light in a still hole and 0.15 percent where the drift
+            was the most of it. Three gave the mean to 1e-3, and five each pixel to 0.09
+            and 0.008.
+        is_light: Whether images were delivered and no field. Their light is linear in
+            the modes, and nobody knows how it answers a wavefront that is not in the
+            series.
+    """
+
+    rest: AbstractOptics
+    grid: PixelGrid = eqx.field(static=True)
+    wavelengths_nm: Array
+    names: tuple[str, ...] = eqx.field(static=True)
+    field: Array
+    response: Array
+    reach_nm: Array
+    diameter_arcsec: Array
+    band: Band = eqx.field(static=True)
+    is_light: bool = eqx.field(static=True)
+
+    def __init__(
+        self,
+        rest: AbstractOptics,
+        *,
+        grid: PixelGrid,
+        wavelengths_nm: ArrayLike,
+        names: Iterable[str],
+        field: ArrayLike,
+        response: ArrayLike,
+        reach_nm: ArrayLike,
+        diameter_arcsec: ArrayLike,
+        band: Band | None = None,
+        is_light: bool = False,
+    ):
+        """Store a delivery, on the host.
+
+        Args:
+            rest: The optic for all light but the star's.
+            grid: Samples of the field in lambda/D.
+            wavelengths_nm: Wavelengths of the field.
+            names: The modes that it answers.
+            field: The field ``(L, C, ny, nx)``.
+            response: Its change per nm ``(M, L, C, ny, nx)``.
+            reach_nm: How far the line holds, one number for each mode or for all.
+            diameter_arcsec: Diameter of the star that it was made for.
+            band: Wavelengths to use it for. None is for those from the first to the
+                last delivered one.
+            is_light: Whether ``field`` and ``response`` are light and not a field.
+        """
+        leaf = as_float_leaf if is_light else as_complex_leaf
+        self.rest, self.grid, self.names = rest, grid, tuple(names)
+        self.wavelengths_nm = as_float_leaf(wavelengths_nm)
+        self.field, self.response = leaf(field), leaf(response)
+        self.reach_nm = jnp.broadcast_to(as_float_leaf(reach_nm), (len(self.names),))
+        self.diameter_arcsec, self.is_light = as_float_leaf(diameter_arcsec), is_light
+        if band is None:
+            ends = np.asarray(self.wavelengths_nm).ravel()
+            band = Band(float(ends[0]), float(ends[-1]))
+        self.band = band
+
+    def __check_init__(self):
+        """Refuse arrays that do not fit each other, and samples that hold no field."""
+        require_float64("a delivered star", self)
+        if len(set(self.names)) < len(self.names):
+            raise ValueError(f"the mode names {self.names} repeat")
+        shape = self.field.shape
+        if (
+            self.field.ndim != 4
+            or shape[0] != self.wavelengths_nm.size
+            or shape[2:] != self.grid.shape
+            or (self.is_light and shape[1] != 1)
+        ):
+            wanted = self.wavelengths_nm.size, "C", *self.grid.shape
+            raise ValueError(
+                f"the field of {wanted[0]} wavelengths on this grid has the shape "
+                f"(L, C, ny, nx) = {wanted}, with C = 1 for images, got {shape}"
+            )
+        if self.response.shape != (len(self.names), *shape):
+            raise ValueError(
+                f"{len(self.names)} modes of this field have a response of the shape "
+                f"{(len(self.names), *shape)}, got {self.response.shape}"
+            )
+        if self.grid.unit != "lod" or self.grid.basis[0][1] or self.grid.basis[1][0]:
+            raise ValueError("the samples have to be on an upright grid in lambda/D")
+        waves = 1.0 if self.is_light else 0.5
+        if not can_reconstruct(waves * np.hypot(*np.asarray(self.grid.basis))):
+            what = "images need" if self.is_light else "a field needs"
+            raise ValueError(
+                f"the samples are {self.grid.step:.3g} lambda/D apart, and {what} "
+                f"{0.5 / waves:g} or less"
+            )
+        size, mine = self.rest.diameter_m, self.grid.frame.diameter_m
+        if size is not None and abs(mine / size - 1) > _SAME_SIZE:
+            raise ValueError(
+                f"the field is delivered for a pupil of {mine:g} m, and all other "
+                f"light for one of {size:g} m"
+            )
+        knots = self.wavelengths_nm
+        if is_concrete(knots) and np.any(np.diff(knots) <= 0):
+            raise ValueError("wavelengths_nm have to grow")
+        require_range("reach_nm", self.reach_nm, 0.0)
+        require_range("diameter_arcsec", self.diameter_arcsec, 0.0)
+        for name in ("field", "response"):
+            values = getattr(self, name)
+            if is_concrete(values) and not np.all(np.isfinite(values)):
+                raise ValueError(
+                    f"the {name} holds values that are not finite. A sample that "
+                    "nobody worked out would spoil all others: cut the grid to what is "
+                    "known"
+                )
+
+    @property
+    def diameter_m(self) -> float | None:
+        """Diameter in m that the optic for all other light is drawn for."""
+        return self.rest.diameter_m
+
+    @property
+    def support(self) -> Support:
+        """The reach of the light of a source without a place, as ``rest`` has it."""
+        return self.rest.support
+
+    @property
+    def open_share(self) -> Array | float | None:
+        """Open share of the pupil, as ``rest`` has it."""
+        return self.rest.open_share
+
+    def open_area_m2(self) -> float | None:
+        """Return the open area of the pupil in m^2, as ``rest`` has it."""
+        return self.rest.open_area_m2()
+
+    def lod_arcsec(self, wavelength_nm: float) -> float | None:
+        """Return one lambda/D in arcsec, as ``rest`` has it."""
+        return self.rest.lod_arcsec(wavelength_nm)
+
+    def lattice(self, grid: PixelGrid) -> Lattice:
+        """Return the points on which ``rest`` takes extended light."""
+        return self.rest.lattice(grid)
+
+    def coarse(self, rule: BandRule, n: int) -> BandRule:
+        """Return a rule with fewer nodes, all of which ``rest`` can apply."""
+        return self.rest.coarse(rule, n)
+
+    def point_wavefront(self, wavefront: Wavefront | None) -> None:
+        """Return None: planets do not follow the wavefront here."""
+        return None
+
+    def _match(self, wavefront) -> Wavefront:
+        """Return a wavefront in the order of the modes, or refuse one of others."""
+        if wavefront is None:
+            return Wavefront(self.names, jnp.zeros(len(self.names)))
+        strange = [name for name in wavefront.names if name not in self.names]
+        if strange:
+            raise ValueError(
+                f"the wavefront has the modes {strange}, and this star was delivered "
+                f"for {self.names}. A series without modes gets modes of its own, "
+                "which no other camera has: give each camera its own observatory, or "
+                "take the series of both apart in one call, joined along the copies"
+            )
+        return wavefront.match(self.names)
+
+    def apply(
+        self,
+        light: ArrayLike,
+        nodes_nm: ArrayLike,
+        grid: PixelGrid,
+        wavefront: Wavefront | None = None,
+        pose: Pose | None = None,
+        lattice: Lattice | None = None,
+    ) -> Image:
+        """Return the image of light on a lattice, from ``rest``."""
+        self._match(wavefront)
+        return self.rest.apply(light, nodes_nm, grid, None, pose, lattice)
+
+    def uniform(
+        self,
+        light: ArrayLike,
+        nodes_nm: ArrayLike,
+        grid: PixelGrid,
+        wavefront: Wavefront | None = None,
+        pose: Pose | None = None,
+    ) -> Image:
+        """Return the image of an even sky, from ``rest``."""
+        self._match(wavefront)
+        return self.rest.uniform(light, nodes_nm, grid, None, pose)
+
+    def columns(
+        self,
+        offset_arcsec: ArrayLike,
+        diameter_arcsec: ArrayLike | None,
+        nodes_nm: ArrayLike,
+        grid: PixelGrid,
+        wavefront: Wavefront | None = None,
+        pose: Pose | None = None,
+    ) -> Image:
+        """Return the image of one source of unit light at each wavelength.
+
+        A point comes from ``rest``. A star, which has a diameter, is the delivered one.
+        """
+        wavefront = self._match(wavefront)
+        if diameter_arcsec is None:
+            return self.rest.columns(offset_arcsec, None, nodes_nm, grid, None, pose)
+        offset, diameter = as_float_leaf(offset_arcsec), as_float_leaf(diameter_arcsec)
+        nodes = self._check_nodes(nodes_nm, grid)
+        ways = self._expand(wavefront)
+
+        def at_node(nm):
+            seen, held = self._read(ways, nm, grid, pose)
+            if not self.is_light:
+                seen = jnp.sum(seen.real**2 + seen.imag**2, axis=(0, 1))
+            return seen.reshape(grid.shape), held
+
+        light, held = jax.lax.map(at_node, nodes)
+        words = jnp.where(held, 0, PIXEL_UNKNOWN)
+        same = self._is_delivered_size(diameter)
+        more, marks = jax.lax.cond(
+            same,
+            lambda: (jnp.zeros(light.shape), jnp.zeros(light.shape, jnp.int32)),
+            lambda: self._grow(offset, diameter, nodes, grid, pose),
+        )
+        placed = self._is_delivered_place(offset)
+        words = words | marks | jnp.where(same, 0, BLUR_LEFT_OUT)
+        words = words | jnp.where(self._is_beyond(wavefront), OUT_OF_LINEAR_RANGE, 0)
+        words = words | self.mark_source(placed, offset, diameter, grid, pose)
+        data = jnp.where(placed, light + more, 0.0)
+        shortest = self.grid.frame.lod_to_arcsec(self.band.low_nm)
+        return Image(data, words, grid, ("node",), "density", 1 / shortest)
+
+    def fields(
+        self,
+        offset_arcsec: ArrayLike,
+        diameter_arcsec: ArrayLike | None,
+        nodes_nm: ArrayLike,
+        grid: PixelGrid,
+        wavefront: Wavefront | None = None,
+        pose: Pose | None = None,
+    ) -> Array:
+        """Return the star's field, shape ``(Q, C, y, x)``, for a control loop or a law.
+
+        What :meth:`columns` would mark is an error here, and so is a star of another
+        size.
+        """
+        if diameter_arcsec is None:
+            self._match(wavefront)
+            return self.rest.fields(offset_arcsec, None, nodes_nm, grid, None, pose)
+        if self.is_light:
+            raise ValueError(
+                "this star was delivered as images, and they do not say what its field "
+                "is. A loop and a law of unknown starlight need the field"
+            )
+        if wavefront is not None and wavefront.spread_nm is not None:
+            raise ValueError("a field belongs to one wavefront, without a spread")
+        wavefront = self._match(wavefront)
+        good = self._is_delivered_place(as_float_leaf(offset_arcsec))
+        good = good & self._is_delivered_size(as_float_leaf(diameter_arcsec))
+        nodes = eqx.error_if(
+            self._check_nodes(nodes_nm, grid),
+            ~good | self._is_beyond(wavefront),
+            "the field was delivered for a star of another size or place, or for a "
+            "smaller wavefront",
+        )
+        ways = self._expand(wavefront)
+
+        def at_node(nm):
+            seen, held = self._read(ways, nm, grid, pose)
+            return seen[0], jnp.all(held)
+
+        seen, held = jax.lax.map(at_node, nodes)
+        return eqx.error_if(
+            seen, ~jnp.all(held), "the delivered field ends on the grid"
+        )
+
+    def compare(
+        self, wavefront: Wavefront | None = None, nm: float | None = None
+    ) -> StarComparison:
+        """Compare the starlight of the delivery with that of ``rest``.
+
+        This is the first thing to do with a delivery. Nothing else can show that it is
+        mirrored, or in another unit: every image would be drawn, and be wrong.
+
+        Args:
+            wavefront: The wavefront of the delivery, or None for all modes at zero.
+            nm: Wavelength, or None for the middle one that was delivered.
+
+        Returns:
+            For each orientation how alike the two are, and the ratio of their light.
+            Print it for the verdict.
+
+        Raises:
+            ValueError: If ``rest`` has no starlight of its own.
+        """
+        frame, pitch = self.grid.frame, np.hypot(*np.asarray(self.grid.basis))
+        if nm is None:
+            nm = float(self.wavelengths_nm[self.wavelengths_nm.size // 2])
+        # A square about the axis, which the eight orientations take to itself.
+        reach = float(np.min(np.abs(self.grid.extent()))) - 2 * pitch.max()
+        half = math.floor(reach / pitch.min())
+        count = (2 * half + 1,) * 2
+        square = PixelGrid.regular(count, float(pitch.min()), "lod", frame=frame)
+        square = square.to_arcsec(nm)
+        star = jnp.zeros(2), self.diameter_arcsec, jnp.array([nm]), square
+        mine, its = self.columns(*star, wavefront), self.rest.columns(*star)
+        mine, its = (
+            np.where(is_unknown(x.status), np.nan, x.data).reshape(count)
+            for x in (mine, its)
+        )
+        if not np.nansum(its) > 0:
+            raise ValueError(
+                "the optic for all other light has no starlight of its own here, so "
+                "nothing can be compared: look at a planet in both, or ask who made "
+                "them"
+            )
+        rows = [_liken(turn(mine), its) for turn in _ORIENTATIONS.values()]
+        return StarComparison(tuple(_ORIENTATIONS), *jnp.asarray(rows).T)
+
+    def _check_nodes(self, nodes_nm, grid) -> Array:
+        """Return the nodes, from which an image must be made for the check to run."""
+        if grid.unit != "arcsec":
+            raise ValueError("expected a grid in arcsec")
+        nodes, band = as_float_leaf(nodes_nm), self.band
+        known = within_band(nodes, band.low_nm, band.high_nm, xp=jnp)
+        return eqx.error_if(
+            nodes,
+            ~jnp.all(known),
+            f"the star was delivered for {band}, and a node is not",
+        )
+
+    def _is_delivered_place(self, offset) -> Array:
+        shortest = self.grid.frame.lod_to_arcsec(self.band.low_nm)
+        return offset @ offset <= (_SAME_ANGLE * shortest) ** 2
+
+    def _is_delivered_size(self, diameter) -> Array:
+        shortest = self.grid.frame.lod_to_arcsec(self.band.low_nm)
+        return jnp.abs(diameter - self.diameter_arcsec) <= _SAME_ANGLE * shortest
+
+    def _is_beyond(self, wavefront) -> Array:
+        """Say whether any mode is farther out than the line holds. NaN has its mark."""
+        square = wavefront.mean_nm**2
+        if wavefront.spread_nm is not None:
+            square = square + jnp.sum(wavefront.spread_nm**2, axis=1)
+        return jnp.any(square > self.reach_nm**2)
+
+    def _expand(self, wavefront) -> Array:
+        """Return the star at the mean, then its change along each column of the spread.
+
+        Shape ``(1 + R, L, C, y, x)``. Light is linear in its modes, so for images the
+        mean is all that counts.
+        """
+        mean = self.field + jnp.tensordot(wavefront.mean_nm, self.response, 1)
+        if wavefront.spread_nm is None or self.is_light:
+            return mean[None]
+        moves = jnp.tensordot(wavefront.spread_nm.T, self.response, 1)
+        return jnp.concatenate((mean[None], moves))
+
+    def _read(self, ways, nm, grid, pose) -> tuple[Array, Array]:
+        """Read samples ``(R, L, C, y, x)`` at one wavelength on a grid in arcsec.
+
+        Returns:
+            Values ``(R, C, y, x)``, per arcsec for a field and per square arcsec for
+            light, and where the samples reach.
+        """
+        knots, frame, power = self.wavelengths_nm, self.grid.frame, 1 + self.is_light
+        near = jax.vmap(lambda one: jnp.interp(nm, knots, one))(jnp.eye(knots.size))
+        stack = jnp.tensordot(near * (knots / nm) ** power, ways, (0, 1))
+        target = replace(grid, orientation=self.grid.orientation).to_lod(nm, frame)
+        upright = not (grid.basis[0][1] or grid.basis[1][0])
+        method = "cubic_spline" if upright else "cubic"
+        shift = None if pose is None else grid.shift_to_pixels(pose.shift_arcsec)
+        native = NativeImage(
+            stack, self.grid, ("way", "copy"), _DENSITY, "share of the light", method
+        )
+        seen = resample(native, target, shift_xy_px=shift).data
+        held = coverage(
+            self.grid,
+            target,
+            reconstruction=method,
+            measure=_DENSITY,
+            shift_xy_px=shift,
+        )
+        return seen / frame.lod_to_arcsec(nm) ** power, held
+
+    def _grow(self, offset, diameter, nodes, grid, pose) -> tuple[Array, Array]:
+        """Return what a star of this size adds to the delivered one, by ``rest``."""
+        shape = nodes.size, *grid.shape
+        wide, made_for = (
+            self.rest.columns(offset, size, nodes, grid, None, pose)
+            for size in (diameter, self.diameter_arcsec)
+        )
+        more = jnp.broadcast_to(wide.data - made_for.data, shape)
+        return more, jnp.broadcast_to(wide.status | made_for.status, shape)
+
+
+def _liken(mine, its) -> tuple[float, float]:
+    """Return how alike two images are, and the ratio of their light."""
+    both = np.isfinite(mine) & np.isfinite(its)
+    if not both.any():
+        raise ValueError("no pixel is known in both: is the wavefront within reach_nm?")
+    mine, its = (np.clip(x[both], 0.0, None) for x in (mine, its))
+    # The root keeps the brightest pixels from being all that counts.
+    likeness = np.corrcoef(np.sqrt(mine), np.sqrt(its))[0, 1]
+    return likeness, mine.sum() / its.sum()
+
+
+def star_from_series(
+    rest: AbstractOptics,
+    *,
+    grid: PixelGrid,
+    wavelengths_nm: ArrayLike,
+    times_s: ArrayLike,
+    held: str,
+    diameter_arcsec: ArrayLike,
+    fields: ArrayLike | None = None,
+    images: ArrayLike | None = None,
+    left_out: float = 1e-8,
+    name: str = "series",
+    band: Band | None = None,
+) -> tuple[DeliveredStar, WavefrontHistory]:
+    """Turn the star's field or image at each time into an optic and a history.
+
+    Any series is a mixture of a few patterns, with coefficients that change. The
+    patterns become the modes of the optic, called ``"series 0"``, ``"series 1"`` and so
+    on from the strongest, and the coefficients the history. One nm of such a mode is
+    one standard deviation of it in the series. A walk of 10 modes in 200 fields was
+    held by 12 patterns to 6e-4 of the light in the worst pixel, and its images by 39.
+
+    **Images do not hold the field.** They give the light, the frames, the counts, and a
+    law in which the series is known, or has an error that adds as light. They do not
+    say how the starlight answers a mirror or another drift, nor how it adds to
+    starlight that nobody predicts. These need the field, and are refused.
+
+    **The series is all that is known.** A wavefront beyond its largest coefficients
+    carries ``OUT_OF_LINEAR_RANGE``. For an error on top of it, or a scale that is
+    fitted, say yourself how far it holds: ``dataclasses.replace(star, reach_nm=...)``.
+
+    Args:
+        rest: The optic for all light but the star's.
+        grid: Samples in lambda/D at each wavelength.
+        wavelengths_nm: Wavelengths, shape ``(L,)``.
+        times_s: Time of each sample in seconds from the epoch of the scene, or with
+            ``held="bins"`` the ``T + 1`` edges between them.
+        held: As for :class:`~optixstuff.history.WavefrontHistory`: ``"linear"`` for
+            samples at an instant, ``"bins"`` for means over a bin, such as the frames
+            of a video.
+        diameter_arcsec: Diameter of the star that they were made for.
+        fields: Fields as :class:`DeliveredStar` has them, shape ``(T, L, C, ny, nx)``.
+        images: In place of them, light per square lambda/D, shape ``(T, L, ny, nx)``.
+        left_out: Share of the changes of the series that the modes may leave out.
+        name: Name of the modes. Two cameras of one observatory cannot have a series
+            each.
+        band: As for :class:`DeliveredStar`.
+    """
+    if (fields is None) == (images is None):
+        raise ValueError("give either fields or images")
+    is_light = fields is None
+    if is_light:
+        samples = as_float_leaf(images)
+        samples = samples[:, :, None] if samples.ndim == 4 else samples[None]
+    else:
+        samples = as_complex_leaf(fields)
+    if samples.ndim != 5 or len(samples) < 2:
+        raise ValueError(
+            "expected at least two samples, fields (T, L, C, ny, nx) or images "
+            f"(T, L, ny, nx), got the shape {np.shape(images if is_light else fields)}"
+        )
+    if not 0 < left_out < 1:
+        raise ValueError("left_out is a share between 0 and 1")
+    mean = jnp.mean(samples, axis=0)
+    away = (samples - mean).reshape(len(samples), -1)
+    # The coefficients are real, so the two parts of a field are two pixels.
+    power, turn = eigh((away @ away.conj().T).real)
+    power, turn = np.asarray(power)[::-1], np.asarray(turn)[:, ::-1]
+    light = float(jnp.sum(jnp.abs(samples) ** 2))
+    if not np.sum(power) > (8 * np.finfo(float).eps) ** 2 * light:
+        raise ValueError("all samples of the series are the same: it has no history")
+    missing = 1 - np.cumsum(power) / np.sum(power)
+    count = 1 + int(np.argmax(missing <= max(left_out, 4 * np.finfo(float).eps)))
+    nm = np.sqrt(len(samples)) * turn[:, :count]
+    response = jnp.tensordot(nm.T, away, 1) / len(samples)
+    names = tuple(f"{name} {i}" for i in range(count))
+    star = DeliveredStar(
+        rest,
+        grid=grid,
+        wavelengths_nm=wavelengths_nm,
+        names=names,
+        field=mean,
+        response=response.reshape(count, *mean.shape),
+        reach_nm=(1 + _ROOM) * np.max(np.abs(nm), axis=0),
+        diameter_arcsec=diameter_arcsec,
+        band=band,
+        is_light=is_light,
+    )
+    return star, WavefrontHistory(names, times_s, nm, held)
