@@ -1,5 +1,7 @@
 """The record of a measured spectrum: what it expects, joins, hands on and refuses."""
 
+import textwrap
+
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -75,6 +77,11 @@ def test_a_model_at_the_nodes_is_refused():
     for grid in (np.r_[600.0, RULE.nodes_nm, 640.0], np.linspace(600, 640, 9)):
         with pytest.raises(ValueError, match="finer grid"):
             spectrum.expected((grid, np.ones_like(grid)))
+    fine = np.linspace(600, 640, 2001)
+    hole = np.where(np.arange(fine.size) == 100, np.nan, fine)
+    for grid, what in ((hole, "NaN"), (fine[::-1], "turn it around")):
+        with pytest.raises(ValueError, match=what):
+            spectrum.expected((grid, np.ones_like(grid)))
     with pytest.raises(ValueError, match="cover"):
         fine = np.linspace(601, 640, 400)
         spectrum.expected((fine, np.ones_like(fine)))
@@ -104,7 +111,10 @@ def test_joined_spectra_keep_every_channel_and_share_a_level():
 
 
 def test_the_arrays_hold_the_same_likelihood():
-    """Fails if a response, a level, the covariance or the order of rows is wrong."""
+    """Fails if a response, a level, the covariance or the order of rows is wrong.
+
+    The lines at the end of the description are run as they stand there.
+    """
     a = Spectrum((measurement("a", ("x",), ("dust", "sky"), 1),))
     b = Spectrum((measurement("b", ("y",), ("dust",), 2),))
     both = a.add(b)
@@ -116,7 +126,7 @@ def test_the_arrays_hold_the_same_likelihood():
     at = np.array([0.4, -0.2])
 
     def chi2(model):
-        expected = out["response_per_photon_per_s_m2_nm"] @ np.asarray(model(grid))
+        expected = out["response"] @ np.asarray(model(grid))
         miss = values - expected - out["level_design"] @ at
         factor = both.likelihood(model)
         theirs = factor.rows @ (at - factor.point) - factor.rhs
@@ -124,6 +134,14 @@ def test_the_arrays_hold_the_same_likelihood():
 
     mine, theirs = zip(chi2(line(611.0)), chi2(line(630.0, 5.0)), strict=True)
     np.testing.assert_allclose(mine, theirs, rtol=1e-6)
+    lines = textwrap.dedent(Spectrum.as_arrays.__doc__.split("::\n")[1])
+    found, due = [], []
+    for model in (line(611.0), line(630.0, 5.0)):
+        given = {"np": np, "a": out, "f": np.asarray(model(grid))}
+        exec(lines, given)
+        found.append(given["log_likelihood"])
+        due.append(both.likelihood(model).marginalize(()).constant)
+    np.testing.assert_allclose(np.diff(found), np.diff(due), rtol=1e-6)
     star = out["star_flux_photon_per_s_m2_nm"]
     responses = np.concatenate(
         [np.asarray(m._responses[:2]) for m in both.measurements]
@@ -161,6 +179,7 @@ def test_parts_that_do_not_belong_together_are_refused():
         rule=RULE,
         window_s=(0.0, 1.0),
         parent="x",
+        target="a",
         star=np.ones(nodes),
         held=np.zeros(nodes),
         levels={"dust": np.ones((3, 4))},
