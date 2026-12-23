@@ -49,56 +49,41 @@ _SAME_CUTOFF = 1e-12  # tol: algorithm, rounding of one cutoff worked out twice
 
 
 class Support(eqx.Module):
-    """An estimate of how much of a source's light falls far from the source.
+    """The reach of a source's light, for a source that an optic cannot place.
 
-    For a source of unit light, the image is about ``leak_estimate_per_arcsec2`` or
-    less everywhere beyond ``radius_arcsec`` from the place where the source belongs.
-    **It is not a bound.** An optic can only try some positions, wavelengths and
-    wavefronts, and a source just outside its data can be worse than all of them. Far
-    from the source it is a great overestimate, because the light of a real pupil falls
-    with the distance.
-
-    An optic uses the radius for a source that it cannot place: inside it the image is
-    unknown, and outside it the light is left out. A reader that needs a guarantee
-    treats everything that is left out as unknown.
+    Inside the radius the image of such a source is unknown, and outside it the light
+    is left out. **It is not a bound.** The light of a real pupil falls with the
+    distance but does not end, so a reader that needs a guarantee treats everything
+    that is left out as unknown.
 
     A value that is not finite or is negative estimates nothing. It is refused, or, in
     a compiled function, taken as infinite.
 
     Attributes:
         radius_arcsec: Radius in arcsec inside which nothing is said.
-        leak_estimate_per_arcsec2: Largest density expected beyond the radius, for unit
-            light.
-        basis: How the estimate was made and what it covers, for a person to read: the
-            positions, wavelengths and wavefronts that were tried, and any margin.
+        basis: How the radius was chosen, for a person to read.
     """
 
     radius_arcsec: Array
-    leak_estimate_per_arcsec2: Array
     basis: str = eqx.field(static=True)
 
-    def __init__(self, radius_arcsec, leak_estimate_per_arcsec2, basis):
-        """Store an estimate and where it comes from.
+    def __init__(self, radius_arcsec, basis):
+        """Store a radius and where it comes from.
 
         Args:
             radius_arcsec: Radius in arcsec.
-            leak_estimate_per_arcsec2: Density beyond the radius for unit light.
-            basis: How the estimate was made and what it covers.
+            basis: How the radius was chosen.
         """
         if not isinstance(basis, str) or not basis.strip():
-            raise ValueError("basis must say how the estimate was made")
+            raise ValueError("basis must say how the radius was chosen")
         self.basis = basis
-        for name, value in (
-            ("radius_arcsec", radius_arcsec),
-            ("leak_estimate_per_arcsec2", leak_estimate_per_arcsec2),
-        ):
-            value = _as_float64(value)
-            if value.shape != ():
-                raise ValueError(f"{name} must be one number")
-            if is_concrete(value) and not 0 <= float(value) < np.inf:
-                raise ValueError(f"{name} must be finite and not negative")
-            known = (value >= 0) & (value < jnp.inf)
-            setattr(self, name, jnp.where(known, value, jnp.inf))
+        value = _as_float64(radius_arcsec)
+        if value.shape != ():
+            raise ValueError("radius_arcsec must be one number")
+        if is_concrete(value) and not 0 <= float(value) < np.inf:
+            raise ValueError("radius_arcsec must be finite and not negative")
+        known = (value >= 0) & (value < jnp.inf)
+        self.radius_arcsec = jnp.where(known, value, jnp.inf)
 
 
 class AbstractOptics(eqx.Module):
@@ -127,14 +112,11 @@ class AbstractOptics(eqx.Module):
         diameter_m: Width of the telescope's pupil that the optic is drawn for, in m, a
             fixed number, or None for an optic that does not say. Its masks, grids and
             tables are in units of it.
-        support: An estimate of how far the light of a source reaches, or None if the
-            optic has none, and then a source without a place makes the whole image
-            unknown. A field or a property. One that follows from a mask that a fit or
-            a design changes should be a property, so that it changes too.
+        support: How far the light of a source that cannot be placed reaches.
     """
 
     diameter_m: eqx.AbstractVar[float | None]
-    support: eqx.AbstractVar[Support | None]
+    support: eqx.AbstractVar[Support]
 
     @abstractmethod
     def columns(
@@ -491,21 +473,17 @@ class AbstractOptics(eqx.Module):
 
         Returns:
             Words of shape ``grid.shape``. They are zero for a source that is placed.
-            Otherwise the light is left out everywhere, and unknown inside the support
-            or, without a support, everywhere.
+            Otherwise the light is left out everywhere, and unknown inside the support.
         """
-        far = jnp.zeros(grid.shape, bool)
-        support = self.support
-        if support is not None:
-            center = _as_float64(offset_arcsec)
-            if pose is not None:
-                center = center + pose.shift_arcsec
-            radius = support.radius_arcsec
-            if diameter_arcsec is not None:
-                radius = radius + _as_float64(diameter_arcsec) / 2
-            x, y = grid.coordinates()
-            far = jnp.hypot(x - center[0], y - center[1]) > radius
-            # Nobody knows how far away a position is that is not finite.
-            far = far & jnp.all(jnp.isfinite(center))
+        center = _as_float64(offset_arcsec)
+        if pose is not None:
+            center = center + pose.shift_arcsec
+        radius = self.support.radius_arcsec
+        if diameter_arcsec is not None:
+            radius = radius + _as_float64(diameter_arcsec) / 2
+        x, y = grid.coordinates()
+        far = jnp.hypot(x - center[0], y - center[1]) > radius
+        # Nobody knows how far away a position is that is not finite.
+        far = far & jnp.all(jnp.isfinite(center))
         missing = jnp.where(far, SOURCE_LEFT_OUT, SOURCE_LEFT_OUT | SOURCE_UNKNOWN)
         return jnp.where(placed, 0, missing).astype(jnp.int32)

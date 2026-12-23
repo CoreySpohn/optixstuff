@@ -173,7 +173,7 @@ class Delivered(AbstractOptics):
 
     source: ToyCoronagraph
     nodes_nm: jax.Array = eqx.field(converter=jnp.asarray)
-    support: Support | None
+    support: Support
     diameter_m: None = None
 
     def columns(self, offset_arcsec, diameter_arcsec, nodes_nm, grid, *options):
@@ -193,14 +193,13 @@ class Delivered(AbstractOptics):
 
 
 @pytest.mark.medium(reason="several hundred images, and apply six times")
-@pytest.mark.parametrize("support", [TOY.support, None], ids=["support", "none"])
-def test_an_optic_with_fixed_nodes_and_no_options_passes(support):
-    """Fails if the shared test needs a node axis, an option or a support.
+def test_an_optic_with_fixed_nodes_and_no_options_passes():
+    """Fails if the shared test needs a node axis or an option.
 
     It uses the ``apply`` and ``uniform`` of the base class.
     """
     rule = BandRule.from_band(BAND, order=3)
-    optics = Delivered(TOY, rule.nodes_nm, support)
+    optics = Delivered(TOY, rule.nodes_nm, TOY.support)
     check_optics(
         optics,
         GRID,
@@ -281,7 +280,7 @@ def test_mark_source_follows_the_pose_and_the_diameter():
     A position that is not finite has to leave the whole image unknown.
     """
     grid = PixelGrid.regular((1, 9), 1.0, "arcsec")
-    optics = Delivered(TOY, RULE.nodes_nm, Support(1.0, 0.0, "none"))
+    optics = Delivered(TOY, RULE.nodes_nm, Support(1.0, "none"))
 
     def unknown(*args, at=(1.0, 0.0), placed=False):
         words = optics.mark_source(placed, jnp.array(at), *args)
@@ -299,38 +298,24 @@ def test_mark_source_follows_the_pose_and_the_diameter():
 
 def test_a_support_that_estimates_nothing_is_refused_or_infinite():
     """Fails if a bad estimate passes as a small one, also when it is traced."""
-    for bad in ((-1.0, 0.0), (1.0, np.inf), (np.nan, 0.0), ([1.0, 2.0], 0.0)):
+    for bad in (-1.0, np.inf, np.nan, [1.0, 2.0]):
         with pytest.raises(ValueError, match="must be"):
-            Support(*bad, "a test")
+            Support(bad, "a test")
     with pytest.raises(ValueError, match="basis"):
-        Support(1.0, 0.0, " ")
+        Support(1.0, " ")
 
     @jax.jit
-    def traced(radius, leak):
-        support = Support(radius, leak, "x")
-        return support.radius_arcsec, support.leak_estimate_per_arcsec2
+    def traced(radius):
+        return Support(radius, "x").radius_arcsec
 
-    assert traced(1.0, 2.0) == (1.0, 2.0)
-    assert traced(-1.0, np.nan) == (np.inf, np.inf)
-
-
-def test_the_support_of_the_toy_follows_its_rings():
-    """Fails if the estimate is less than twice the rings, or far above them.
-
-    It is twice the envelope of the rings at 4 lambda/D, and the first ring beyond that
-    touches the envelope a little farther out.
-    """
-    nm = BAND.high_nm
-    far = np.linspace(4.0, 60.0, 5601) * lambda_d_to_arcsec(1.0, nm, 6.0)
-    top = (float(TOY.period_arcsec) / 2, 0.0)
-    rings = closed_form(TOY, top, nm, top[0] + far, 0.0)
-    assert 2 < TOY.support.leak_estimate_per_arcsec2 / rings.max() < 4
+    assert traced(1.0) == 1.0
+    assert traced(-1.0) == traced(np.nan) == np.inf
 
 
 def test_the_toy_can_be_designed():
     """Fails if the mask or the stop cannot be differentiated through every method.
 
-    The sky and the support have to follow the stop, because nothing is stored.
+    The sky has to follow the stop, because nothing is stored.
     """
 
     def reads(period, stop):
@@ -339,7 +324,6 @@ def test_the_toy_can_be_designed():
         return (
             toy.columns(OFFSET, None, RULE.nodes_nm, GRID).data[:, 8, 12:] * LOD**2,
             toy.uniform(light, RULE.nodes_nm, GRID).data[0] * 1e11,
-            toy.support.leak_estimate_per_arcsec2 * LOD**2,
         )
 
     check_grads(reads, (12.0, 0.8), order=1, modes=("fwd", "rev"), atol=1e-6, rtol=1e-6)
