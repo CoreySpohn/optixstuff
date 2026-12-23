@@ -131,11 +131,8 @@ class ToyCoronagraph(AbstractOptics):
 
     def far_transmission(self, x_arcsec, y_arcsec) -> Array:
         """Return the square of the mask, which goes on over all of the sky."""
-        turn = two_pi * jnp.asarray(x_arcsec) / self.period_arcsec
-        passed = ((1 - jnp.cos(turn)) / 2) ** 2
-        return jnp.broadcast_to(
-            passed, jnp.broadcast_shapes(turn.shape, y_arcsec.shape)
-        )
+        x, _ = jnp.broadcast_arrays(x_arcsec, y_arcsec)
+        return ((1 - jnp.cos(two_pi * x / self.period_arcsec)) / 2) ** 2
 
     def _accept(self, nodes_nm, grid, wavefront) -> tuple[Array, Wavefront | None]:
         """Return the nodes and the matched wavefront, or refuse them."""
