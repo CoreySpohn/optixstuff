@@ -11,12 +11,20 @@ import pytest
 from hwoutils.precision import PrecisionError
 from hwoutils.testing import ulps
 from jax.test_util import check_grads
+from numpy.polynomial import Legendre
 
 from optixstuff import light
 from optixstuff.grids import Image as Samples
 from optixstuff.grids import Measure, PixelGrid, SkyOrientation, resample
-from optixstuff.light import BandRule, Image, Pose, Wavefront
-from optixstuff.spectral import Band
+from optixstuff.light import (
+    BandRule,
+    Image,
+    Passband,
+    Pose,
+    Wavefront,
+    as_passband,
+)
+from optixstuff.spectral import Band, Knots, Transmission
 from optixstuff.status import NONFINITE
 
 GRID = PixelGrid.regular((4, 5), 0.1, "arcsec")
@@ -719,3 +727,135 @@ def test_only_a_rule_that_left_the_number_open_gets_nodes():
         BandRule.from_band(BAND, field_lod=3),
     ):
         assert said.reaching(60.0) is said
+
+
+CURVE_NM = np.linspace(490.0, 570.0, 161)
+"""Knots of a filter with structure, half a nm apart, beyond the band on both sides."""
+SPECTRUM_NM = np.linspace(499.0, 561.0, 300)
+
+
+def _curve(moved=0.0):
+    """A filter with ripples that is dark in its middle, at its knots."""
+    x = (CURVE_NM - moved - 530.0) / 30.0
+    return np.where(abs(x) < 0.95, 1 + 0.3 * np.sin(25 * x), 0) * (abs(x) > 0.2)
+
+
+def _whole(passed, spectrum, image):
+    """The integral of three functions of wavelength, on cells between all knots."""
+    edges = np.unique([500.0, 560.0, *CURVE_NM, *SPECTRUM_NM])
+    edges = edges[(edges >= 500.0) & (edges <= 560.0)]
+    unit, weight = np.polynomial.legendre.leggauss(10)
+    half = np.diff(edges)[:, None] / 2
+    x = edges[:-1, None] + half * (unit + 1)
+    light = np.interp(x, CURVE_NM, passed) * np.interp(x, SPECTRUM_NM, spectrum)
+    return np.sum(half * weight * light * image(x))
+
+
+@vv.case("spectral-quadrature", "code-verification")
+@pytest.mark.parametrize(("order", "breaks_nm"), [(3, ()), (12, ()), (3, (512, 531))])
+def test_a_passband_keeps_the_light_of_spectrum_and_filter(order, breaks_nm):
+    """Every polynomial below the order keeps its sum, with a slope for every value.
+
+    The spectrum has lines and the filter ripples, and it is dark in the middle, over
+    a whole piece in the last case. It has also moved by 4 nm since the nodes were
+    placed. The slope in one value of the filter is the light under its two flanks,
+    whatever the nodes. The allowance is what a parabola leaves of the polynomial of
+    twelve nodes over a cell.
+    """
+    rng = np.random.default_rng(0)
+    spectrum = 1 - 0.9 * (rng.random(300) > 0.7)
+    rule = BandRule.from_band(BAND, order=order, breaks_nm=breaks_nm)
+    rule = rule.following(CURVE_NM, _curve())
+
+    @jax.jit
+    def light(passed, powers):
+        curve = Transmission(CURVE_NM, passed)
+        seen = Passband(rule, curve, CURVE_NM)
+        flux = seen.moments(
+            lambda nm: jnp.interp(nm, SPECTRUM_NM, spectrum), SPECTRUM_NM, 1
+        )
+        return powers @ (seen.weights_nm * seen.response * flux), seen.response
+
+    images = [Legendre.basis(d, domain=[500.0, 560.0]) for d in range(order)]
+    powers = np.stack([image(rule.nodes_nm) for image in images])
+    for passed in (_curve(), _curve(4.0)):
+        got, response = light(passed, powers)
+        want = [_whole(passed, spectrum, image) for image in images]
+        np.testing.assert_allclose(got, want, rtol=0, atol=1e-9 * want[0])
+        flat = _whole(passed, np.ones(300), images[0])
+        np.testing.assert_allclose(rule.weights_nm @ response, flat, rtol=1e-12)
+    # The filter is dark at some of these knots, and light can still appear there.
+    slope = jax.grad(lambda passed: light(passed, powers)[0][0])(_curve())
+    for i in (30, 80, 121):
+        one = _whole(np.eye(1, 161, i)[0], spectrum, images[0])
+        np.testing.assert_allclose(slope[i], one, rtol=1e-9)
+
+
+def test_nodes_go_where_a_filter_passes_light():
+    """Gauss nodes of the filter hold twice the degree for light without lines.
+
+    A flat filter moves nothing, and neither does another scale. Fails too if the rule
+    then passes for that of an ideal filter, or bare nodes are moved.
+    """
+    rule = BandRule.from_band(BAND, order=4)
+    placed = rule.following(CURVE_NM, _curve())
+    _same(placed.weights_nm.sum(), 60.0)
+    flat = _whole(_curve(), np.ones(300), lambda x: 1 + 0 * x) / 60.0
+    for degree in range(8):
+        image = Legendre.basis(degree, domain=[500.0, 560.0])
+        want = _whole(_curve(), np.ones(300), image) / flat
+        got = placed.weights_nm @ image(placed.nodes_nm)
+        np.testing.assert_allclose(got, want, rtol=0, atol=1e-4)
+    assert placed.pieces == rule.pieces and placed.of_instrument
+    assert placed.following(CURVE_NM, 0.3 * _curve()) is placed
+    assert rule.following([400.0, 700.0], [0.4, 0.4]) is rule
+    assert rule.following([400.0, 450.0], [0.4, 0.4]) is rule
+    for few in (placed.coarse(2), placed.subset(2), placed.reaching(50.0)):
+        assert few.of_instrument
+    with pytest.raises(ValueError, match="bare nodes"):
+        BandRule(rule.nodes_nm, rule.weights_nm, BAND).following(CURVE_NM, _curve())
+
+
+def test_the_rule_of_an_instrument_is_no_passband():
+    """Fails if a sky could be read as if the filter passed all light."""
+    rule = BandRule.from_band(BAND)
+    ideal = as_passband(rule)
+    _same(ideal.response, np.ones(4))
+    _same(ideal.moments(lambda nm: nm), rule.nodes_nm, 64)
+    assert as_passband(ideal) is ideal
+    with pytest.raises(ValueError, match=r"ready\.passband"):
+        as_passband(rule.owned())
+    with pytest.raises(ValueError, match="needs the curve"):
+        Passband(rule.owned())
+    with pytest.raises(TypeError, match="Passband"):
+        as_passband(BAND)
+    bare = Passband(BandRule(rule.nodes_nm, rule.weights_nm, BAND))
+    _same(bare.moments(lambda nm: nm), rule.nodes_nm)
+    with pytest.raises(ValueError, match="pieces"):
+        bare.moments(lambda nm: nm, [530.0])
+    with pytest.raises(ValueError, match="leaves the table"):
+        ideal.moments(lambda nm: nm, Knots([510.0, 560.0]), 1)
+
+
+@pytest.mark.parametrize("line_nm", [505.0, 531.0, 552.0])
+def test_a_line_shortens_the_reach(line_nm):
+    """The reach of one line, against the ring at the line less the one from the nodes.
+
+    A ring at ``s`` lambda/D has the phase ``2 pi s 530 / nm``. The nodes give a line
+    the polynomials of the nodes at its wavelength. Smooth light keeps the reach.
+    """
+    rule = BandRule.from_band(BAND, order=8)
+    seen = Passband(rule)
+    assert seen.held_lod(lambda nm: 1 / nm) == rule.held_lod()
+    width = 0.01
+    knots = line_nm + width * np.linspace(-1, 1, 9)
+    reach = seen.held_lod(
+        lambda nm: jnp.where(abs(nm - line_nm) < width, 1.0, 0.0), knots, 0
+    )
+    q = rule.nodes_nm
+    share = [np.prod((line_nm - q[q != x]) / (x - q[q != x])) for x in q]
+    s = np.linspace(0, rule.held_lod(), 65)[:, None]
+    ring = np.exp(2j * np.pi * s * 530.0 / q) @ share
+    off = np.abs(ring - np.exp(2j * np.pi * s[:, 0] * 530.0 / line_nm)) > 0.035
+    np.testing.assert_allclose(reach, s[np.argmax(off) - 1, 0], rtol=1e-12)
+    assert 0 < reach < 0.9 * rule.held_lod()

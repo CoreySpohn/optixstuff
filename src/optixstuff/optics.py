@@ -438,7 +438,7 @@ class AbstractOptics(eqx.Module):
         rule, and only the optics run on the few nodes::
 
             few = optics.coarse(rule, n)
-            light = few.condense(sky.flux(rule.nodes_nm))  # (Q, ...) to (n, ...)
+            light = few.condense(flux * passband.response)  # (Q, ...) to (n, ...)
             columns = optics.columns(offset, None, few.nodes_nm, grid)
             image = columns.weigh("node", few.weights_nm * light)
 

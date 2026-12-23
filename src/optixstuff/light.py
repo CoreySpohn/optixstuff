@@ -1,7 +1,8 @@
 """Sampled light: images that say what is unknown, and what an optic is told.
 
 ``Image`` holds values on a pixel grid together with a status word per value.
-``BandRule`` is the wavelength rule of one band, ``Wavefront`` what an exposure adds
+``BandRule`` is the wavelength rule of one band, and ``Passband`` that rule with what an
+instrument makes of light at every wavelength. ``Wavefront`` is what an exposure adds
 to the wavefront of an optic, and ``Pose`` where the detector sits. ``Lattice`` reads
 values between the points on which they are known, and puts light onto those points.
 
@@ -10,7 +11,7 @@ them stop a read. A value that is not finite always carries ``NONFINITE``, which
 """
 
 import math
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from operator import index
 from typing import Literal, Self
@@ -44,7 +45,10 @@ from jaxtyping import Array, ArrayLike
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import (
     Band,
+    Knots,
+    ProductEdges,
     Quadrature,
+    Reduction,
     SpectralBreaks,
     gauss_legendre_cells,
 )
@@ -57,8 +61,10 @@ __all__ = [
     "BandRule",
     "Image",
     "Lattice",
+    "Passband",
     "Pose",
     "Wavefront",
+    "as_passband",
     "is_left_out",
     "is_unknown",
 ]
@@ -71,6 +77,13 @@ _RIDGE = 1e-11  # tol: algorithm, keeps the solve for the weights of a lattice b
 _RING_ERROR = 0.035  # tol: physical, error of a ring that a rule still holds
 _NODES = 4
 """Nodes per piece of a rule whose caller did not say, before any that are added."""
+_SMOOTH = 4
+_SMOOTH_CELLS = 16
+"""A smooth function counts as a polynomial of that degree over a cell that is no wider
+than this part of the band. Planck's law is then right to 1e-9 where it falls by a
+factor of a thousand across the band."""
+_FAINT = 1e-6  # tol: algorithm, share of its mean that a curve keeps where it is zero
+_JUMP_NM = 1e-7  # tol: algorithm, over which a curve falls to zero beyond its table
 
 
 def _check_axes(names) -> None:
@@ -284,11 +297,30 @@ def _cycles_held(n: int) -> float:
     return math.exp(log / (2 * n)) / (2 * math.pi)
 
 
-class BandRule(eqx.Module):
-    """Wavelength nodes and weights that integrate over one band.
+def _gauss(points, weights, n, center, half):
+    """Return the Gauss nodes and weights of a sum, and the shares of its terms."""
+    # Multiplication by wavelength, restricted to the polynomials of degree below n, has
+    # the Gauss nodes as eigenvalues (Golub and Welsch 1969). The columns are Chebyshev
+    # polynomials times the root of the weights.
+    scaled, root = (points - center) / half, np.sqrt(weights)
+    columns = [root, scaled * root]
+    for _ in range(2, n):
+        columns.append(2 * scaled * columns[-1] - columns[-2])
+    basis, _ = np.linalg.qr(np.stack(columns[:n], axis=1))
+    nodes, vectors = np.linalg.eigh(basis.T @ (scaled[:, None] * basis))
+    # Column i is the root of the weights times the polynomial that is zero at every
+    # node but the i-th, up to a factor, which its own sum removes.
+    columns = basis @ vectors
+    sums = root @ columns
+    return center + half * nodes, sums**2, (root[:, None] * columns / sums).T
 
-    The weights carry the width of the band and nothing else. Throughput and
-    detector response are factors of the integrand, evaluated at the nodes.
+
+class BandRule(eqx.Module):
+    """The wavelengths at which images of one band are drawn, and their weights.
+
+    By itself it is the rule of an ideal filter: the weights carry the width of the band
+    and nothing else. What a real filter and a detector pass is on the
+    :class:`Passband`, which an instrument makes from its rule.
 
     The rule holds fixed numbers and no traced ones. They are known inside a compiled
     function, and another rule compiles another program.
@@ -304,6 +336,9 @@ class BandRule(eqx.Module):
             order, or None for a rule built from bare nodes and for a coarse one.
         open: Whether nobody said how many nodes to take, so that whoever knows how
             far from the source the rule is read may add some, with :meth:`reaching`.
+        of_instrument: Whether this is the rule of an instrument. It then says where
+            that instrument draws its images, and not how much light it passes. A sky
+            is read with the instrument's passband, and refuses this rule.
     """
 
     band: Band = eqx.field(static=True)
@@ -312,6 +347,7 @@ class BandRule(eqx.Module):
     _weights: HostGrid = eqx.field(static=True)
     _shares: HostTable | None = eqx.field(static=True)
     open: bool = eqx.field(static=True)
+    of_instrument: bool = eqx.field(static=True)
 
     def __init__(
         self,
@@ -321,6 +357,7 @@ class BandRule(eqx.Module):
         pieces: tuple[tuple[float, float, int], ...] | None = None,
         shares: ArrayLike | None = None,
         open: bool = False,
+        of_instrument: bool = False,
     ):
         """Store the numbers of a rule, which cannot be traced.
 
@@ -332,11 +369,13 @@ class BandRule(eqx.Module):
             pieces: Layout of the Gauss-Legendre pieces, or None.
             shares: For a coarse rule, its :attr:`_held_shares`.
             open: Whether :meth:`reaching` may add nodes.
+            of_instrument: Whether the rule is that of an instrument, which sets it.
         """
         require_float64("a band rule")
         if np.ndim(nodes_nm) != 1 or np.shape(nodes_nm) != np.shape(weights_nm):
             raise ValueError("nodes_nm and weights_nm must both have shape (Q,)")
         self.band, self.pieces, self.open = band, pieces, open
+        self.of_instrument = of_instrument
         self._nodes, self._weights = HostGrid(nodes_nm), HostGrid(weights_nm)
         self._shares = None if shares is None else HostTable(shares, np.float64)
 
@@ -417,6 +456,10 @@ class BandRule(eqx.Module):
             open=unsaid,
         )
 
+    def owned(self) -> "BandRule":
+        """Return this rule as that of an instrument, whose constructor asks for it."""
+        return self._changed(self.nodes_nm, self.weights_nm, of_instrument=True)
+
     def held_lod(self) -> float:
         """Return the largest separation that the nodes hold, in lambda/D.
 
@@ -425,6 +468,9 @@ class BandRule(eqx.Module):
         Gauss quadrature on ``cos(2 pi c x)`` stays at or below 3.5 percent: ``c`` is
         0.6 for two nodes, 1.5 for four and 4.4 for ten. The error grows steeply
         beyond.
+
+        It is for light that is smooth, or has many lines. For a source with much of its
+        light in one line see :meth:`Passband.held_lod`.
         """
         low, high = self.band.low_nm, self.band.high_nm
         pieces = self.pieces or ((low, high, self.nodes_nm.size),)
@@ -453,7 +499,53 @@ class BandRule(eqx.Module):
             pieces.append((a, b, n))
             parts.append(gauss_legendre_cells((a, b), n))
         nodes, weights = (np.concatenate(x) for x in zip(*parts, strict=True))
-        return BandRule(nodes, weights, self.band, tuple(pieces))
+        return self._changed(nodes, weights, pieces=tuple(pieces), open=False)
+
+    def following(self, wavelength_nm: ArrayLike, passed: ArrayLike) -> "BandRule":
+        """Return the rule with its nodes placed for light that a curve lets pass.
+
+        Each piece keeps its number of nodes. They are those of Gauss for the curve as
+        the weight, so none is spent where hardly any light passes, and the image of a
+        star with a smooth spectrum is right with the fewest images. The weights hold
+        the shape of the curve, scaled to the width of the band.
+
+        The curve only decides where images are drawn. How much light there is comes
+        from the live curve of a :class:`Passband`, so a curve that has moved since
+        leaves the light right.
+
+        Args:
+            wavelength_nm: Increasing wavelengths of the curve in nm, fixed numbers.
+            passed: Its values there, linear between them and zero beyond. Their scale
+                does not matter.
+
+        Returns:
+            The rule, now that of an instrument, as its weights are not those of an
+            ideal filter. A curve that is flat over the band, or passes nothing there,
+            leaves it as it is.
+        """
+        if self.pieces is None:
+            raise ValueError("a rule of bare nodes has no pieces to place nodes in")
+        nm, passed = np.asarray(wavelength_nm, float), np.asarray(passed, float)
+        nm = np.concatenate(([nm[0] - _JUMP_NM], nm, [nm[-1] + _JUMP_NM]))
+        passed = np.concatenate(([0.0], passed, [0.0]))
+        low, high = self.band.low_nm, self.band.high_nm
+        knots = [edge for piece in self.pieces for edge in piece[:2]]
+        knots = np.unique([*knots, *nm[(nm > low) & (nm < high)]])
+        passed = np.interp(knots, nm, passed, left=0.0, right=0.0)
+        mean = np.trapezoid(passed, knots) / self.band.width_nm
+        if not mean > 0 or same(passed.min(), passed.max()):
+            return self
+        passed = (passed / mean + _FAINT) / (1 + _FAINT)
+        parts = []
+        for a, b, n in self.pieces:
+            edges = knots[(knots >= a) & (knots <= b)]
+            x, w = gauss_legendre_cells(edges, n + 1)
+            w = w * np.interp(x, knots, passed)
+            parts.append(_gauss(x, w, n, (a + b) / 2, (b - a) / 2)[:2])
+        nodes, weights = (np.concatenate(x) for x in zip(*parts, strict=True))
+        if np.all(same([nodes, weights], [self.nodes_nm, self.weights_nm])):
+            return self  # another scale of the same curve, up to rounding
+        return self._changed(nodes, weights, of_instrument=True)
 
     def coarse(self, n: int) -> "BandRule":
         """Return the Gauss rule with ``n`` nodes of this rule's own sums.
@@ -476,24 +568,9 @@ class BandRule(eqx.Module):
         n = self._count(n)
         if n == self.nodes_nm.size:
             return self
-        # Multiplication by wavelength, restricted to the polynomials of degree below
-        # n, has the Gauss nodes as eigenvalues (Golub and Welsch 1969). The columns
-        # are Chebyshev polynomials times the root of the weights.
         center, half = self.band.center_nm, self.band.width_nm / 2
-        scaled = (self.nodes_nm - center) / half
-        root = np.sqrt(self.weights_nm)
-        columns = [root, scaled * root]
-        for _ in range(2, n):
-            columns.append(2 * scaled * columns[-1] - columns[-2])
-        basis, _ = np.linalg.qr(np.stack(columns[:n], axis=1))
-        nodes, vectors = np.linalg.eigh(basis.T @ (scaled[:, None] * basis))
-        # Column i is the root of the weights times the polynomial that is zero at every
-        # coarse node but the i-th, up to a factor, which its own sum removes.
-        columns = basis @ vectors
-        sums = root @ columns
-        shares = (root[:, None] * columns / sums).T
-        nodes = center + half * nodes
-        return BandRule(nodes, sums**2, self.band, shares=self._chain(shares))
+        nodes, weights, shares = _gauss(self.nodes_nm, self.weights_nm, n, center, half)
+        return self._fewer(nodes, weights, shares)
 
     def subset(self, n: int) -> "BandRule":
         """Return a rule with ``n`` of this rule's own nodes.
@@ -523,7 +600,7 @@ class BandRule(eqx.Module):
             share = weight / (weights[i] or 1.0)
             nodes[i] = here[np.argmin(np.abs(here - share @ here))]
             shares[i, run] = share
-        return BandRule(nodes, weights, self.band, shares=self._chain(shares))
+        return self._fewer(nodes, weights, shares)
 
     def condense(self, values: ArrayLike, axis: int = 0) -> Array:
         """Bring values from the nodes of the full rule to the nodes of this one.
@@ -567,9 +644,21 @@ class BandRule(eqx.Module):
             jnp.tensordot(self._held_shares, values, (1, axis)), 0, axis
         )
 
-    def _chain(self, shares) -> np.ndarray:
-        """Return shares of the full rule for shares of this one."""
-        return shares if self._held_shares is None else shares @ self._held_shares
+    def _fewer(self, nodes, weights, shares) -> "BandRule":
+        """Return a coarse rule, with its shares of the full rule at the start."""
+        if self._held_shares is not None:
+            shares = shares @ self._held_shares
+        return self._changed(nodes, weights, pieces=None, shares=shares, open=False)
+
+    def _changed(self, nodes, weights, **changes) -> "BandRule":
+        """Return a rule with other numbers, and what else changes with them."""
+        rest = {
+            "pieces": self.pieces,
+            "shares": self._held_shares,
+            "open": self.open,
+            "of_instrument": self.of_instrument,
+        }
+        return BandRule(nodes, weights, self.band, **{**rest, **changes})
 
     def _count(self, n) -> int:
         """Return a number of nodes, refusing one that this rule cannot give."""
@@ -577,6 +666,208 @@ class BandRule(eqx.Module):
         if not 1 <= n <= size:
             raise ValueError(f"n must be from 1 to {size}, got {n}")
         return n
+
+
+class Passband(eqx.Module):
+    """What an instrument makes of light against wavelength, and where it draws images.
+
+    An image changes slowly with wavelength, so a few nodes are enough for it. Spectra,
+    filters and quantum efficiencies do not, and none of them is read at the nodes: a
+    spectrum comes to the nodes multiplied by the whole curve, as moments that leave
+    the light of the band exact, whatever the nodes are. With ``f`` the values of a
+    spectrum at the nodes (:meth:`moments`) and any polynomial ``p`` of a degree below
+    the number of nodes::
+
+        sum(weights_nm * response * f * p(nodes_nm)) == integral(curve * spectrum * p)
+
+    An instrument makes it from its filter and its detector, with their values as they
+    are now, so nobody stores one. A fit may move those values: the nodes stay where
+    they are, and light and slopes stay exact.
+
+    Attributes:
+        rule: Where images are drawn, fixed numbers.
+        curve: Function of wavelength in nm that says how much a photon counts, in any
+            unit. None counts every photon once, as an ideal filter does.
+        breaks_nm: Wavelengths between which the curve is a polynomial.
+        degree: Its degree there.
+    """
+
+    rule: BandRule
+    curve: Callable[[Array], Array] | None = None
+    breaks_nm: HostGrid = eqx.field(static=True, default=(), converter=HostGrid)
+    degree: int = eqx.field(static=True, default=1)
+
+    def __check_init__(self):
+        """Refuse an instrument without its curve: it would pass for an ideal filter."""
+        if self.curve is None and self.rule.of_instrument:
+            raise ValueError("the rule of an instrument needs the curve that it passes")
+
+    @property
+    def nodes_nm(self) -> np.ndarray:
+        """Wavelengths in nm at which images are drawn, shape (Q,)."""
+        return self.rule.nodes_nm
+
+    @property
+    def weights_nm(self) -> np.ndarray:
+        """Weights of the rule in nm, shape (Q,)."""
+        return self.rule.weights_nm
+
+    @property
+    def response(self) -> Array:
+        """The curve as light without color meets it at each node, shape (Q,).
+
+        Times the weights it adds up to the integral of the curve over the band.
+        """
+        if self.curve is None:
+            return jnp.ones(self.nodes_nm.shape)
+        if self.rule.pieces is None:
+            return self.curve(jnp.asarray(self.nodes_nm))
+        with jax.ensure_compile_time_eval():
+            operator = self._reduce((), 0)
+        return operator.apply(self.curve(operator.fine_nm))[0]
+
+    def quadrature(self) -> Quadrature:
+        """Return the rule as tables are reduced on it, with room for the curve."""
+        if self.rule.pieces is None:
+            raise ValueError(
+                "a spectrum needs a full rule with pieces, from BandRule.from_band. "
+                "Read the light on the full rule, then use coarse = rule.coarse(n) and "
+                "coarse.condense on the full values"
+            )
+        return Quadrature(
+            (self.rule.band,),
+            self.nodes_nm[None],
+            self.weights_nm[None],
+            (self.rule.pieces,),
+            None if self.curve is None else self.breaks_nm,
+            0 if self.curve is None else self.degree,
+        )
+
+    def moments(
+        self,
+        spectrum: Callable[[Array], Array],
+        breaks_nm: ArrayLike = (),
+        degree: int | None = None,
+    ) -> Array:
+        """Return the values at the nodes that stand for a whole spectrum.
+
+        Each is a mean of the spectrum, weighed by the curve and by the polynomial that
+        is one at its node and zero at the others. A flat spectrum gives itself. One
+        line gives values of both signs, so they are no spectrum. A rule of bare nodes
+        has no such polynomials: it reads a smooth spectrum at its nodes and refuses
+        one with breaks.
+
+        Args:
+            spectrum: Function of wavelengths in nm of any shape. It returns that shape
+                with any axes to the right, and may be traced.
+            breaks_nm: Wavelengths between which it is smooth, or a polynomial. Give
+                the ``Knots`` of a table that ends, and a band that leaves the table is
+                refused.
+            degree: Its degree there, or None for a smooth function.
+
+        Returns:
+            The values, shape (Q, ...).
+        """
+        if self.rule.pieces is None and not np.size(breaks_nm):
+            return spectrum(jnp.asarray(self.nodes_nm))
+        with jax.ensure_compile_time_eval():
+            operator = self._reduce(breaks_nm, degree)
+        nm = operator.fine_nm
+        if nm is None:
+            nm = jnp.asarray(self.nodes_nm)[None]
+        if self.curve is not None:
+            operator = operator.through(self.curve)
+        return operator.apply(spectrum(nm))[0]
+
+    def held_lod(
+        self,
+        spectrum: Callable[[Array], Array],
+        breaks_nm: ArrayLike = (),
+        degree: int | None = None,
+    ) -> float:
+        """Return how far from a source its image holds, in lambda/D.
+
+        :meth:`BandRule.held_lod` says it for smooth light, by the error of a ring that
+        slides with the wavelength. This does the same with the light of one source.
+        Within the answer the image is right to about 2 percent of what is there. For a
+        star with much of its light in one line that can be less than half as far as
+        for the rule. Farther out the image of a line is wrong by as much as it is
+        bright, and more nodes help.
+
+        Args:
+            spectrum: As for :meth:`moments`, with fixed numbers.
+            breaks_nm: As for :meth:`moments`.
+            degree: As for :meth:`moments`.
+
+        Returns:
+            The separation, at most that of the rule.
+        """
+        rule = self.rule
+        operator = self._reduce(breaks_nm, degree)
+        nm = operator.fine_nm
+        if nm is None:
+            return rule.held_lod()
+        light = np.asarray(spectrum(nm))
+        if self.curve is not None:
+            light = light * np.asarray(self.curve(nm))
+        ends = np.cumsum([n for *_, n in rule.pieces])[:-1]
+        weights, nodes = np.split(self.weights_nm, ends), np.split(self.nodes_nm, ends)
+        reach = rule.held_lod()
+        ring = 2j * np.pi * rule.band.center_nm * np.linspace(0, reach, 65)[1:, None]
+        missed, whole = 0.0, 0.0
+        for block, x, y, w, at in zip(
+            np.asarray(operator.blocks),
+            np.asarray(nm),
+            light,
+            weights,
+            nodes,
+            strict=True,
+        ):
+            # Light of each point at each node. The nodes' polynomials add up to one.
+            share = block[: w.size] * w[:, None] * y
+            missed = missed + np.exp(ring / x) @ share.sum(axis=0)
+            missed = missed - np.exp(ring / at) @ share.sum(axis=1)
+            whole = whole + share.sum()
+        beyond = np.flatnonzero(np.abs(missed) > _RING_ERROR * abs(whole))
+        return reach if not beyond.size else float(reach * beyond[0] / 64)
+
+    def _reduce(self, breaks_nm, degree) -> Reduction:
+        """Return the operator of a spectrum, without breaks beyond the band."""
+        quadrature, band = self.quadrature(), self.rule.band
+        if degree is None:
+            cells = np.linspace(band.low_nm, band.high_nm, _SMOOTH_CELLS + 1)
+            breaks_nm, degree = np.append(np.ravel(breaks_nm), cells), _SMOOTH
+        if isinstance(breaks_nm, Knots):
+            return Reduction.build(quadrature, breaks_nm, degree=degree)
+        knots = np.unique([band.low_nm, band.high_nm, *np.ravel(breaks_nm)])
+        knots = knots[(knots >= band.low_nm) & (knots <= band.high_nm)]
+        return Reduction.build(quadrature, ProductEdges(knots), degree=degree)
+
+
+def as_passband(passband: Passband | BandRule) -> Passband:
+    """Return a passband, or that of an ideal filter for a rule that nobody owns.
+
+    Args:
+        passband: A passband, or a rule for a filter that passes all light of its band.
+
+    Raises:
+        ValueError: For the rule of an instrument, which says nothing about the light
+            that its filter and its detector pass.
+    """
+    if isinstance(passband, Passband):
+        return passband
+    if not isinstance(passband, BandRule):
+        raise TypeError(
+            "expected a Passband, or a BandRule for an ideal filter, got "
+            f"{type(passband).__name__}"
+        )
+    if passband.of_instrument:
+        raise ValueError(
+            "this is the rule of an instrument, which says where images are drawn and "
+            "not what its filter passes: read the sky with the instrument's passband, "
+            "which is ready.passband for a prepared exposure"
+        )
+    return Passband(passband)
 
 
 class Wavefront(eqx.Module):
