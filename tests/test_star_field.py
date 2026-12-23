@@ -10,6 +10,7 @@ from hwoutils.testing import ulps
 
 from optixstuff.grids import PixelGrid
 from optixstuff.light import Wavefront
+from optixstuff.optics import AbstractOptics
 from optixstuff.spectral import Band
 from optixstuff.star_field import StarField
 from optixstuff.toy_optics import ToyCoronagraph
@@ -76,5 +77,6 @@ def test_what_a_field_refuses():
         dataclasses.replace(star, error=jnp.zeros((4, 2, 2, 2)))
     toy = ToyCoronagraph(Band(3300.0, 3310.0), 6.5, 1.4, stop=0.6, order=24)
     grid = PixelGrid.regular((3, 3), 0.05, "arcsec")
+    # What an optic says that has not written this method.
     with pytest.raises(NotImplementedError, match="ToyCoronagraph gives images"):
-        toy.fields(jnp.zeros(2), None, [3305.0], grid)
+        AbstractOptics.fields(toy, jnp.zeros(2), None, [3305.0], grid)
