@@ -21,6 +21,7 @@ from hwoutils.status import (
 from optixstuff.delivered_star import DeliveredStar, star_from_series
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.light import BandRule, Pose, Wavefront
+from optixstuff.optics import AbstractOptics
 from optixstuff.spectral import Band
 from optixstuff.testing_optics import check_optics
 from optixstuff.toy_optics import ToyCoronagraph
@@ -130,9 +131,24 @@ def test_other_light_is_that_of_the_table(star):
     ]
     for mine, its in pairs:
         np.testing.assert_array_equal(mine.data, its.data)
+    np.testing.assert_array_equal(
+        star.far_transmission(*(9 * at)), STILL.far_transmission(*(9 * at))
+    )
     assert star.point_wavefront(drift) is None
     assert STILL.point_wavefront(drift) is drift
     assert star.open_share == 1.0 and star.lod_arcsec(500.0) == STILL.lod_arcsec(500.0)
+
+
+def test_no_question_to_an_optic_gets_the_answer_of_the_base_class():
+    """Fails if an optic learns to say more, and this one does not ask ``rest`` for it.
+
+    These may stay as the base class has them: they refuse, or build on the others.
+    """
+    refuse = {"pupil_axes_m", "pupil_response", "without_mask"}
+    build = {"accept_lattice", "mark_source", "varies_with_wavelength"}
+    asked = {name for name in vars(AbstractOptics) if not name.startswith("_")}
+    own = set(vars(DeliveredStar)) | set(DeliveredStar.__annotations__)
+    assert asked - own == refuse | build
 
 
 def test_what_the_delivery_does_not_hold_is_no_number(star):

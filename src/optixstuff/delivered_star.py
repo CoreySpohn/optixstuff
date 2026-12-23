@@ -325,6 +325,10 @@ class DeliveredStar(AbstractOptics):
         """Return the points on which ``rest`` takes extended light."""
         return self.rest.lattice(grid)
 
+    def far_transmission(self, x_arcsec: ArrayLike, y_arcsec: ArrayLike) -> Array:
+        """Return how much light from far out the masks of ``rest`` let through."""
+        return self.rest.far_transmission(x_arcsec, y_arcsec)
+
     def coarse(self, rule: BandRule, n: int) -> BandRule:
         """Return a rule with fewer nodes, all of which ``rest`` can apply."""
         return self.rest.coarse(rule, n)
