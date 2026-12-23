@@ -390,6 +390,9 @@ def test_a_delivery_that_does_not_fit_is_refused():
         (dict(field=hole), "nobody worked out"),
         (dict(reach_nm=jnp.full(3, jnp.inf)), "reach_nm must be finite"),
         (dict(names=("tip", "tip", "astigmatism")), "repeat"),
+        (dict(known=np.zeros(FOCAL.shape)), "at least one known sample"),
+        (dict(known=np.ones((9, 9))), "a mask of the shape"),
+        (dict(known=np.eye(48)), r"\(L, C, P\) = \(1, 'C', 48\)"),
     ):
         with pytest.raises(ValueError, match=why):
             replace(good, **change)
@@ -405,3 +408,42 @@ def test_the_tilt_of_the_toy_is_its_own():
     image = LIVE.columns(AXIS, 0.3 * LOD, RULE.nodes_nm, GRID, tilted, POSE).data
     field = LIVE.fields(AXIS, 0.3 * LOD, RULE.nodes_nm, GRID, tilted, POSE)
     np.testing.assert_allclose(jnp.sum(abs(field) ** 2, axis=1), image, rtol=1e-10)
+
+
+@pytest.mark.parametrize("held", ["fields", "images"])
+def test_a_series_of_a_dark_hole_plays_back(held):
+    """Fails if the known samples are put in other places, or taken for all there are.
+
+    Only a part of the frame was worked out. There it is the star of the whole frame,
+    read with the same kernel, and elsewhere it is unknown.
+    """
+    x, y = map(np.asarray, FOCAL.coordinates())
+    zone = (np.hypot(x, y) < 5.0) & (y > -1.0)
+    times_s, whole = series(count=6)
+    if held == "images":
+        whole = np.sum(np.abs(whole) ** 2, axis=2)
+
+    def played(known):
+        given = whole.reshape(*whole.shape[:-2], -1)[..., np.ravel(known)]
+        optic, history = star_from_series(
+            STILL,
+            grid=FOCAL,
+            wavelengths_nm=NMS,
+            times_s=times_s,
+            held="linear",
+            diameter_arcsec=0.0,
+            known=known,
+            **{held: given},
+        )
+        wavefront = history.over(30.0, 160.0)
+        return optic.columns(AXIS, 0.0, RULE.nodes_nm, GRID, wavefront)
+
+    part, every = played(zone), played(np.ones(FOCAL.shape, dtype=bool))
+    known = np.asarray(part.status[0]) == 0
+    x, y = (np.asarray(one) / LOD for one in GRID.coordinates())
+    assert np.all(np.asarray(part.status[0])[~known] == PIXEL_UNKNOWN)
+    assert 60 < known.sum() < known.size - 40 and np.all(y[known] > -1.0)
+    np.testing.assert_allclose(part.data[:, known], every.data[:, known], rtol=1e-6)
+    # What is unknown goes on from the last sample. A step to zero rings in a detector.
+    edge = np.asarray(part.data)[0][~known]
+    assert edge.min() > 1e-3 * np.asarray(part.data)[0][known].mean()

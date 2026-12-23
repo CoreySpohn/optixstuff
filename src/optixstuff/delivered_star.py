@@ -22,9 +22,15 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import as_complex_leaf, as_float_leaf, is_concrete, require_range
+from hwoutils.leaves import (
+    as_bulk_leaf,
+    as_complex_leaf,
+    as_float_leaf,
+    is_concrete,
+    require_range,
+)
 from hwoutils.linalg import eigh
-from hwoutils.precision import require_float64
+from hwoutils.precision import precision_of, require_float64
 from hwoutils.status import (
     BLUR_LEFT_OUT,
     OUT_OF_LINEAR_RANGE,
@@ -126,14 +132,17 @@ class DeliveredStar(AbstractOptics):
 
     **Marks.** ``OUT_OF_LINEAR_RANGE`` on the whole image of the star, if the rms of a
     mode over the wavefront is beyond ``reach_nm``. ``PIXEL_UNKNOWN`` where the
-    delivered grid ends. A star that is not on the optical axis, within 1e-3 lambda/D,
+    delivered samples end. A star that is not on the optical axis, within 1e-3 lambda/D,
     has no place: in a dark hole such a step changes a pixel by 12 percent.
 
     **How fine the samples have to be.** The field is read at the pixels and then
     squared, because light has twice the detail. With samples 0.25 lambda/D apart a
     pixel in a hole of 3e-10 is right to 5e-3 of its light. A detector with slanted
     pixels is read with a kernel that is 20 times worse, and needs samples twice as
-    fine. Give the whole of the frame: zeros in place of what was left out make rings.
+    fine. So is a star of which only a part is ``known``, such as its dark hole: this
+    kernel looks no farther than two samples, and pixels closer than that to the edge
+    of the data are unknown. A detector spreads that mark farther. Do not fill in zeros
+    for what was left out: they make rings, and count as light.
 
     **Unit and orientation** cannot be seen in the numbers. Start with :meth:`compare`.
 
@@ -148,7 +157,8 @@ class DeliveredStar(AbstractOptics):
             lambda/D. A field in roots of contrast has to be multiplied by the root of
             the peak of a planet's image in that unit. For images, the light itself,
             with ``C`` = 1.
-        response: Its change per nm of each mode, shape ``(M, L, C, ny, nx)``.
+        response: Its change per nm of each mode, shape ``(M, L, C, ny, nx)``. It may be
+            large, and keeps the precision in which it comes.
         reach_nm: Largest rms of each mode, with the others there too, up to which the
             line holds, shape ``(M,)``. Whoever delivers it has to say. As a guide, the
             worst pixel is wrong by 0.06 of the starlight per nm in each of ten modes at
@@ -164,6 +174,9 @@ class DeliveredStar(AbstractOptics):
         is_light: Whether images were delivered and no field. Their light is linear in
             the modes, and nobody knows how it answers a wavefront that is not in the
             series.
+        known: The samples of the grid that were delivered, shape ``(ny, nx)``, or None
+            for all. ``field`` and ``response`` then have one axis ``P`` in place of
+            ``(ny, nx)``: the known samples, row by row.
     """
 
     rest: AbstractOptics
@@ -171,11 +184,13 @@ class DeliveredStar(AbstractOptics):
     wavelengths_nm: Array
     names: tuple[str, ...] = eqx.field(static=True)
     field: Array
-    response: Array
+    response: Array = eqx.field(converter=as_bulk_leaf)
     reach_nm: Array
     diameter_arcsec: Array
     band: Band = eqx.field(static=True)
     is_light: bool = eqx.field(static=True)
+    known: Array | None
+    _nearest: Array | None = eqx.field(init=False, repr=False)
 
     def __init__(
         self,
@@ -190,6 +205,7 @@ class DeliveredStar(AbstractOptics):
         diameter_arcsec: ArrayLike,
         band: Band | None = None,
         is_light: bool = False,
+        known: ArrayLike | None = None,
     ):
         """Store a delivery, on the host.
 
@@ -198,18 +214,24 @@ class DeliveredStar(AbstractOptics):
             grid: Samples of the field in lambda/D.
             wavelengths_nm: Wavelengths of the field.
             names: The modes that it answers.
-            field: The field ``(L, C, ny, nx)``.
-            response: Its change per nm ``(M, L, C, ny, nx)``.
+            field: The field ``(L, C, ny, nx)``, or ``(L, C, P)`` with ``known``.
+            response: Its change per nm ``(M, L, C, ny, nx)``, or ``(M, L, C, P)``.
             reach_nm: How far the line holds, one number for each mode or for all.
             diameter_arcsec: Diameter of the star that it was made for.
             band: Wavelengths to use it for. None is for those from the first to the
                 last delivered one.
             is_light: Whether ``field`` and ``response`` are light and not a field.
+            known: Mask ``(ny, nx)`` of the samples that were delivered, or None for all
+                of the grid.
         """
         leaf = as_float_leaf if is_light else as_complex_leaf
         self.rest, self.grid, self.names = rest, grid, tuple(names)
         self.wavelengths_nm = as_float_leaf(wavelengths_nm)
-        self.field, self.response = leaf(field), leaf(response)
+        self.field, self.response = leaf(field), as_bulk_leaf(response)
+        self.known = self._nearest = None
+        if known is not None:
+            self.known = jnp.asarray(known, dtype=bool)
+            self._nearest = _nearest_known(self.known)
         self.reach_nm = jnp.broadcast_to(as_float_leaf(reach_nm), (len(self.names),))
         self.diameter_arcsec, self.is_light = as_float_leaf(diameter_arcsec), is_light
         if band is None:
@@ -222,23 +244,32 @@ class DeliveredStar(AbstractOptics):
         require_float64("a delivered star", self)
         if len(set(self.names)) < len(self.names):
             raise ValueError(f"the mode names {self.names} repeat")
-        shape = self.field.shape
+        shape, samples, axes = self.field.shape, self.grid.shape, "ny, nx"
+        if self.known is not None:
+            if self.known.shape != samples:
+                raise ValueError(
+                    f"the known samples of this grid are a mask of the shape {samples}"
+                    f", got {self.known.shape}"
+                )
+            samples, axes = (int(jnp.sum(self.known)),), "P"
         if (
-            self.field.ndim != 4
+            self.field.ndim != 2 + len(samples)
             or shape[0] != self.wavelengths_nm.size
-            or shape[2:] != self.grid.shape
+            or shape[2:] != samples
             or (self.is_light and shape[1] != 1)
         ):
-            wanted = self.wavelengths_nm.size, "C", *self.grid.shape
+            wanted = self.wavelengths_nm.size, "C", *samples
             raise ValueError(
                 f"the field of {wanted[0]} wavelengths on this grid has the shape "
-                f"(L, C, ny, nx) = {wanted}, with C = 1 for images, got {shape}"
+                f"(L, C, {axes}) = {wanted}, with C = 1 for images, got {shape}"
             )
         if self.response.shape != (len(self.names), *shape):
             raise ValueError(
                 f"{len(self.names)} modes of this field have a response of the shape "
                 f"{(len(self.names), *shape)}, got {self.response.shape}"
             )
+        if self.is_light and jnp.iscomplexobj(self.response):
+            raise ValueError("the change of images is light too, and real")
         if self.grid.unit != "lod" or self.grid.basis[0][1] or self.grid.basis[1][0]:
             raise ValueError("the samples have to be on an upright grid in lambda/D")
         waves = 1.0 if self.is_light else 0.5
@@ -264,8 +295,7 @@ class DeliveredStar(AbstractOptics):
             if is_concrete(values) and not np.all(np.isfinite(values)):
                 raise ValueError(
                     f"the {name} holds values that are not finite. A sample that "
-                    "nobody worked out would spoil all others: cut the grid to what is "
-                    "known"
+                    "nobody worked out would spoil all others: say which are known"
                 )
 
     @property
@@ -501,17 +531,19 @@ class DeliveredStar(AbstractOptics):
     def _expand(self, wavefront) -> Array:
         """Return the star at the mean, then its change along each column of the spread.
 
-        Shape ``(1 + R, L, C, y, x)``. Light is linear in its modes, so for images the
-        mean is all that counts.
+        Shape ``(1 + R, L, C, *samples)``. Light is linear in its modes, so for images
+        the mean is all that counts.
         """
-        mean = self.field + jnp.tensordot(wavefront.mean_nm, self.response, 1)
-        if wavefront.spread_nm is None or self.is_light:
-            return mean[None]
-        moves = jnp.tensordot(wavefront.spread_nm.T, self.response, 1)
-        return jnp.concatenate((mean[None], moves))
+        columns = wavefront.mean_nm[None]
+        if wavefront.spread_nm is not None and not self.is_light:
+            columns = jnp.concatenate((columns, wavefront.spread_nm.T))
+        # In the precision of the response, or there would be a second one of it.
+        columns = columns.astype(precision_of(self.response))
+        moves = jnp.tensordot(columns, self.response, 1).astype(self.field.dtype)
+        return moves.at[0].add(self.field)
 
     def _read(self, ways, nm, grid, pose) -> tuple[Array, Array]:
-        """Read samples ``(R, L, C, y, x)`` at one wavelength on a grid in arcsec.
+        """Read samples ``(R, L, C, *samples)`` at a wavelength on a grid in arcsec.
 
         Returns:
             Values ``(R, C, y, x)``, per arcsec for a field and per square arcsec for
@@ -520,9 +552,14 @@ class DeliveredStar(AbstractOptics):
         knots, frame, power = self.wavelengths_nm, self.grid.frame, 1 + self.is_light
         near = jax.vmap(lambda one: jnp.interp(nm, knots, one))(jnp.eye(knots.size))
         stack = jnp.tensordot(near * (knots / nm) ** power, ways, (0, 1))
+        if self.known is not None:
+            # What is unknown goes on smoothly. A step to zero there would ring in the
+            # pixels of a detector, and by more the brighter the last sample is.
+            stack = stack[..., self._nearest]
         target = replace(grid, orientation=self.grid.orientation).to_lod(nm, frame)
         upright = not (grid.basis[0][1] or grid.basis[1][0])
-        method = "cubic_spline" if upright else "cubic"
+        # The spline has no end, and would take in samples that nobody knows.
+        method = "cubic_spline" if upright and self.known is None else "cubic"
         shift = None if pose is None else grid.shift_to_pixels(pose.shift_arcsec)
         native = NativeImage(
             stack, self.grid, ("way", "copy"), _DENSITY, "share of the light", method
@@ -533,6 +570,7 @@ class DeliveredStar(AbstractOptics):
             target,
             reconstruction=method,
             measure=_DENSITY,
+            valid=self.known,
             shift_xy_px=shift,
         )
         return seen / frame.lod_to_arcsec(nm) ** power, held
@@ -546,6 +584,26 @@ class DeliveredStar(AbstractOptics):
         )
         more = jnp.broadcast_to(wide.data - made_for.data, shape)
         return more, jnp.broadcast_to(wide.status | made_for.status, shape)
+
+
+def _nearest_known(known) -> Array:
+    """Return for each sample of a mask the place of a known one near it in their list.
+
+    A known sample gets its own place. The others get that of a neighbor, step by step
+    from the edge of the data.
+    """
+    known = np.asarray(known)
+    if known.ndim != 2 or not known.any():
+        raise ValueError(
+            "expected a mask (y, x) with at least one sample that is known"
+        )
+    at = np.where(known, np.cumsum(known.ravel()).reshape(known.shape) - 1, -1)
+    while np.any(at < 0):
+        wide = np.pad(at, 1, constant_values=-1)
+        beside = wide[1:-1, :-2], wide[1:-1, 2:], wide[:-2, 1:-1], wide[2:, 1:-1]
+        for one in beside:
+            at = np.where(at < 0, one, at)
+    return jnp.asarray(at)
 
 
 def _liken(mine, its) -> tuple[float, float]:
@@ -572,6 +630,7 @@ def star_from_series(
     left_out: float = 1e-8,
     name: str = "series",
     band: Band | None = None,
+    known: ArrayLike | None = None,
 ) -> tuple[DeliveredStar, WavefrontHistory]:
     """Turn the star's field or image at each time into an optic and a history.
 
@@ -606,20 +665,20 @@ def star_from_series(
         name: Name of the modes. Two cameras of one observatory cannot have a series
             each.
         band: As for :class:`DeliveredStar`.
+        known: As for :class:`DeliveredStar`. The last two axes of the samples are then
+            one, of the samples that are known.
     """
     if (fields is None) == (images is None):
         raise ValueError("give either fields or images")
-    is_light = fields is None
-    if is_light:
-        samples = as_float_leaf(images)
-        samples = samples[:, :, None] if samples.ndim == 4 else samples[None]
-    else:
-        samples = as_complex_leaf(fields)
-    if samples.ndim != 5 or len(samples) < 2:
+    is_light, axes = fields is None, 5 if known is None else 4
+    shape = np.shape(images if is_light else fields)
+    if len(shape) != axes - is_light or shape[0] < 2:
         raise ValueError(
             "expected at least two samples, fields (T, L, C, ny, nx) or images "
-            f"(T, L, ny, nx), got the shape {np.shape(images if is_light else fields)}"
+            "(T, L, ny, nx), with one axis for the known samples in place of (ny, nx) "
+            f"if there is a mask, got the shape {shape}"
         )
+    samples = as_float_leaf(images)[:, :, None] if is_light else as_complex_leaf(fields)
     if not 0 < left_out < 1:
         raise ValueError("left_out is a share between 0 and 1")
     mean = jnp.mean(samples, axis=0)
@@ -646,5 +705,6 @@ def star_from_series(
         diameter_arcsec=diameter_arcsec,
         band=band,
         is_light=is_light,
+        known=known,
     )
     return star, WavefrontHistory(names, times_s, nm, held)
