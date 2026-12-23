@@ -56,6 +56,8 @@ class FarSky(eqx.Module):
     pupil. Twice the largest sum is the doubt. It vanishes for an even sky. Behind a
     round stop it was above the error, or the error was below 1.5e-3 of the light, for
     dust that falls with the distance and for belts and clumps 1 to 4 lambda/D wide.
+    That is with the room of :meth:`~optixstuff.light.Lattice.room_for`, and 2.5e-3
+    where the room ends closer than that.
 
     Attributes:
         lattice: The points on which the optic takes light. The sky here begins where
@@ -108,8 +110,8 @@ class FarSky(eqx.Module):
 
         Returns:
             The mean and its doubt, each of shape (Q, *grid.shape). A sample closer to
-            the end of the room than about three lambda/D sees more of the core of an
-            image than of its wings, and neither number holds there.
+            the end of the room than one lambda/D sees the sky beyond through the core
+            of its image and not through the wings, and neither number holds there.
         """
         at, area = self._shells()
         radiance, area = jnp.asarray(radiance), jnp.asarray(area) * passes
