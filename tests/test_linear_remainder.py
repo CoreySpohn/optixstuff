@@ -22,6 +22,7 @@ from optixstuff import (
     l2_norm,
     tail_resolved,
 )
+from optixstuff.linear_remainder import peak_row_norm
 
 BUDGET = {"bracket": 1e-4}
 
@@ -154,6 +155,27 @@ def test_small_command_scale_retains_a_nonzero_bound(precision):
     _assert_ulps(record.row_gain, scale[0], 8)
     _assert_ulps(record.bound(field), field[0] / 2, 8)
     assert record.status(field, 0.25) == OUT_OF_LINEAR_RANGE
+
+
+@vv.case("speckle-contract", "code-verification")
+def test_row_norm_is_taken_where_there_is_light(precision):
+    """Fails if a dark point, a factor or a wavelength is taken for another one.
+
+    Two modes on three points, worked out by hand: 3 and 4 make 5 at the first point.
+    The second is dark, and the third is 1 and 0. The factors double the last
+    wavelength.
+
+    Args:
+        precision: Floating-point dtype.
+    """
+    basis = jnp.array([[3.0, 1e6, 1.0], [2.0, 1e6, 0.0]], dtype=precision)
+    scale = jnp.array([1.0, 2.0], dtype=precision)
+    light = jnp.array([0.1, 0.0, 1.0], dtype=precision)
+    _assert_ulps(_record(light, basis, scale).row_gain, light[2] * 5, 8)
+    factors = 1j * jnp.array([[1.0, 2.0], [1.0, 2.0]], dtype=precision)
+    _assert_ulps(peak_row_norm(basis, factors, scale, light), light[2] * 10, 8)
+    late = jnp.stack([light, jnp.array([0.0, 0.0, 1.0], dtype=precision)])
+    _assert_ulps(peak_row_norm(basis, factors, scale, late), light[2] * 5, 8)
 
 
 @vv.case("speckle-contract", "code-verification")
