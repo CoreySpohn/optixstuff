@@ -203,158 +203,117 @@ PLAN = ox.FramePlan(10.0, 2)
 
 
 def test_gates_with_a_read_between_frames(precision):
-    """Fails if the span omits the last frame or the midpoint is half the occupied time.
+    """Fails if the span omits the last frame or counts a read after it.
 
-    Closed form from the stated gates ``[0, 10]`` and ``[14, 24]``: span 24 s and
-    midpoint 12 s, not 14 s (half of the 28 s occupied time). One frame gives
-    half the frame time. ``ulps(2, expected)`` for the algebra.
+    Closed form from the stated gates ``[0, 10]`` and ``[14, 24]``: span 24 s,
+    not the 28 s of occupied time. ``ulps(2, expected)`` for the algebra.
     """
     for read in (4.0, jnp.array(4.0)):
         span = PLAN.collection_span_s(read_time_s=read, overlaps_read=False)
-        mid = PLAN.collection_midpoint_s(read_time_s=read, overlaps_read=False)
         np.testing.assert_allclose(span, 24.0, rtol=float(ulps(2, 1.0)), atol=0)
-        np.testing.assert_allclose(mid, 12.0, rtol=float(ulps(2, 1.0)), atol=0)
-        assert mid.dtype == precision
+        assert span.dtype == precision
     detector = ox.Detector(shape=(2, 2), pixel_scale_arcsec=0.01, read_time_s=4.0)
     assert float(PLAN.occupied_time_s(detector)) == 28.0
     single = ox.FramePlan(10.0, 1)
     np.testing.assert_allclose(
-        single.collection_midpoint_s(read_time_s=4.0, overlaps_read=False), 5.0
+        single.collection_span_s(read_time_s=4.0, overlaps_read=False), 10.0
     )
 
 
 def test_gates_when_the_read_overlaps_collection():
     """Fails if an overlapped read still separates the gates.
 
-    Closed form: gates ``[0, 10]`` and ``[10, 20]``, span 20 s, midpoint 10 s,
+    Closed form: gates ``[0, 10]`` and ``[10, 20]``, span 20 s,
     whatever the read time. ``ulps(2, expected)``.
     """
     for read in (4.0, 0.0):
         span = PLAN.collection_span_s(read_time_s=read, overlaps_read=True)
-        mid = PLAN.collection_midpoint_s(read_time_s=read, overlaps_read=True)
         np.testing.assert_allclose(span, 20.0, rtol=float(ulps(2, 1.0)), atol=0)
-        np.testing.assert_allclose(mid, 10.0, rtol=float(ulps(2, 1.0)), atol=0)
 
 
-def test_no_collection_has_no_midpoint(precision):
-    """Fails if zero frames or a NaN count return a number, or an instant a NaN.
-
-    Exact. Zero frames and a NaN count give NaN span and midpoint for both gate
-    cases; ``plan=None`` is an instant with a zero offset of the dtype of
-    ``time_d``.
-    """
+def test_no_collection_has_no_span():
+    """Fails if zero frames or a NaN count return a number. Exact."""
     for count in (0, np.nan):
         plan = ox.FramePlan(10.0, count)
         for overlaps in (False, True):
-            for helper in (plan.collection_span_s, plan.collection_midpoint_s):
-                assert np.isnan(helper(read_time_s=4.0, overlaps_read=overlaps))
-        assert np.isnan(
-            event(plan=plan).collection_midpoint_s(read_time_s=4.0, overlaps_read=False)
-        )
-    instant = event().collection_midpoint_s(read_time_s=4.0, overlaps_read=False)
-    assert instant == 0.0 and instant.dtype == precision and instant.shape == ()
+            span = plan.collection_span_s(read_time_s=4.0, overlaps_read=overlaps)
+            assert np.isnan(span)
 
 
-@pytest.mark.parametrize("mode", ["instant", "frame", "ramp"])
-def test_zero_pedestal_preserves_midpoint_bits(mode, precision):
-    """Fails if zero is not the default or collection timing depends on the pedestal."""
-    # Two 10 s frames with one 4 s gap give 12 s. Three ramp groups spaced
-    # by 4 s give 4 s to the midpoint of one integration. All are exact.
-    plan, expected_s = {
-        "instant": (None, 0.0),
-        "frame": (PLAN, 12.0),
-        "ramp": (ox.RampPlan(4.0, 3, 1), 4.0),
-    }[mode]
-    default = event(1.0, plan=plan)
-    zero = event(1.0, plan=plan, pedestal_e_per_s=0.0)
-    negative = event(2.0, plan=plan, pedestal_e_per_s=-2.5)
-    bit_dtype = jnp.uint64
-    zero_bits = jnp.asarray(0.0, dtype=precision).view(bit_dtype)
-    assert jnp.array_equal(default.pedestal_e_per_s.view(bit_dtype), zero_bits)
-
-    def midpoint(e):
-        return e.collection_midpoint_s(read_time_s=4.0, overlaps_read=False)
-
-    expected_bits = jnp.asarray(expected_s, dtype=precision).view(bit_dtype)
-    for measure in (midpoint, eqx.filter_jit(midpoint)):
-        baseline_bits = measure(default).view(bit_dtype)
-        assert jnp.array_equal(baseline_bits, expected_bits)
-        assert jnp.array_equal(measure(zero).view(bit_dtype), baseline_bits)
-
-    stacked = jax.tree.map(lambda *leaves: jnp.stack(leaves), default, zero, negative)
-    mapped = eqx.filter_jit(jax.vmap(midpoint))(stacked)
-    assert jnp.array_equal(
-        mapped.view(bit_dtype), jnp.broadcast_to(expected_bits, (3,))
-    )
+def test_the_default_pedestal_is_zero(precision):
+    """Fails if an event without a pedestal has another one than zero. Exact."""
+    zero = jnp.asarray(0.0, dtype=precision).view(jnp.uint64)
+    default = event(1.0, plan=PLAN).pedestal_e_per_s.view(jnp.uint64)
+    assert jnp.array_equal(default, zero)
 
 
-def test_per_band_plans_give_one_midpoint_per_band():
-    """Fails if bands share a midpoint, a plan of another band count is accepted,
+def test_per_band_plans_give_one_span_per_band():
+    """Fails if bands share a span, a plan of another band count is accepted,
     or integer counts lose their value.
 
     Closed form per band: frame times 10 and 20 s with counts 2 and 3 and a 4 s
     read give spans ``1 * 14 + 10 = 24`` and ``2 * 24 + 20 = 68`` s. A count of
-    ``2**24 + 1`` stays an exact integer in the plan and gives ``n / 2``
-    at the midpoint within two roundings.
+    ``2**24 + 1`` stays an exact integer in the plan and gives ``n`` seconds of
+    1 s frames within two roundings.
     """
     plan = ox.FramePlan([10.0, 20.0], [2, 3])
     assert jnp.issubdtype(plan.n_frames.dtype, jnp.integer)
-    mid = event(plan=plan).collection_midpoint_s(read_time_s=4.0, overlaps_read=False)
-    np.testing.assert_allclose(mid, [12.0, 34.0], rtol=float(ulps(2, 1.0)), atol=0)
+    span = event(plan=plan).plan.collection_span_s(read_time_s=4.0, overlaps_read=False)
+    np.testing.assert_allclose(span, [24.0, 68.0], rtol=float(ulps(2, 1.0)), atol=0)
     with pytest.raises(ValueError, match="bands"):
         event(plan=ox.FramePlan([10.0, 20.0, 30.0], 2))
     with pytest.raises(ValueError, match="bands"):
         event(plan=ox.FramePlan(10.0, [1, 2, 3]))
     big = ox.FramePlan(1.0, 2**24 + 1)
     assert int(big.n_frames) == 2**24 + 1
-    got = big.collection_midpoint_s(read_time_s=0.0, overlaps_read=True)
-    np.testing.assert_allclose(got, (2**24 + 1) / 2, rtol=float(ulps(2, 1.0)), atol=0)
+    got = big.collection_span_s(read_time_s=0.0, overlaps_read=True)
+    np.testing.assert_allclose(got, 2**24 + 1, rtol=float(ulps(2, 1.0)), atol=0)
 
 
-def test_midpoint_under_transforms_when_the_read_does_not_overlap():
-    """Fails if the midpoint breaks under jit, vmap or grad, or its slopes are wrong.
+def test_span_under_transforms_when_the_read_does_not_overlap():
+    """Fails if the span breaks under jit, vmap or grad, or its slopes are wrong.
 
-    Closed form ``((n - 1) * (t + r) + t) / 2``: the derivative is ``n / 2`` in the
-    frame time and ``(n - 1) / 2`` in the read time. ``ulps(2, expected)``.
+    Closed form ``(n - 1) * (t + r) + t``: the derivative is ``n`` in the
+    frame time and ``n - 1`` in the read time. ``ulps(2, expected)``.
     """
     n = 5
 
-    def mid(t, r):
+    def span(t, r):
         plan = ox.FramePlan(t, n)
-        return plan.collection_midpoint_s(read_time_s=r, overlaps_read=False)
+        return plan.collection_span_s(read_time_s=r, overlaps_read=False)
 
     tol = dict(rtol=float(ulps(2, 1.0)), atol=0)
-    np.testing.assert_allclose(jax.jit(mid)(10.0, 4.0), (4 * 14 + 10) / 2, **tol)
+    np.testing.assert_allclose(jax.jit(span)(10.0, 4.0), 4 * 14 + 10, **tol)
     times = jnp.array([10.0, 20.0, 30.0])
     np.testing.assert_allclose(
-        jax.vmap(mid, in_axes=(0, None))(times, 4.0),
-        (4 * (times + 4) + times) / 2,
+        jax.vmap(span, in_axes=(0, None))(times, 4.0),
+        4 * (times + 4) + times,
         **tol,
     )
-    np.testing.assert_allclose(jax.grad(mid, argnums=0)(10.0, 4.0), n / 2, **tol)
-    np.testing.assert_allclose(jax.grad(mid, argnums=1)(10.0, 4.0), (n - 1) / 2, **tol)
+    np.testing.assert_allclose(jax.grad(span, argnums=0)(10.0, 4.0), n, **tol)
+    np.testing.assert_allclose(jax.grad(span, argnums=1)(10.0, 4.0), n - 1, **tol)
 
 
-def test_midpoint_under_transforms_when_the_read_overlaps():
-    """Fails if an overlapped midpoint depends on the read or loses its frame slope.
+def test_span_under_transforms_when_the_read_overlaps():
+    """Fails if an overlapped span depends on the read or loses its frame slope.
 
-    Closed form ``n * t / 2``: the derivative is ``n / 2`` in the frame time
+    Closed form ``n * t``: the derivative is ``n`` in the frame time
     and zero in the read time. ``ulps(2, expected)``.
     """
     n = 5
 
-    def mid(t, r):
+    def span(t, r):
         plan = ox.FramePlan(t, n)
-        return plan.collection_midpoint_s(read_time_s=r, overlaps_read=True)
+        return plan.collection_span_s(read_time_s=r, overlaps_read=True)
 
     tol = dict(rtol=float(ulps(2, 1.0)), atol=0)
-    np.testing.assert_allclose(jax.jit(mid)(10.0, 4.0), n * 10.0 / 2, **tol)
+    np.testing.assert_allclose(jax.jit(span)(10.0, 4.0), n * 10.0, **tol)
     times = jnp.array([10.0, 20.0])
     np.testing.assert_allclose(
-        jax.vmap(mid, in_axes=(0, None))(times, 4.0), n * times / 2, **tol
+        jax.vmap(span, in_axes=(0, None))(times, 4.0), n * times, **tol
     )
-    np.testing.assert_allclose(jax.grad(mid, argnums=0)(10.0, 4.0), n / 2, **tol)
-    assert jax.grad(mid, argnums=1)(10.0, 4.0) == 0.0
+    np.testing.assert_allclose(jax.grad(span, argnums=0)(10.0, 4.0), n, **tol)
+    assert jax.grad(span, argnums=1)(10.0, 4.0) == 0.0
 
 
 def test_events_stack_only_with_equal_static_fields(precision):

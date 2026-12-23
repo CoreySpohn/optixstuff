@@ -12,20 +12,16 @@ from conftest import record_from_basis
 from hwoutils.numerics import roundoff
 from hwoutils.precision import complex_of
 from hwoutils.testing import ulps
-from scipy.stats import beta, chi2
+from scipy.stats import beta
 
 from optixstuff import (
     NO_LINEAR_BOUND,
     NONFINITE,
     OUT_OF_LINEAR_RANGE,
     LinearRemainder,
-    bracket_tail,
     l2_norm,
-    tail_resolved,
 )
 from optixstuff.linear_remainder import peak_row_norm
-
-BUDGET = {"bracket": 1e-4}
 
 
 def _record(field, basis, scale, **kwargs):
@@ -438,64 +434,6 @@ def test_exact_requires_bounded_affine_command_law(
     assert record.probe_radii.shape == record.probe_errors.shape == (0, 0)
     assert record.suggested_radius == 0.0
     assert record.exceedance_upper == 1.0
-
-
-@vv.case("speckle-contract", "code-verification")
-def test_stochastic_tail_bracket(precision):
-    """Kills a wrong chi-square scale or reversed tail shifts or corrections.
-
-    The one-mode calibration uses chi-square survival and the model tail
-    brackets a two-sided Hoeffding interval from 20,000 exact draws (seed 0).
-
-    Args:
-        precision: Floating-point dtype.
-    """
-    field = jnp.zeros((8, 8), dtype=precision).at[0, :2].set(jnp.array([1.0, -1.0]))
-    field = field / jnp.linalg.norm(field)
-    mode = jnp.zeros_like(field).at[0, :2].set(jnp.array([1.0, -1.0]))
-    tolerance = 2e-4
-    radius = np.sqrt(2 * tolerance)  # Unit row gain and path gain.
-    sigma = jnp.asarray(radius / 2, dtype=precision)
-    p_out = chi2.sf(4.0, 1)
-
-    def linear_pixel(eps):
-        return jnp.fft.fft2(field * (1 + 1j * eps * mode), norm="ortho")[0, 0]
-
-    def exact_flux(eps):
-        image = jnp.fft.fft2(field * jnp.exp(1j * eps * mode), norm="ortho")
-        return jnp.abs(image[0, 0]) ** 2
-
-    # The linear pixel norm is convex over the accepted interval, so an
-    # endpoint gives its maximum. Both fields use the same input norm.
-    region_norm = jnp.max(
-        jnp.abs(jax.vmap(linear_pixel)(jnp.array([-radius, radius], dtype=precision)))
-    )
-    delta = tolerance * (2 * region_norm + tolerance)
-    flux_at_sigma = jnp.abs(linear_pixel(sigma)) ** 2
-    threshold = flux_at_sigma
-    assert 0 < delta < threshold
-    p_high = chi2.sf(float((threshold + delta) / flux_at_sigma), 1)
-    p_low = chi2.sf(float((threshold - delta) / flux_at_sigma), 1)
-    bracket = bracket_tail(p_high, p_low, p_out)
-    truth_out = chi2.sf(4.0, 1)
-    assert 0 < p_high - truth_out < p_low + truth_out < 1
-    _assert_ulps(
-        jnp.asarray(bracket),
-        jnp.array([p_high - float(p_out), p_low + float(p_out)], dtype=precision),
-        8,
-    )
-
-    n_draws = 20_000
-    draws = sigma * jax.random.normal(jax.random.key(0), (n_draws,), dtype=precision)
-    frequency = jnp.mean(jax.jit(jax.vmap(exact_flux))(draws) > threshold)
-    half_width = np.sqrt(np.log(2 / BUDGET["bracket"]) / (2 * n_draws))
-    lower, upper = bracket
-    assert lower <= frequency - half_width < frequency + half_width <= upper
-
-    np.testing.assert_array_equal(bracket_tail(0.01, 0.99, 0.02), (0.0, 1.0))
-    budget = jnp.asarray(0.125, dtype=precision)
-    assert tail_resolved(budget, budget / 10)
-    assert not tail_resolved(budget, budget / 5)
 
 
 @vv.case("speckle-contract", "code-verification")

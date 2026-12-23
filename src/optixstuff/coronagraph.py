@@ -428,9 +428,8 @@ class AbstractImagingCoronagraph(AbstractCoronagraph):
     ) -> SourcePSFs:
         """Source fractions; table grid=None retains native samples and metadata.
 
-        Products with a wavelength-limited source domain can use
-        :meth:`Band.contains_wavelength` for the mask and keep the wavelength's
-        working precision for physical scaling.
+        Products with a wavelength-limited source domain mask it themselves and keep
+        the wavelength's working precision for physical scaling.
 
         Args:
             wavelength_nm: Wavelength in nm.

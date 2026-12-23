@@ -73,7 +73,6 @@ def _spectral_cases():
     table = Transmission([480.0, 500.0, 520.0], [0.5, 0.75, 1.0])
     values = jnp.array([[0.75, 1.0, 1.25]])
     return {
-        "band": (band.contains_wavelength, (wave,), 0),
         "trapezoid": (trapezoid_weights, (wave,), 3),
         "transmission": (Transmission.__call__, (table, wave), 8),
         "transmission_mean": (lambda t: t.mean_nm, (table,), 24),
@@ -332,26 +331,6 @@ def _detector_case(entry):
             (plan, jnp.array(4.0)),
             4,
         ),
-        "collection_midpoint": (
-            lambda p, r: p.collection_midpoint_s(read_time_s=r, overlaps_read=False),
-            (plan, jnp.array(4.0)),
-            4,
-        ),
-        "event_midpoint": (
-            lambda e, r: e.collection_midpoint_s(read_time_s=r, overlaps_read=True),
-            (
-                ox.Exposure(
-                    1.0,
-                    ox.Pointing(0.0),
-                    plan,
-                    epoch=Epoch(),
-                    instrument="eac1",
-                    bands=rule.bands,
-                ),
-                jnp.array(4.0),
-            ),
-            4,
-        ),
         "on_epoch_zero": (
             lambda e: e.on_epoch(e.epoch).time_d,
             (
@@ -607,7 +586,6 @@ def _optics_case(entry):
         *(
             ("spectral", name)
             for name in (
-                "band",
                 "trapezoid",
                 "transmission",
                 "transmission_mean",
@@ -667,8 +645,6 @@ def _optics_case(entry):
                 "frame_plan_float_duration",
                 "occupied_time",
                 "collection_span",
-                "collection_midpoint",
-                "event_midpoint",
                 "on_epoch_zero",
                 "sampling",
                 "qe",
