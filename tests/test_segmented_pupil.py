@@ -5,6 +5,7 @@ import ineedvalidation as vv
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.testing import ulps
 
 import optixstuff as ox
 
@@ -73,6 +74,47 @@ class TestSegmentedPupil:
             ox.SegmentedPupil(
                 n_rings=2, segment_point_to_point_m=1.65, segment_shape="keystone"
             )
+
+
+@vv.case("unit-segment-phase", "code-verification", basis="floating-point")
+@pytest.mark.parametrize(("n", "gap_m"), [(0, 0.0), (2, 0.0), (3, 0.012)])
+def test_outline_is_the_edge_of_the_segments(n, gap_m):
+    """Fails if a loop has another size, place, order or sense, or is turned.
+
+    Each loop runs counterclockwise around its own center and encloses the area of a
+    hexagon, and the farthest corner lies on the circumscribed circle. Points left of
+    all six edges of a loop are those that ``sample`` counts for the segment.
+    """
+    pupil = ox.SegmentedPupil(
+        n_rings=n, segment_point_to_point_m=1.65, segment_gap_m=gap_m
+    )
+    outline = pupil.outline
+    assert outline.loop_sizes == (6,) * pupil.n_segments and not any(outline.kinds)
+    start = outline.vertices.values.reshape(-1, 6, 2)
+    edge = np.roll(start, -1, axis=1) - start
+    radius_m = pupil.circumscribed_diameter_m / 2
+    atol = ulps(16, radius_m**2)
+    np.testing.assert_allclose(
+        start.mean(axis=1), pupil.segment_centers_m, atol=atol, rtol=0
+    )
+    area_m2 = np.sum(start[..., 0] * edge[..., 1] - start[..., 1] * edge[..., 0], 1) / 2
+    np.testing.assert_allclose(
+        area_m2, 6 * np.sqrt(3) / 4 * 0.825**2, atol=atol, rtol=0
+    )
+    np.testing.assert_allclose(
+        np.hypot(*np.moveaxis(start, -1, 0)).max(), radius_m, atol=atol, rtol=0
+    )
+    grid = ox.PixelGrid.regular((40, 41), 2 * radius_m / 40, "meter")
+    x, y = np.meshgrid(*grid.regular_axes())
+    inside = np.ones((pupil.n_segments, 40, 41), dtype=bool)
+    for side in range(6):
+        (x0, y0), (dx, dy) = start[:, side].T, edge[:, side].T
+        along_x = np.multiply.outer(dx, y) - (dx * y0)[:, None, None]
+        along_y = np.multiply.outer(dy, x) - (dy * x0)[:, None, None]
+        inside &= along_x > along_y
+    np.testing.assert_array_equal(pupil.sample(grid, per_segment=True), inside)
+    for own, loop in zip(pupil.segment_outlines, start, strict=True):
+        np.testing.assert_array_equal(own.vertices.values, loop)
 
 
 @vv.regression
