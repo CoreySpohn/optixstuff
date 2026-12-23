@@ -42,7 +42,12 @@ from hwoutils.status import (
 from jaxtyping import Array, ArrayLike
 
 from optixstuff.grids import PixelGrid
-from optixstuff.spectral import Band, Quadrature, SpectralBreaks
+from optixstuff.spectral import (
+    Band,
+    Quadrature,
+    SpectralBreaks,
+    gauss_legendre_cells,
+)
 
 __all__ = [
     "AXES",
@@ -64,6 +69,9 @@ AXES = ("component", "source", "node", "exposure", "mode")
 
 _REGISTERED = 1e-9  # tol: algorithm, a step of a lattice
 _RIDGE = 1e-11  # tol: algorithm, keeps the solve for the weights of a lattice bounded
+_RING_ERROR = 0.035  # tol: physical, error of a ring that a rule still holds
+_NODES = 4
+"""Nodes per piece of a rule whose caller did not say, before any that are added."""
 
 
 def _check_axes(names) -> None:
@@ -263,6 +271,18 @@ class Image(eqx.Module):
         )
 
 
+def _cycles_held(n: int) -> float:
+    """Return the periods of a cosine across a piece that ``n`` Gauss nodes hold.
+
+    The error of the rule on ``cos(a x)`` over (-1, 1), over the length of the
+    interval, is ``a**(2n) 4**n n!**4 / ((2n + 1) (2n)!**3)``, and ``a`` is pi times
+    the number of periods.
+    """
+    log = math.log(_RING_ERROR * (2 * n + 1))
+    log += 3 * math.lgamma(2 * n + 1) - 4 * math.lgamma(n + 1)
+    return math.exp(log / (2 * n)) / (2 * math.pi)
+
+
 class BandRule(eqx.Module):
     """Wavelength nodes and weights that integrate over one band.
 
@@ -272,10 +292,17 @@ class BandRule(eqx.Module):
     The rule holds fixed numbers and no traced ones. They are known inside a compiled
     function, and another rule compiles another program.
 
+    Away from the source an image moves with the wavelength: a ring at a separation
+    of ``s`` lambda/D slides by ``s`` times the relative width of a piece. Where that
+    is too much for the nodes of the piece, the sum is wrong.
+    :meth:`held_lod` says how far a rule holds.
+
     Attributes:
         band: The band.
         pieces: ``(low_nm, high_nm, order)`` of each Gauss-Legendre piece, in
             order, or None for a rule built from bare nodes and for a coarse one.
+        open: Whether nobody said how many nodes to take, so that whoever knows how
+            far from the source the rule is read may add some, with :meth:`reaching`.
     """
 
     band: Band = eqx.field(static=True)
@@ -283,6 +310,7 @@ class BandRule(eqx.Module):
     _nodes: HostGrid = eqx.field(static=True)
     _weights: HostGrid = eqx.field(static=True)
     _shares: HostTable | None = eqx.field(static=True)
+    open: bool = eqx.field(static=True)
 
     def __init__(
         self,
@@ -291,6 +319,7 @@ class BandRule(eqx.Module):
         band: Band,
         pieces: tuple[tuple[float, float, int], ...] | None = None,
         shares: ArrayLike | None = None,
+        open: bool = False,
     ):
         """Store the numbers of a rule, which cannot be traced.
 
@@ -301,11 +330,12 @@ class BandRule(eqx.Module):
             band: The band.
             pieces: Layout of the Gauss-Legendre pieces, or None.
             shares: For a coarse rule, its :attr:`shares`.
+            open: Whether :meth:`reaching` may add nodes.
         """
         require_float64("a band rule")
         if np.ndim(nodes_nm) != 1 or np.shape(nodes_nm) != np.shape(weights_nm):
             raise ValueError("nodes_nm and weights_nm must both have shape (Q,)")
-        self.band, self.pieces = band, pieces
+        self.band, self.pieces, self.open = band, pieces, open
         self._nodes, self._weights = HostGrid(nodes_nm), HostGrid(weights_nm)
         self._shares = None if shares is None else HostTable(shares, np.float64)
 
@@ -355,7 +385,7 @@ class BandRule(eqx.Module):
         cls,
         band: Band,
         *models: SpectralBreaks,
-        order: int = 4,
+        order: int | None = None,
         breaks_nm: ArrayLike = (),
         field_lod: float | None = 0.0,
     ) -> Self:
@@ -368,7 +398,9 @@ class BandRule(eqx.Module):
         Args:
             band: The band to integrate over.
             *models: Models whose ``spectral_breaks_nm()`` are breaks.
-            order: Nodes per piece, before those that ``field_lod`` adds.
+            order: Nodes per piece, before those that ``field_lod`` adds. None takes
+                4 and, where no ``field_lod`` is given either, leaves the rule open:
+                an observatory then adds the nodes that its pixels need.
             breaks_nm: More break wavelengths in nm.
             field_lod: Largest separation read, in lambda/D at the band center.
                 It adds nodes that follow the diffraction rings.
@@ -377,9 +409,58 @@ class BandRule(eqx.Module):
             The rule of the band.
         """
         rule = Quadrature.build(
-            (band,), *models, order=order, breaks_nm=breaks_nm, field_lod=field_lod
+            (band,),
+            *models,
+            order=_NODES if order is None else order,
+            breaks_nm=breaks_nm,
+            field_lod=field_lod,
         )
-        return cls(rule.nodes_nm[0], rule.weights_nm[0], band, rule.pieces[0])
+        unsaid = order is None and field_lod == 0
+        return cls(
+            rule.nodes_nm[0],
+            rule.weights_nm[0],
+            band,
+            rule.pieces[0],
+            open=unsaid,
+        )
+
+    def held_lod(self) -> float:
+        """Return the largest separation that the nodes hold, in lambda/D.
+
+        Lambda/D is that at the center of the band. A piece with ``n`` nodes holds a
+        ring that slides by a number ``c`` of its periods, for which the error of
+        Gauss quadrature on ``cos(2 pi c x)`` stays at or below 3.5 percent: ``c`` is
+        0.6 for two nodes, 1.5 for four and 4.4 for ten. The error grows steeply
+        beyond.
+        """
+        low, high = self.band.low_nm, self.band.high_nm
+        pieces = self.pieces or ((low, high, self.nodes_nm.size),)
+        return min(
+            _cycles_held(n) / (self.band.center_nm * (1 / a - 1 / b))
+            for a, b, n in pieces
+        )
+
+    def reaching(self, separation_lod: float) -> "BandRule":
+        """Return a rule that holds to a separation, or this one if it is not open.
+
+        Each piece of an open rule gets the fewest nodes that hold, and no fewer
+        than it has. The rule that comes back is not open: the number is chosen.
+
+        Args:
+            separation_lod: Largest distance from a source at which the image is
+                read, in lambda/D at the center of the band.
+        """
+        if not self.open:
+            return self
+        pieces, parts = [], []
+        for a, b, n in self.pieces:
+            cycles = separation_lod * self.band.center_nm * (1 / a - 1 / b)
+            while _cycles_held(n) < cycles:
+                n += 1
+            pieces.append((a, b, n))
+            parts.append(gauss_legendre_cells((a, b), n))
+        nodes, weights = (np.concatenate(x) for x in zip(*parts, strict=True))
+        return BandRule(nodes, weights, self.band, tuple(pieces))
 
     def coarse(self, n: int) -> "BandRule":
         """Return the Gauss rule with ``n`` nodes of this rule's own sums.

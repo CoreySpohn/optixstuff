@@ -683,3 +683,43 @@ def test_the_records_refuse_a_process_without_64_bits():
         build()
         with jax.enable_x64(False), pytest.raises(PrecisionError, match="float64"):
             build()
+
+
+@pytest.mark.parametrize(("n", "cycles"), [(2, 0.56), (4, 1.5), (10, 4.4)])
+def test_a_rule_holds_the_ring_that_it_says(n, cycles):
+    """Fails if held_lod promises a separation at which the nodes are wrong.
+
+    A ring at ``s`` lambda/D slides by ``s * center * (1/low - 1/high)`` of its periods
+    across a band. A cosine with that many periods, at its worst phase, integrates with
+    n Gauss nodes to 3.5 percent; with a fifth more periods it does not.
+    """
+    rule = BandRule.from_band(BAND, order=n)
+    per_lod = BAND.center_nm * (1 / BAND.low_nm - 1 / BAND.high_nm)
+    np.testing.assert_allclose(rule.held_lod() * per_lod, cycles, rtol=0.03)
+
+    def error(periods):
+        x = (rule.nodes_nm - BAND.center_nm) / (BAND.high_nm - BAND.low_nm)
+        w = rule.weights_nm / rule.weights_nm.sum()
+        k = 2 * np.pi * periods
+        got = w @ np.cos(k * x)
+        return abs(got - np.sinc(periods))
+
+    assert error(rule.held_lod() * per_lod) < 0.036
+    assert error(1.3 * rule.held_lod() * per_lod) > 0.036
+
+
+def test_only_a_rule_that_left_the_number_open_gets_nodes():
+    """Fails if nodes that a caller chose change, or an open rule does not reach."""
+    breaks = [520.0]
+    free = BandRule.from_band(BAND, breaks_nm=breaks)
+    far = free.reaching(60.0)
+    assert far.held_lod() >= 60.0 > free.held_lod()
+    assert [p[:2] for p in far.pieces] == [p[:2] for p in free.pieces]
+    _same(far.weights_nm.sum(), free.weights_nm.sum())
+    assert not far.open
+    assert free.reaching(1.0).nodes_nm.size == free.nodes_nm.size
+    for said in (
+        BandRule.from_band(BAND, order=4),
+        BandRule.from_band(BAND, field_lod=3),
+    ):
+        assert said.reaching(60.0) is said
