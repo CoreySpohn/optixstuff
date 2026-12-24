@@ -13,21 +13,17 @@ from dataclasses import dataclass, field, fields, replace
 from operator import index, mul, truediv
 from typing import NamedTuple
 
-import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils import kernels
-from hwoutils.angles import same_angle_deg
 from hwoutils.constants import arcsec2rad, two_pi
 from hwoutils.conversions import lambda_d_to_arcsec
 from hwoutils.leaves import (
-    as_float_leaf,
     as_leaf,
     canonical,
     holds_tracer,
     is_traced,
-    optional,
 )
 from hwoutils.map_coordinates import map_coordinates
 from hwoutils.numerics import COARSEST, eps
@@ -473,26 +469,6 @@ class PixelGrid:
             )
         )
 
-    def is_refinement_of(self, coarse: "PixelGrid", *, margin: int) -> bool:
-        """Check a symmetric, cell-preserving refinement on the host.
-
-        Args:
-            coarse: Grid before padding and subdivision.
-            margin: Nonnegative padding on each side in coarse pixels.
-
-        Returns:
-            Whether one integer factor reproduces both axes and their centers.
-        """
-        margin = index(margin)
-        if margin < 0:
-            raise ValueError("margin must be nonnegative")
-        factor, rest = divmod(self.shape[0], coarse.shape[0] + 2 * margin)
-        return (
-            rest == 0
-            and factor >= 1
-            and self.same_registration(coarse.refined(factor, margin))
-        )
-
     def relation_to(self, coarse: "PixelGrid") -> GridRelation:
         """Locate the coarse centers in this fine grid on the host.
 
@@ -825,50 +801,6 @@ class GridArray:
         return result
 
 
-PLANE_QUANTITIES = ("image", "variance", "standard_deviation")
-"""Words naming what a plane of values is: the quantity itself, its variance or
-its standard deviation. ExposureData and ZeroPoint read this one enumeration;
-a unit string is derived from it for display only."""
-
-_PLANE_FORMS = dict(
-    zip(PLANE_QUANTITIES, ((1, "{}"), (2, "({})^2"), (1, "std({})")), strict=True)
-)
-
-
-def plane_power(plane: str) -> int:
-    """Return the power of a unit conversion factor that a plane scales by.
-
-    Args:
-        plane: A member of ``PLANE_QUANTITIES``.
-
-    Returns:
-        1 for an image or a standard deviation, 2 for a variance.
-
-    Raises:
-        ValueError: If ``plane`` is not a member of ``PLANE_QUANTITIES``.
-    """
-    if plane not in _PLANE_FORMS:
-        raise ValueError(f"plane must be one of {PLANE_QUANTITIES}, got {plane!r}")
-    return _PLANE_FORMS[plane][0]
-
-
-def plane_unit(unit: str, plane: str) -> str:
-    """Derive the display unit string of a plane from its numerator unit.
-
-    Args:
-        unit: Numerator unit of the image values, such as ``"MJy"``.
-        plane: A member of ``PLANE_QUANTITIES``.
-
-    Returns:
-        ``unit``, ``(unit)^2`` or ``std(unit)``.
-
-    Raises:
-        ValueError: If ``plane`` is not a member of ``PLANE_QUANTITIES``.
-    """
-    plane_power(plane)
-    return _PLANE_FORMS[plane][1].format(unit)
-
-
 @jax.tree_util.register_static
 @dataclass(frozen=True)
 class Measure:
@@ -1001,29 +933,6 @@ class Image(GridArray):
         if re.search(r"/\s*sr\b|\bsr\s*(?:\^|\*\*)?\{?-1\b", self.quantity):
             raise ValueError("quantity must contain only the numerator unit")
 
-    def sky_mapping(self, *, parity=None, roll_deg=None) -> "SkyMapping":
-        """Read the sky orientation of a standalone angular image.
-
-        Args:
-            parity: Optional redundant hardware parity.
-            roll_deg: Optional host roll, checked to one float32 spacing.
-
-        Returns:
-            The mapping with the orientation removed from its grid.
-        """
-        orientation = self.grid.orientation
-        if orientation is None:
-            raise ValueError("image grid requires a sky orientation")
-        if parity is not None and orientation.parity != parity:
-            raise ValueError("image orientation conflicts with hardware parity")
-        if roll_deg is not None:
-            angle = orientation.pa_y_deg
-            roll = float(roll_deg)
-            spacing = np.spacing(np.float32(max(abs(angle), abs(roll))))
-            if not same_angle_deg(angle, roll, atol_deg=spacing):
-                raise ValueError("image orientation conflicts with exposure roll")
-        return SkyMapping(replace(self.grid, orientation=None), orientation)
-
     def integrated(self) -> "Image":
         """Convert a point density to a cell integral by the midpoint rule.
 
@@ -1076,75 +985,6 @@ class Image(GridArray):
             self.cutoff_cycles_per_sample,
         )
         return Image.tree_unflatten(metadata, (data,))
-
-
-class SkyMapping(eqx.Module):
-    """One angular detector grid, sky orientation and optional target offset.
-
-    Pixel pairs are (column, row). Sky pairs are (east, north) in arcseconds.
-    The detector offset is added after rotation and stays fixed under roll.
-
-    Attributes:
-        grid: Unoriented angular detector geometry.
-        roll_deg: Position angle of detector +y east of north.
-        parity: Hardware handedness.
-        offset_xy_arcsec: Optional detector displacement of the target.
-    """
-
-    grid: PixelGrid = eqx.field(static=True)
-    roll_deg: jax.Array
-    parity: int = eqx.field(static=True)
-    offset_xy_arcsec: jax.Array | None = eqx.field(converter=optional(as_float_leaf))
-
-    def __init__(
-        self, grid: PixelGrid, orientation: SkyOrientation, offset_xy_arcsec=None
-    ):
-        """Bind the sky transform of a single image.
-
-        Args:
-            grid: Unoriented detector grid in arcseconds.
-            orientation: Roll and parity of this event.
-            offset_xy_arcsec: Detector (x, y) pointing offset in arcseconds.
-        """
-        if grid.unit != "arcsec" or grid.orientation is not None:
-            raise ValueError("require an unoriented arcsec grid")
-        if not isinstance(orientation, SkyOrientation):
-            raise TypeError("a SkyOrientation is required")
-        self.grid = grid
-        self.roll_deg = as_float_leaf(orientation.pa_y_deg)
-        self.parity = orientation.parity
-        self.offset_xy_arcsec = offset_xy_arcsec
-
-    def __check_init__(self):
-        """Require a single, finite pointing."""
-        if self.roll_deg.ndim:
-            raise ValueError("select one roll")
-        offset = self.offset_xy_arcsec
-        if offset is not None and (
-            offset.shape != (2,)
-            or (not is_traced(offset) and not np.isfinite(np.asarray(offset)).all())
-        ):
-            raise ValueError("offset_xy_arcsec must be a finite pair")
-
-    @property
-    def orientation(self) -> SkyOrientation:
-        """The detector +y position angle and hardware parity."""
-        return SkyOrientation(self.roll_deg, self.parity)
-
-    def sky_to_pixel(self, east_arcsec, north_arcsec) -> _XY:
-        """Project a target-relative sky position.
-
-        Args:
-            east_arcsec: Eastward separation in arcseconds.
-            north_arcsec: Northward separation in arcseconds.
-
-        Returns:
-            Detector (column, row) at integer pixel centers.
-        """
-        x, y = self.orientation.sky_to_detector(
-            east_arcsec, north_arcsec, offset_xy=self.offset_xy_arcsec
-        )
-        return self.grid.unit_to_pixel(x, y)
 
 
 def can_reconstruct(cutoff_cycles_per_sample: tuple[float, float]) -> bool:
@@ -1418,16 +1258,16 @@ def _require_axis_aligned(name, source_grid, target_grid, mapping):
             )
 
 
-def _check_shift(shift_xy_px, *, name="shift_xy_px"):
+def _check_shift(shift_xy_px):
     """Keep host displacements in float64 and traced ones in working precision."""
     if shift_xy_px is None:
         return None
     traced = holds_tracer(shift_xy_px)
     shift = jnp.asarray(shift_xy_px) if traced else np.asarray(shift_xy_px)
     if shift.shape != (2,):
-        raise ValueError(f"{name} must have shape (2,)")
+        raise ValueError("shift_xy_px must have shape (2,)")
     if shift.dtype.kind not in "iuf" or (not traced and not np.all(np.isfinite(shift))):
-        raise ValueError(f"{name} must be a pair of finite real numbers")
+        raise ValueError("shift_xy_px must be a pair of finite real numbers")
     if traced:
         return shift.astype(jnp.result_type(shift, 1.0))
     return np.asarray(shift, dtype=np.float64)
@@ -2149,7 +1989,6 @@ def footprint_overlap(
     *,
     dtype=None,
     shift_xy_px=None,
-    center_shift=None,
 ) -> CellOverlap:
     """Compute pixel overlaps for grids in a common frame.
 
@@ -2180,7 +2019,6 @@ def footprint_overlap(
         dtype: Dtype for the stored weights. Defaults to construction precision.
         shift_xy_px: Optional (dx, dy) displacement in target pixels, concrete
             or traced. Positive x moves content toward larger columns.
-        center_shift: Legacy (dy, dx) spelling of shift_xy_px=(dx, dy).
 
     Returns:
         The reusable overlap operator.
@@ -2192,12 +2030,7 @@ def footprint_overlap(
     dtype = float_dtype() if dtype is None else dtype
     nominal = cells
     traced_shift = None
-    if center_shift is not None and shift_xy_px is not None:
-        raise ValueError("supply only shift_xy_px or center_shift")
-    if center_shift is not None:
-        shift = _check_shift(center_shift, name="center_shift")[::-1]
-    else:
-        shift = _check_shift(shift_xy_px)
+    shift = _check_shift(shift_xy_px)
     if shift is not None:
         if is_traced(shift):
             traced_shift = shift

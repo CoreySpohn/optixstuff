@@ -10,11 +10,10 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_float_leaf, as_leaf, is_traced, require_range
 from hwoutils.numerics import roundoff
+from hwoutils.status import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 from jax.typing import ArrayLike
 from jaxtyping import Array
 from scipy.stats import beta
-
-from optixstuff.status import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 
 
 def _sqrt_at_zero(squared):
@@ -117,7 +116,7 @@ class LinearRemainder(eqx.Module):
         probe_status: Int32 diagnostic word, keyword-only. A nonfinite probe or
             held-out error sets NONFINITE. The analytic bound is evaluated
             separately.
-        is_exact: Explicit certification that the path is affine.
+        exact: Explicit certification that the path is affine.
 
     Before measurement, both probe arrays have shape (0, 0), with a suggested
     radius of zero and an exceedance upper bound of one.
@@ -137,18 +136,13 @@ class LinearRemainder(eqx.Module):
     exceedance_upper: Array = eqx.field(converter=as_float_leaf)
     probe_status: Array = eqx.field(default=0, converter=jnp.int32, kw_only=True)
 
-    is_exact: bool = eqx.field(static=True, kw_only=True, default=False)
-
-    @property
-    def exact(self) -> bool:
-        """Whether the builder certified an exact affine field path."""
-        return self.is_exact
+    exact: bool = eqx.field(static=True, kw_only=True, default=False)
 
     def __check_init__(self):
         """Validate the command metric and the certified wavelength interval."""
         if self.command_law not in ("affine", "exponential"):
             raise ValueError("unknown command_law")
-        if self.is_exact and self.command_law != "affine":
+        if self.exact and self.command_law != "affine":
             raise ValueError("only an affine command path can be exact")
         if self.scale.ndim != 1 or self.wavelength_domain_nm.shape != (2,):
             raise ValueError("require scale (M,) and wavelength_domain_nm (low, high)")

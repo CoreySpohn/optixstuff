@@ -19,13 +19,13 @@ from hwoutils.leaves import (
     require_range,
 )
 from hwoutils.precision import like
+from hwoutils.status import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
 from optixstuff.grids import PixelGrid
 from optixstuff.linear_remainder import LinearRemainder, _command
 from optixstuff.spectral import same_wavelength, within_band
-from optixstuff.status import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 
 
 class FocalResponse(eqx.Module):
@@ -51,7 +51,7 @@ class FocalResponse(eqx.Module):
     G: Array = eqx.field(converter=as_complex_leaf)
     grid: PixelGrid
     input_energy: Array = eqx.field(converter=as_float_leaf)
-    wavelengths_nm: Array | None = eqx.field(converter=optional(as_float_leaf))
+    wavelengths_nm: Array = eqx.field(converter=as_float_leaf, kw_only=True)
     wavelength_law: Literal["opd", "amplitude"] | None = eqx.field(
         static=True, kw_only=True
     )
@@ -60,7 +60,6 @@ class FocalResponse(eqx.Module):
         default=None, kw_only=True, converter=optional(as_float_leaf)
     )
     exact_node: Array = eqx.field(default=True, kw_only=True, converter=jnp.asarray)
-    _legacy_layout: bool = eqx.field(static=True, kw_only=True, default=False)
     source_nodes_nm: Array | None = eqx.field(
         default=None, kw_only=True, converter=optional(as_float_leaf)
     )
@@ -72,18 +71,14 @@ class FocalResponse(eqx.Module):
         G,
         grid,
         input_energy,
-        reference_wavelength_nm=None,
         *,
+        wavelengths_nm,
         wavelength_law,
-        wavelengths_nm=None,
         remainder=None,
         tolerance=None,
         exact_node=True,
         source_nodes_nm=None,
-        wavelength_nodes_nm=None,
-        sampled_wavelength_nm=None,
         names=None,
-        _legacy_layout=False,
     ):
         """Build a response with one leading plane per wavelength.
 
@@ -92,17 +87,13 @@ class FocalResponse(eqx.Module):
             G: Complex sensitivities (L, M, Y, X).
             grid: Focal sampling geometry.
             input_energy: Positive reference energy per plane.
-            reference_wavelength_nm: Legacy scalar reference or wavelength vector.
-            wavelength_law: OPD, amplitude, or None for measured nodes.
             wavelengths_nm: Increasing wavelength vector (L,).
+            wavelength_law: OPD, amplitude, or None for measured nodes.
             remainder: Optional certificate for the command basis.
             tolerance: Allowed normalized field error.
             exact_node: Scalar flag certifying a slice at a stored node.
             source_nodes_nm: Original table nodes for a slice.
-            wavelength_nodes_nm: Legacy spelling of the table nodes.
-            sampled_wavelength_nm: Legacy table slice selector.
             names: Names of the modes, or None for ``"mode 0"`` and so on.
-            _legacy_layout: Preserve the original layout on record replacement.
         """
         if names is None:
             count = np.shape(G)[-3] if np.ndim(G) > 2 else 0
@@ -111,59 +102,13 @@ class FocalResponse(eqx.Module):
         self.e_nom = e_nom
         self.G = G
         self.grid = grid
+        self.input_energy = input_energy
+        self.wavelengths_nm = wavelengths_nm
         self.wavelength_law = wavelength_law
         self.remainder = remainder
         self.tolerance = tolerance
-        if reference_wavelength_nm is not None and np.ndim(reference_wavelength_nm):
-            if wavelengths_nm is not None:
-                raise ValueError("give wavelengths_nm once")
-            wavelengths_nm, reference_wavelength_nm = reference_wavelength_nm, None
-        # The old scalar-reference constructor has two consumers that inspect
-        # ranks. Only that spelling may omit the plane axis or table labels.
-        legacy = _legacy_layout or reference_wavelength_nm is not None
-        self._legacy_layout = legacy
-        if reference_wavelength_nm is not None:
-            if grid.frame is not None and is_concrete(reference_wavelength_nm):
-                if float(reference_wavelength_nm) != grid.frame.reference_wavelength_nm:
-                    raise ValueError("reference_wavelength_nm must match grid.frame")
-            if wavelengths_nm is None and wavelength_law is not None:
-                wavelengths_nm = jnp.atleast_1d(
-                    like(reference_wavelength_nm, as_complex_leaf(e_nom))
-                )
-        if wavelength_nodes_nm is not None:
-            if np.ndim(e_nom) == 2:
-                source_nodes_nm = wavelength_nodes_nm
-                if sampled_wavelength_nm is None and np.size(wavelength_nodes_nm) > 1:
-                    raise ValueError("a table slice requires a sampled wavelength")
-            else:
-                wavelengths_nm = wavelength_nodes_nm
-        if sampled_wavelength_nm is not None:
-            if not legacy or np.ndim(sampled_wavelength_nm) or np.ndim(e_nom) != 2:
-                raise ValueError("sampled_wavelength_nm requires a single plane")
-            exact_node = jnp.asarray(
-                jnp.isfinite(sampled_wavelength_nm), dtype=jnp.bool_
-            )
-            if source_nodes_nm is None:
-                source_nodes_nm = wavelengths_nm
-            # A legacy non-node carries no query. Its finite placeholder
-            # cannot certify a sample because exact_node is false.
-            fallback = grid.frame.reference_wavelength_nm if grid.frame else 1.0
-            wavelengths_nm = jnp.atleast_1d(
-                jnp.where(exact_node, sampled_wavelength_nm, fallback)
-            )
-        if (
-            legacy
-            and wavelengths_nm is not None
-            and np.ndim(e_nom) == 3
-            and np.ndim(input_energy) == 0
-        ):
-            input_energy = jnp.broadcast_to(
-                as_float_leaf(input_energy), np.shape(e_nom)[:1]
-            )
-        self.input_energy = input_energy
-        self.wavelengths_nm = wavelengths_nm
-        self.source_nodes_nm = source_nodes_nm
         self.exact_node = exact_node
+        self.source_nodes_nm = source_nodes_nm
 
     @property
     def reference_wavelength_nm(self):
@@ -181,13 +126,12 @@ class FocalResponse(eqx.Module):
 
     def __check_init__(self):
         """Validate spatial, spectral and mode axes before tracing."""
-        ranks = (2, 3) if self._legacy_layout else (3,)
-        if self.e_nom.ndim not in ranks or self.e_nom.shape[-2:] != self.grid.shape:
+        if self.e_nom.ndim != 3 or self.e_nom.shape[-2:] != self.grid.shape:
             raise ValueError("e_nom must have shape (L, Y, X) on grid")
-        planes = self.e_nom.shape[:-2]
+        planes = self.e_nom.shape[:1]
         if (
-            self.G.ndim != self.e_nom.ndim + 1
-            or self.G.shape[:-3] != planes
+            self.G.ndim != 4
+            or self.G.shape[:1] != planes
             or self.G.shape[-2:] != self.grid.shape
         ):
             raise ValueError("G must have shape (L, M, Y, X) on grid")
@@ -197,39 +141,27 @@ class FocalResponse(eqx.Module):
                 f"{self.names}"
             )
         require_range("input_energy", self.input_energy, 0.0, open_low=True)
-        if self.input_energy.shape != planes and (
-            self.wavelengths_nm is not None or self.input_energy.ndim
-        ):
+        if self.input_energy.shape != planes:
             raise ValueError("input_energy must match the wavelength axis")
         law = self.wavelength_law
-        if law not in (None, "opd", "amplitude") or (not planes and law is None):
+        if law not in (None, "opd", "amplitude"):
             raise ValueError(
                 'pass wavelength_law="opd" or "amplitude" for an analytic response'
             )
-        if law is not None and planes and planes != (1,):
+        if law is not None and planes != (1,):
             raise ValueError("pass wavelength_law=None for a table")
         nodes = self.wavelengths_nm
-        if nodes is None:
-            if not self._legacy_layout or law is not None or self.remainder is not None:
-                raise ValueError("wavelengths_nm required for a certified response")
-        else:
-            if nodes.shape != (planes or (1,)) or not nodes.size:
-                raise ValueError("wavelengths_nm must have one entry per plane")
-            require_range("wavelengths_nm", nodes, 0, open_low=True)
-            if is_concrete(nodes) and np.any(np.diff(np.asarray(nodes)) <= 0):
-                raise ValueError("wavelengths_nm must increase strictly")
-            if (
-                law is not None
-                and not self._legacy_layout
-                and self.source_nodes_nm is None
-                and self.grid.frame is not None
-                and is_concrete(nodes)
-            ):
-                reference = np.asarray(
-                    self.grid.frame.reference_wavelength_nm, dtype=nodes.dtype
-                )
-                if np.asarray(nodes)[0] != reference:
-                    raise ValueError("analytic reference must match grid.frame")
+        if nodes.shape != planes or not nodes.size:
+            raise ValueError("wavelengths_nm must have one entry per plane")
+        require_range("wavelengths_nm", nodes, 0, open_low=True)
+        if is_concrete(nodes) and np.any(np.diff(np.asarray(nodes)) <= 0):
+            raise ValueError("wavelengths_nm must increase strictly")
+        frame = self.grid.frame
+        stated = law is not None and self.source_nodes_nm is None and frame is not None
+        if stated and is_concrete(nodes):
+            reference = np.asarray(frame.reference_wavelength_nm, dtype=nodes.dtype)
+            if np.asarray(nodes)[0] != reference:
+                raise ValueError("analytic reference must match grid.frame")
         if self.exact_node.shape or self.exact_node.dtype != jnp.bool_:
             raise ValueError("exact_node must be a scalar boolean")
         if self.source_nodes_nm is not None:
@@ -320,8 +252,7 @@ class FocalResponse(eqx.Module):
             Complex amplitude density increments (..., L, Y, X).
         """
         eps = _command(eps, self.G.shape[-3])
-        modes = self.G if self.G.ndim == 4 else self.G[None]
-        return jnp.einsum("...m,lmyx->...lyx", eps, modes)
+        return jnp.einsum("...m,lmyx->...lyx", eps, self.G)
 
     def at_wavelength(self, wavelength_nm: ArrayLike) -> "FocalResponse":
         """Interpolate complex table densities and energy at one wavelength.
@@ -333,7 +264,7 @@ class FocalResponse(eqx.Module):
             One plane retaining the original node identity. Only an exact hit
             on the input table retains certification.
         """
-        if self.wavelength_law is not None or self.wavelengths_nm is None:
+        if self.wavelength_law is not None:
             raise ValueError("require a table with wavelength nodes")
         wave = as_float_leaf(wavelength_nm)
         if wave.ndim:
@@ -371,8 +302,6 @@ class FocalResponse(eqx.Module):
             Complex field (..., L, Y, X) and int32 status (..., L).
         """
         eps = _command(eps, self.G.shape[-3])
-        if self.wavelengths_nm is None:
-            raise ValueError("field requires recorded wavelengths_nm")
         wave = self.wavelengths_nm
         response = self
         if wavelength_nm is not None:
@@ -386,10 +315,8 @@ class FocalResponse(eqx.Module):
                         jnp.isfinite(query) & (query > 0), query, wave.dtype.type(1)
                     )
                 )
-        nominal = response.e_nom.reshape((-1, *self.grid.shape))
-        modes = response.G if response.G.ndim == 4 else response.G[None]
-        valid = jnp.isfinite(nominal) & jnp.all(jnp.isfinite(modes), axis=1)
-        energy = jnp.atleast_1d(response.input_energy)
+        nominal, energy = response.e_nom, response.input_energy
+        valid = jnp.isfinite(nominal) & jnp.all(jnp.isfinite(response.G), axis=1)
         valid &= (jnp.isfinite(energy) & (energy > 0))[:, None, None]
         finite = jnp.all(jnp.isfinite(eps), axis=-1)
         clean = eqx.tree_at(
@@ -466,7 +393,7 @@ class FocalResponse(eqx.Module):
         updated = replace(
             record,
             bounded=record.bounded and math.isfinite(gain),
-            is_exact=record.exact and valid,
+            exact=record.exact and valid,
             path_gain=rounded,
             probe_radii=record.probe_radii[:0, :0],
             probe_errors=record.probe_errors[:0, :0],

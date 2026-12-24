@@ -8,7 +8,7 @@ import pytest
 from hwoutils.testing import ulps
 
 from optixstuff import Arc, Outline, Placement, Segment
-from optixstuff.placement import COORDINATE_LEAVES, COORDINATES
+from optixstuff.placement import COORDINATES
 
 PIVOT = (1.5, -0.5)
 EXTENT = 8.0  # largest coordinate magnitude in the fixtures, in meters
@@ -149,16 +149,16 @@ def test_pivot_is_invariant_and_fixed(precision):
     )
 
 
-def test_every_coordinate_names_a_placement_leaf():
-    """Fails if a coordinate name has no leaf to free, or a leaf no name.
-
-    Truth: the six names of ``COORDINATES`` map onto exactly the four array
-    leaves of ``Placement``, and the vector holds one entry per name.
-    """
-    leaves = {"shift_m", "clock_rad", "log_magnification", "shear"}
-    assert set(COORDINATE_LEAVES) == set(COORDINATES)
-    assert set(COORDINATE_LEAVES.values()) == leaves
-    assert Placement().vector().shape == (len(COORDINATES),)
+def test_every_coordinate_names_an_entry_of_the_vector():
+    """Fails if a name of ``COORDINATES`` stands for another entry of the vector."""
+    values = dict(zip(COORDINATES, np.arange(1.0, 7.0), strict=True))
+    placement = Placement(
+        shift_m=(values["shift_x"], values["shift_y"]),
+        clock_rad=values["clock"],
+        log_magnification=values["log_magnification"],
+        shear=(values["shear_xx"], values["shear_xy"]),
+    )
+    np.testing.assert_array_equal(placement.vector(), list(values.values()))
 
 
 @vv.case("placement-chart", "code-verification")

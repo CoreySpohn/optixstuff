@@ -11,6 +11,7 @@ from conftest import (
     record_from_basis,
 )
 from hwoutils.leaves import canonical
+from hwoutils.status import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 from hwoutils.testing import ulps
 
 import optixstuff as ox
@@ -20,10 +21,10 @@ from optixstuff.grids import Frame, PixelGrid
 def test_focal_response_integrates_density_over_the_grid():
     """Fails if either amplitude skips or repeats the pixel-area conversion."""
     grid = PixelGrid.focal(2, 0.25, Frame(500.0, 1.0, "circumscribed"))
-    nominal = jnp.array([[1 + 2j, -3j], [2 - 1j, 0.5j]])
-    jacobian = jnp.array([[[0.5j, 1.0], [-2 * (1 + 1j), 0.0]]])
+    nominal = jnp.array([[[1 + 2j, -3j], [2 - 1j, 0.5j]]])
+    jacobian = jnp.array([[[[0.5j, 1.0], [-2 * (1 + 1j), 0.0]]]])
     response = ox.FocalResponse(
-        nominal, jacobian, grid, 12.0, 500.0, wavelength_law="opd"
+        nominal, jacobian, grid, [12.0], wavelengths_nm=[500.0], wavelength_law="opd"
     )
     e_pixel, g_pixel = response.per_pixel()
     np.testing.assert_allclose(
@@ -41,7 +42,7 @@ def test_focal_response_requires_law_matching_layout(small_response):
     """
     r = small_response
     with pytest.raises(TypeError, match="wavelength_law"):
-        ox.FocalResponse(r.e_nom, r.G, r.grid, r.input_energy, 500.0)
+        ox.FocalResponse(r.e_nom, r.G, r.grid, r.input_energy, wavelengths_nm=[500.0])
     assert replace(r, wavelength_law=None).wavelengths_nm.shape == (1,)
     with pytest.raises(ValueError, match="e_nom"):
         replace(r, e_nom=r.e_nom[0], G=r.G[0])
@@ -90,14 +91,14 @@ def test_missing_record_sets_no_linear_bound(small_response):
     for record in (None, unbounded):
         open_law = replace(response, remainder=record, tolerance=0.006)
         np.testing.assert_array_equal(
-            open_law.command_status(eps), [ox.NO_LINEAR_BOUND] * 2
+            open_law.command_status(eps), [NO_LINEAR_BOUND] * 2
         )
         np.testing.assert_array_equal(
             open_law.wavelength_status(jnp.array([500.0, 600.0])),
-            [ox.NO_LINEAR_BOUND] * 2,
+            [NO_LINEAR_BOUND] * 2,
         )
     bounded = replace(response, remainder=_bounded_record(), tolerance=0.006)
-    out = ox.OUT_OF_LINEAR_RANGE
+    out = OUT_OF_LINEAR_RANGE
     np.testing.assert_array_equal(bounded.command_status(eps), [0, out])
     with pytest.raises(TypeError, match="real floating"):
         bounded.command_status(jnp.array([[0.0, 1e-3j]]))
@@ -116,7 +117,7 @@ def test_wavelength_status_accepts_single_plane_domain(small_response, law):
             _bounded_record(), wavelength_domain_nm=jnp.array([450.0, 550.0])
         ),
     )
-    out = ox.OUT_OF_LINEAR_RANGE
+    out = OUT_OF_LINEAR_RANGE
     np.testing.assert_array_equal(
         response.wavelength_status(jnp.array([449.0, 510.0, 551.0])), [out, 0, out]
     )
@@ -145,7 +146,7 @@ def test_wavelength_status_matches_rounded_nodes(precision):
     # At 500 nm, 1e-3 nm is more than four float32 ULPs.
     wavelengths = jnp.stack([near, near + 1e-3, nodes[1].astype(precision)])
     status = eqx.filter_jit(ox.FocalResponse.wavelength_status)
-    out = ox.OUT_OF_LINEAR_RANGE
+    out = OUT_OF_LINEAR_RANGE
     np.testing.assert_array_equal(status(table, wavelengths), [0, out, 0])
     np.testing.assert_array_equal(status(sample, wavelengths), [0, out, out])
     np.testing.assert_array_equal(status(interpolated, wavelengths), [out, out, out])
@@ -163,29 +164,19 @@ def test_edge_node_admitted_by_response(small_response):
 def test_complex_increment(small_response):
     """Fails if the mode contraction loses a complex phase or singleton plane."""
     base = small_response
-    old = ox.FocalResponse(
-        base.e_nom[0],
-        base.G[0],
-        base.grid,
-        base.input_energy[0],
-        500.0,
-        wavelength_law="opd",
-    )
     response = replace(
         base,
         remainder=_bounded_record(),
         tolerance=0.25,
     )
     command = jnp.array([0.125, -0.25])
-    # Test-only copy of the original monochromatic contraction.
-    before = jnp.einsum("m,myx->yx", command, old.G)
+    before = command[0] * base.G[0, 0] + command[1] * base.G[0, 1]
     np.testing.assert_array_equal(response.increment(command), before[None])
     field, word = eqx.filter_jit(ox.FocalResponse.field)(response, command)
     assert field.shape == (1, 3, 4) and word.shape == (1,) and int(word[0]) == 0
     np.testing.assert_allclose(
-        field[0], old.e_nom + before, rtol=float(ulps(4, 1.0)), atol=0
+        field[0], base.e_nom[0] + before, rtol=float(ulps(4, 1.0)), atol=0
     )
-    np.testing.assert_array_equal(response.per_pixel()[1][0], old.per_pixel()[1])
     for value in (jnp.array([1, 2]), jnp.array([1j, 0j])):
         with pytest.raises(TypeError, match="real floating"):
             response.field(value)
@@ -193,13 +184,13 @@ def test_complex_increment(small_response):
         response.increment(command[:1])
     broken = replace(response, G=response.G.at[0, 0, 1, 2].set(jnp.nan))
     value, word = broken.field(command)
-    assert value[0, 1, 2] == 0 and word[0] == ox.NONFINITE
+    assert value[0, 1, 2] == 0 and word[0] == NONFINITE
     nonfinite, status = response.field(jnp.array([jnp.nan, 0.0]))
     np.testing.assert_array_equal(nonfinite, 0)
-    np.testing.assert_array_equal(status, [ox.NONFINITE])
+    np.testing.assert_array_equal(status, [NONFINITE])
     double, word = response.field(command, wavelength_nm=1000.0)
-    np.testing.assert_array_equal(double[0], old.e_nom + before / 2)
-    assert word[0] == ox.OUT_OF_LINEAR_RANGE
+    np.testing.assert_array_equal(double[0], base.e_nom[0] + before / 2)
+    assert word[0] == OUT_OF_LINEAR_RANGE
 
 
 def test_response_nodes():
@@ -226,13 +217,13 @@ def test_response_nodes():
     np.testing.assert_array_equal(middle.input_energy, [2])
     value, word = evaluate(middle, eps)
     np.testing.assert_array_equal(value, [[[1]]])
-    assert not middle.exact_node and word[0] == ox.OUT_OF_LINEAR_RANGE
-    for wave, expected in ((500.0, 0), (600.0, ox.OUT_OF_LINEAR_RANGE), (700.0, 0)):
+    assert not middle.exact_node and word[0] == OUT_OF_LINEAR_RANGE
+    for wave, expected in ((500.0, 0), (600.0, OUT_OF_LINEAR_RANGE), (700.0, 0)):
         _, word = evaluate(response, eps, wavelength_nm=jnp.asarray(wave))
         assert word[0] == expected
     # A distant relabeling cannot certify the original single-node slice.
     slice_ = replace(sample(response, jnp.asarray(500.0)), wavelengths_nm=[550.0])
-    assert evaluate(slice_, eps)[1][0] == ox.OUT_OF_LINEAR_RANGE
+    assert evaluate(slice_, eps)[1][0] == OUT_OF_LINEAR_RANGE
     for bad in (
         dict(input_energy=1.0),
         dict(wavelengths_nm=None),
@@ -303,8 +294,8 @@ def test_construction_refuses_parts_that_do_not_fit(small_response):
 
     A remainder record for another number of modes, with an infinite scale or a
     one-sided domain, a negative or vector tolerance, misshaped or NaN wavelength
-    nodes, a slice of a table with no sampled wavelength, and names that repeat or
-    are too few.
+    nodes, a reference that is not that of the grid, and names that repeat or are too
+    few.
     """
     for change in (
         dict(scale=jnp.array([jnp.inf, jnp.inf])),
@@ -317,14 +308,14 @@ def test_construction_refuses_parts_that_do_not_fit(small_response):
         {"input_energy": [1.0, 2.0]},
         {"e_nom": jnp.ones((2, 4))},
         {"G": jnp.ones((2, 4))},
-        {"reference_wavelength_nm": 600.0},
+        {"wavelengths_nm": [600.0]},
         {"remainder": _bounded_record(n_modes=1)},
         {"tolerance": -1.0},
         {"tolerance": [0.1, 0.2]},
-        {"wavelength_nodes_nm": jnp.ones((1, 2))},
-        {"wavelength_nodes_nm": jnp.array([500.0, jnp.nan])},
-        {"wavelength_nodes_nm": jnp.array([500.0, 600.0])},
-        {"sampled_wavelength_nm": jnp.ones(2)},
+        {"source_nodes_nm": jnp.ones((1, 2))},
+        {"source_nodes_nm": jnp.array([500.0, jnp.nan])},
+        {"wavelengths_nm": jnp.array([500.0, 600.0])},
+        {"wavelengths_nm": jnp.ones((1, 1))},
         {"names": ("tip", "tip")},
         {"names": ("tip",)},
     ]:
