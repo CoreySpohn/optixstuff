@@ -1445,11 +1445,8 @@ def test_relation_to_recovers_refined_grid():
                 assert relation.start_xy == tuple(np.floor(first))
                 assert relation.phase_xy == tuple(first % 1)
                 assert relation.phase_xy == ((q - 1) % 2 / 2,) * 2
-                assert fine.is_refinement_of(coarse, margin=margin)
-                assert not fine.is_refinement_of(coarse, margin=margin + 1)
     shifted = replace(fine, center_x=fine.center_x + 0.5)
     assert shifted.relation_to(coarse).phase_xy == (0.5, 0)
-    assert not shifted.is_refinement_of(coarse, margin=3)
 
 
 @vv.case("pixel-grids", "code-verification")
@@ -1458,7 +1455,6 @@ def test_grid_relation():
     fine = PixelGrid((9, 8), 3.25, 5.5, ((-1, 0.5), (0, 1)), "pixel")
     coarse = PixelGrid((2, 4), 1.5, 1, ((-2, 1.5), (0, 3)), "pixel")
     assert fine.relation_to(coarse) == GridRelation((2, 3), (0, 2), (0.25, 0.5))
-    assert not fine.is_refinement_of(coarse, margin=0)
     for other in (
         replace(coarse, unit="meter"),
         replace(coarse, orientation=SkyOrientation(0)),
@@ -1471,8 +1467,6 @@ def test_grid_relation():
             fine.relation_to(other)
     with pytest.raises(ValueError):
         coarse.relation_to(fine)
-    with pytest.raises(ValueError):
-        fine.is_refinement_of(coarse, margin=-1)
 
 
 @vv.case("pixel-grids", "code-verification")

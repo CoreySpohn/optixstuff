@@ -9,8 +9,8 @@ mystnb:
 
 # Build a band and its quadrature
 
-An exposure sees light over a wavelength interval, and every rate in the library is a density
-per nanometre at the nodes of a quadrature. This page builds a band, splits it into channels,
+An exposure sees light over a wavelength interval, and light is a density per nanometre at the
+nodes of a quadrature. This page builds a band, splits it into channels,
 sets the number of nodes, and integrates a function over it. Everything here runs on the host
 once, and the same quadrature then serves every spectrum you evaluate.
 
@@ -27,8 +27,7 @@ import hwostyle
 import jax
 import matplotlib.pyplot as plt
 import numpy as np
-import optixstuff as ox
-from optixstuff.spectral import Band, Quadrature
+from optixstuff.spectral import Band, Quadrature, Transmission
 
 jax.config.update("jax_enable_x64", True)
 hwostyle.use("light")
@@ -37,8 +36,8 @@ neutral = ep.style.neutral
 
 ## A band is two edges
 
-A {class}`optixstuff.spectral.Band` is a low and a high edge in nanometres. The commanded
-band of the shared example runs from 525 to 575 nm.
+A {class}`optixstuff.spectral.Band` is a low and a high edge in nanometres. The
+band of this page runs from 525 to 575 nm.
 
 ```{code-cell} ipython3
 band = Band(525.0, 575.0)
@@ -118,11 +117,10 @@ integral per band. `mean(values)` divides by the band width. A transmission curv
 its equivalent width, and its mean is the band-averaged throughput.
 
 Passing a model such as this transmission to `Quadrature.build` lets the rule split the band
-at the places where the model bends, which `spectral_breaks_nm()` of any model, element,
-detector or selected instrument declares.
+at the places where the model bends, which `spectral_breaks_nm()` of any model declares.
 
 ```{code-cell} ipython3
-transmission = ox.spectral.Transmission([500.0, 550.0, 600.0], [0.5, 0.9, 0.5])
+transmission = Transmission([500.0, 550.0, 600.0], [0.5, 0.9, 0.5])
 rule = Quadrature.build((band,), transmission, order=4)
 samples = transmission(rule.nodes_nm)
 print(f"equivalent width {float(rule.integrate(samples)[0]):.2f} nm, mean {float(rule.mean(samples)[0]):.3f}")

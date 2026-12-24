@@ -1,10 +1,9 @@
 """Tests for the IFS disperser descriptors."""
 
 import jax.numpy as jnp
-import pytest
 
 from optixstuff import TransmissiveElement
-from optixstuff.disperser import AbstractDisperser, LensletDisperser
+from optixstuff.disperser import LensletDisperser
 from optixstuff.spectral import Transmission
 
 
@@ -28,10 +27,6 @@ def _lenslet(**overrides):
     return LensletDisperser(**kwargs)
 
 
-def test_is_abstract_disperser():
-    assert isinstance(_lenslet(), AbstractDisperser)
-
-
 def test_psflet_ref_nm_roundtrips():
     """psflet_ref_nm (wavelength at which psflet_params[0] is set) round-trips."""
     assert float(_lenslet().psflet_ref_nm) == 660.0
@@ -45,27 +40,6 @@ def test_throughput_default_shape_matches_wavelength():
     """Default-throughput output is shaped like the (array) wavelength input."""
     lam = jnp.array([500.0, 700.0])
     assert _lenslet().throughput(lam).shape == lam.shape
-
-
-def test_abstract_cannot_instantiate():
-    with pytest.raises(TypeError):
-        AbstractDisperser()
-
-
-def test_optical_path_accepts_disperser():
-    import dataclasses
-
-    from optixstuff import Instrument
-
-    fields = {f.name for f in dataclasses.fields(Instrument)}
-    assert "disperser" in fields
-
-
-def test_disperser_exported_from_package():
-    import optixstuff
-
-    assert hasattr(optixstuff, "AbstractDisperser")
-    assert hasattr(optixstuff, "LensletDisperser")
 
 
 def test_sky_pitch_arcsec_defaults_none():

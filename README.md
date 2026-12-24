@@ -9,68 +9,77 @@
   <a href="https://doi.org/10.5281/zenodo.20819379"><img src="https://img.shields.io/badge/DOI-10.5281%2Fzenodo.20819379-blue?style=flat-square" alt="DOI"/></a>
 </p>
 
-Shared hardware objects - with standard values - for the HWO direct-imaging
+What an optic, a pixel grid, a band and a pose are, for the HWO direct-imaging
 simulation suite.
 
 ## What optixstuff is
 
-`optixstuff` is a **thin shared dependency** that defines the observatory's
-hardware as composable JAX modules: primary aperture, throughput-affecting
-elements, detector, and the contract of the optic between them. Its job is to be the single source of
-truth for the hardware configuration that downstream tools consume.
+`optixstuff` is a **thin shared dependency**: the contracts and records that the
+libraries of the suite pass to each other, as JAX modules. Its center is
+`optixstuff.optics.AbstractOptics`, one linear map from light on the sky to the focal
+plane. A delivered package of images ([yippy](https://github.com/CoreySpohn/yippy)), a live
+propagation ([physicaloptix](https://github.com/CoreySpohn/physicaloptix)) and published
+numbers ([jaxedith](https://github.com/CoreySpohn/jaxedith)) all keep it, so the camera of
+[coronagraphoto](https://github.com/CoreySpohn/coronagraphoto) does not know which one it
+holds.
 
-[coronagraphoto](https://github.com/CoreySpohn/coronagraphoto)
-(2D image simulation), [coronachrome](https://github.com/CoreySpohn/coronachrome)
-(lenslet-IFS dispersion + spectral extraction), and
-[jaxEDITH](https://github.com/CoreySpohn/jaxedith)
-(analytic aperture rates for exposure-time calculations) import the same
-`Observatory` class and the same detector / throughput / pupil types from
-optixstuff. Change a value here and every downstream
-tool picks it up on the next import. The S/N and exposure-time reduction of a
-`Rates` record, `optixstuff.snr` and `optixstuff.exposure_time` with
-`optixstuff.PostProcessing`, lives here because both producers end at it; [how an exposure time is
-computed](https://optixstuff.readthedocs.io/en/latest/explanation/exposure_time.html)
-follows both.
+```python
+import jax
+
+jax.config.update("jax_enable_x64", True)
+
+import jax.numpy as jnp
+
+from optixstuff import Band, PixelGrid
+from optixstuff.light import BandRule
+from optixstuff.toy_optics import ToyCoronagraph
+
+band = Band(500.0, 550.0)
+optic = ToyCoronagraph(band, diameter_m=6.5, period_arcsec=0.4, stop=0.7)
+rule = BandRule.from_band(band, order=2)
+grid = PixelGrid.regular((72, 72), 0.004, "arcsec")
+planet = optic.columns(jnp.array([0.12, 0.05]), None, rule.nodes_nm, grid)
+assert planet.data.shape == (2, 72, 72)  # a density per arcsec^2 at each node
+assert planet.status.max() == 0  # every sample is known
+```
 
 ## What optixstuff is *not*
 
-- **Not a wavefront tool.** Diffraction, E-field propagation, and PSFs-from-first-principles
-  belong to [dLux](https://github.com/LouisDesdoigts/dLux) and [HCIPy](https://github.com/ehpor/hcipy).
-- **Not a PSF interpolator.** Image providers implement the shared
-  `optixstuff.optics.AbstractOptics` contract; optixstuff owns the contract.
+- **Not a telescope or an instrument.** `Telescope`, `Instrument`, `Observatory` and
+  `Exposure` belong to coronagraphoto.
+- **Not a detector.** Noise, readout and the law of a count belong to
+  [chargedup](https://github.com/CoreySpohn/chargedup).
+- **Not an exposure time calculator.** `coronagraphoto.aperture_counts` and jaxedith turn
+  counts into a time.
+- **Not a wavefront tool.** Diffraction and masks belong to physicaloptix,
+  [dLux](https://github.com/LouisDesdoigts/dLux) and [HCIPy](https://github.com/ehpor/hcipy).
 - **Not a scene model.** Stars, planets, disks, and zodi live in
   [skyscapes](https://github.com/CoreySpohn/skyscapes).
-- **Not a simulator.** Downstream tools (coronagraphoto, coronachrome, jaxEDITH)
-  consume a `SelectedInstrument` to produce images, dispersed IFS frames, or count rates.
-  The calculator here only reduces rates they produce to S/N or time.
 
-## Architecture
+## What is in it
 
-Built on [JAX](https://github.com/google/jax) and
-[Equinox](https://github.com/patrick-kidger/equinox), `optixstuff` provides:
+- **Contracts** - `optics.AbstractOptics` and `camera.AbstractCamera`, with
+  `testing_optics.check_optics` and `testing_camera.check_camera` to hold an
+  implementation to them, and `toy_optics` with a closed form of each
+- **Light** - `light.Image` with a status word for each sample, `light.BandRule`,
+  `light.Passband`, `light.Lattice`, `light.Pose`, `light.Wavefront`
+- **Grids and bands** - `PixelGrid`, `Image`, `Measure`, `resample`, `Band`, `Quadrature`,
+  `Transmission`
+- **Wavefronts against time** - `history.WavefrontHistory`, `delivered_star.DeliveredStar`,
+  `starlight.Starlight`, `star_field.StarField`, `wavefront_error.WavefrontError`
+- **What was commanded** - `FramePlan`, `Pointing`
+- **Parts** - `SegmentedPupil`, `SimplePupil`, `Outline`, `Placement`, `WarmSurface`,
+  `LensletDisperser`, `PsfletPack`
 
-- **Abstract interfaces** - `AbstractPupil`, `AbstractOpticalElement`,
-  `AbstractOptics`, `AbstractDetector`, `AbstractDisperser`
-- **Concrete implementations** - `SimplePupil`, `SegmentedPupil` (carries
-  hex segment geometry for a diffraction backend), `ConstantThroughput`,
-  `IdealDetector`, `Detector` (with optional wavelength-dependent QE),
-  `LensletDisperser`
-- **Containers** - `Telescope`, named `Instrument` configurations and an
-  `Observatory`; `observatory.select(name)` returns the `SelectedInstrument`
-  view passed to all simulators
-
-Optical elements accept fidelity axes - **wavelength**, **position**, and
-**time** - with defaults so that simple implementations can ignore unused axes while
-future high-fidelity models (wavelength-dependent coatings, position-dependent vignetting,
-time-dependent detector degradation) can use them without breaking the interface.
+[Architecture](https://optixstuff.readthedocs.io/en/latest/explanation/architecture.html)
+says who makes and who reads each of them.
 
 ### Pupil geometry and image grids
 
 Pupils expose `diameter("circumscribed")`, `diameter("inscribed")`, and
 `collecting_area_m2`. Build a lambda/D frame with `pupil.frame(500.0)`.
 `SimplePupil` takes both diameters and collecting area as keyword arguments;
-`SegmentedPupil` derives them from segment size, gap, and ring count. Either
-may name the calibrated prescription it stands for with `pupil_id`.
+`SegmentedPupil` derives them from segment size, gap, and ring count.
 
 Images use `optixstuff.grids.Image` on a `PixelGrid`. Coordinates are `(x, y)`,
 arrays are `(..., y, x)`, and even-grid centers fall between pixels. Use `.data`
@@ -86,9 +95,7 @@ in place of `margin` to exclude pixels whose value depends on the zero beyond th
 data. This accounts for the extra reach when `resample` deposits cell integrals
 onto larger pixels. `cubic_spline`, the not-a-knot cubic spline, and
 `band_limited` have no finite reach, so their margin marks a support boundary
-rather than an exact bound. Consumers mask with it, and `exposure_time` and `snr` report an
-unsupported aperture through `Rates.supported` rather than a number. NaN is
-reserved for terminal statistics such as `snr` and `exposure_time`.
+rather than an exact bound. Consumers mask with it.
 
 Where a product holds values on a list of pixels and nothing elsewhere, as a
 delivered dark hole does, `coverage(..., valid=mask, reconstruction=...,
@@ -127,49 +134,24 @@ history = WavefrontHistory(response.names, times_s, modes_nm, held="linear")
 `star_from_series` makes the two from fields or images at some times, and
 `DeliveredStar` takes a field that somebody else worked out.
 
-### Detector chain
-
-Readers supply `Rates` tagged `"photon"`, in photons/s/nm at shared quadrature
-nodes. The detector converts them to `Rates` tagged `"electron"`, with spectral
-QE and survival applied once, before integration. The observer owns the frame plan.
-
-```python
-import jax
-import jax.numpy as jnp
-from optixstuff.spectral import Band, Quadrature
-from optixstuff import Detector, Rates, frames_for_time
-
-detector = Detector(pixel_scale_arcsec=0.01, shape=(1, 1), qe=0.9)
-quadrature = Quadrature.build([Band(500.0, 600.0)], detector, order=3)
-rates = Rates(quadrature, "photon", planet=jnp.ones((1, 3)))
-electrons = detector.electrons(rates)
-plan = frames_for_time(time_s=600.0, frame_time_s=300.0)
-mean, variance = detector.mean_and_variance(electrons, plan)
-counts = detector.draw(jax.random.key(0), electrons, plan)
-```
-
-The six source fields retain their names throughout the chain. Image readers
-use `(W, Q, ny, nx)` integrands; aperture readers use `(W, Q)`. The detector
-returns `(W, *spatial)` electrons/s and count moments. See the
-[detector contract](https://optixstuff.readthedocs.io/en/latest/explanation/detector_models.html)
-for noise parameters, gain statistics, and readout overlap.
-
 ### Ecosystem position
 
 ```mermaid
 flowchart TB
-    physopt["<b>Physical optics</b><br/>dLux / HCIPy / PROPER<br/>E-fields -> PSFs"]
-    provider["<b>Image provider</b><br/>PSF interpolation"]
-    optix["<b>optixstuff</b><br/>Telescope / Detector / Observatory / contract of an optic<br/>Throughput chains / QE / Noise rates"]
-    jaxedith["<b>jaxEDITH</b><br/>Analytic aperture rates"]
-    corono["<b>coronagraphoto</b><br/>2D image simulation<br/>Multi-epoch scenes"]
-    coronachrome["<b>coronachrome</b><br/>Lenslet-IFS dispersion<br/>Spectral extraction"]
+    physopt["<b>physicaloptix</b><br/>propagation through a path"]
+    yippy["<b>yippy</b><br/>delivered packages of images"]
+    jaxedith["<b>jaxedith</b><br/>published numbers"]
+    optix["<b>optixstuff</b><br/>contract of an optic, grids, bands, poses, plans"]
+    chargedup["<b>chargedup</b><br/>detectors"]
+    corono["<b>coronagraphoto</b><br/>observatory, images, frames, exposure times"]
+    coronachrome["<b>coronachrome</b><br/>lenslet spectrographs"]
 
-    physopt -- PSF tables --> provider
-    provider -- AbstractOptics --> optix
-    optix --> jaxedith
+    physopt -- LiveOptics --> optix
+    yippy -- TableOptics --> optix
+    jaxedith -- PublishedCoronagraph --> optix
+    coronachrome -- AbstractCamera --> optix
+    chargedup -- grids and plans --> optix
     optix --> corono
-    optix --> coronachrome
 ```
 
 ## Installation

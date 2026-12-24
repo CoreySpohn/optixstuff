@@ -59,7 +59,6 @@ def test_pupil_contract(cls):
     with pytest.raises(ValueError, match="convention"):
         pupil.diameter("effective")
     assert pupil.frame(500.0).diameter_m == pupil.diameter("circumscribed")
-    assert pupil.pupil_id is None
     frame = pupil.frame(500.0, "inscribed")
     assert frame.diameter_m == pupil.diameter("inscribed")
     assert frame.diameter_convention == "inscribed"
@@ -243,7 +242,6 @@ def test_a_pupil_without_a_sampled_form_refuses_by_name():
 
     class Bare(AbstractPupil):
         collecting_area_m2: jax.Array = eqx.field(default=1.0, converter=as_float_leaf)
-        pupil_id: None = None
 
         def diameter(self, convention):
             return 1.0

@@ -24,16 +24,11 @@ class AbstractPupil(eqx.Module):
     collecting area is the pupil's leaf, the quantity a batch, a gradient or a
     fit moves. To change a diameter, rebuild the pupil.
 
-    The pupil also names the calibrated prescription it stands for, when it
-    declares one: ``pupil_id`` is a short identifier or ``None`` for unknown.
-
     Attributes:
         collecting_area_m2: Collecting area in square meters, a leaf.
-        pupil_id: Identifier of the declared prescription, or None.
     """
 
     collecting_area_m2: AbstractVar[Array]
-    pupil_id: str | None = eqx.field(default=None, static=True, kw_only=True)
 
     @abc.abstractmethod
     def diameter(self, convention: str) -> float:
@@ -101,7 +96,6 @@ class SimplePupil(AbstractPupil):
         circumscribed_diameter_m,
         collecting_area_m2,
         inscribed_diameter_m=None,
-        pupil_id=None,
     ):
         """Store both diameter conventions and the independently measured area.
 
@@ -111,14 +105,11 @@ class SimplePupil(AbstractPupil):
             collecting_area_m2: Collecting area in square meters.
             inscribed_diameter_m: Inscribed diameter in meters, a concrete
                 positive scalar; defaults to the circumscribed diameter.
-            pupil_id: Identifier of the declared prescription, a non-empty
-                string, or None for unknown.
 
         Raises:
             TypeError: If a diameter is traced.
             ValueError: If a diameter is not a finite positive scalar.
         """
-        self.pupil_id = _check_pupil_id(pupil_id)
         circumscribed = _structural_length(
             "circumscribed_diameter_m", circumscribed_diameter_m
         )
@@ -212,13 +203,6 @@ def _structural_length(name, value):
     return length
 
 
-def _check_pupil_id(pupil_id):
-    """Return ``pupil_id`` when it is None or a non-empty string."""
-    if pupil_id is not None and (not isinstance(pupil_id, str) or not pupil_id):
-        raise ValueError("pupil_id must be None or a non-empty string")
-    return pupil_id
-
-
 def _segmented_diameters(n_rings, segment_point_to_point_m, segment_gap_m):
     """Circumscribed and inscribed diameters of complete hexagon rings, host floats."""
     a, n = segment_point_to_point_m / 2, n_rings
@@ -278,9 +262,6 @@ class SegmentedPupil(AbstractPupil):
             segment_gap_m=pupil.segment_gap_m * scale,
         )
 
-    The resized pupil is another prescription, so it does not inherit the
-    old ``pupil_id``.
-
     Attributes:
         segment_point_to_point_m: Vertex-to-vertex size of one segment in
             meters, a host float.
@@ -309,7 +290,6 @@ class SegmentedPupil(AbstractPupil):
         segment_point_to_point_m,
         segment_gap_m=0.0,
         segment_shape="hexagon",
-        pupil_id=None,
     ):
         """Derive diameters and area from the full hexagonal segment geometry.
 
@@ -320,14 +300,11 @@ class SegmentedPupil(AbstractPupil):
             segment_gap_m: Gap between neighboring segments in meters, a
                 concrete nonnegative scalar.
             segment_shape: Segment shape; only ``"hexagon"`` is supported.
-            pupil_id: Identifier of the declared prescription, a non-empty
-                string, or None for unknown.
 
         Raises:
             TypeError: If the segment size or gap is traced.
             ValueError: If the shape, ring count, size or gap is invalid.
         """
-        self.pupil_id = _check_pupil_id(pupil_id)
         if segment_shape != "hexagon":
             raise ValueError("segment_shape must be hexagon")
         if int(n_rings) != n_rings or n_rings < 0:
