@@ -106,6 +106,7 @@ def test_a_file_holds_a_stars_field(tmp_path):
         cwd=tmp_path,
         env=os.environ | {"JAX_ENABLE_X64": x64},
         check=True,
+        timeout=300,
     )
     other, read = load(tmp_path / "read.fit")
     assert difference(stars, other) is None
