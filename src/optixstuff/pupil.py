@@ -1,6 +1,5 @@
 """Pupil geometry with explicit diameter conventions and collecting areas."""
 
-import abc
 import math
 from math import sqrt
 
@@ -24,12 +23,15 @@ class AbstractPupil(eqx.Module):
     fit moves. To change a diameter, rebuild the pupil.
 
     Attributes:
+        circumscribed_diameter_m: Diameter of the circle around the pupil in meters.
+        inscribed_diameter_m: Diameter of the circle inside it.
         collecting_area_m2: Collecting area in square meters, a leaf.
     """
 
+    circumscribed_diameter_m: AbstractVar[float]
+    inscribed_diameter_m: AbstractVar[float]
     collecting_area_m2: AbstractVar[Array]
 
-    @abc.abstractmethod
     def diameter(self, convention: str) -> float:
         """Return the diameter under 'circumscribed' or 'inscribed'; else raise.
 
@@ -39,6 +41,11 @@ class AbstractPupil(eqx.Module):
         Returns:
             Diameter in meters under that convention, a host float.
         """
+        if convention == "circumscribed":
+            return self.circumscribed_diameter_m
+        if convention == "inscribed":
+            return self.inscribed_diameter_m
+        raise ValueError(f"Unknown diameter convention: {convention!r}")
 
     def frame(self, reference_wavelength_nm, convention="circumscribed") -> Frame:
         """Build static lambda/D geometry from this pupil's declared diameter.
@@ -126,21 +133,6 @@ class SimplePupil(AbstractPupil):
         self.circumscribed_diameter_m = circumscribed
         self.inscribed_diameter_m = inscribed
         self.collecting_area_m2 = collecting_area_m2
-
-    def diameter(self, convention):
-        """Return the explicitly selected diameter in meters.
-
-        Args:
-            convention: ``"circumscribed"`` or ``"inscribed"``.
-
-        Returns:
-            Diameter in meters under that convention, a host float.
-        """
-        if convention == "circumscribed":
-            return self.circumscribed_diameter_m
-        if convention == "inscribed":
-            return self.inscribed_diameter_m
-        raise ValueError(f"Unknown diameter convention: {convention!r}")
 
     def amplitude(self, grid):
         """Filled circular aperture sampled on a pupil grid.
@@ -322,21 +314,6 @@ class SegmentedPupil(AbstractPupil):
         self.circumscribed_diameter_m = circumscribed
         self.inscribed_diameter_m = inscribed
         self.collecting_area_m2 = self.n_segments * 3 * sqrt(3) / 2 * (size / 2) ** 2
-
-    def diameter(self, convention):
-        """Return meters under one of the two explicit diameter conventions.
-
-        Args:
-            convention: ``"circumscribed"`` or ``"inscribed"``.
-
-        Returns:
-            Diameter in meters under that convention, a host float.
-        """
-        if convention == "circumscribed":
-            return self.circumscribed_diameter_m
-        if convention == "inscribed":
-            return self.inscribed_diameter_m
-        raise ValueError(f"Unknown diameter convention: {convention!r}")
 
     @property
     def segment_flat_to_flat_m(self) -> float:
