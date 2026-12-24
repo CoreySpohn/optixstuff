@@ -508,7 +508,7 @@ class PixelGrid:
         ):
             first = fine_c - q * coarse_c
             nearest = round(first)
-            if math.isclose(first, nearest, rel_tol=_GRID_RTOL, abs_tol=_GRID_RTOL):
+            if abs(first - nearest) <= _GRID_RTOL:
                 first = float(nearest)
             last = first + q * (coarse.shape[1 - axis] - 1)
             if first < 0 or last > self.shape[1 - axis] - 1 + _GRID_RTOL:
@@ -534,7 +534,7 @@ class PixelGrid:
         Raises:
             ValueError: If ``margin`` is negative.
         """
-        return self.refined(1, margin)
+        return self.refined(1, margin) if margin else self
 
     def corners(self) -> np.ndarray:
         """Return the four outer (x, y) corners, starting at pixel (-0.5, -0.5).
@@ -1659,8 +1659,9 @@ def resample(
             sampling points only, so it composes with any pointing already in
             the grids, and it does not turn with the grid orientation. Convert a
             displacement in arcsec or lambda/D with ``PixelGrid.shift_to_pixels``.
-            The linear and nearest reads are piecewise linear in the shift, so
-            their gradient has a kink at every whole-pixel shift.
+            The linear read is piecewise linear in the shift, so its gradient has a
+            kink at every whole-pixel shift. The nearest read of a density is
+            constant between jumps, and its gradient is zero.
 
     Returns:
         The Image on ``target_grid``.

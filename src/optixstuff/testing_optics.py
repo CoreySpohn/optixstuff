@@ -498,7 +498,9 @@ def _check_slope(function, start, along, slope_rtol, rtol, method) -> None:
             for sign in (1, -1)
         ]
         difference = (ends[0] - ends[1]) / (2 * step)
-        error = np.max(np.abs(difference - slope)) / np.max(np.abs(difference))
+        residual = np.max(np.abs(difference - slope))
+        scale = np.max(np.abs(difference))
+        error = residual / scale if scale else (np.inf if residual else 0.0)
         errors.append(float(error))
         if error <= slope_rtol:
             break

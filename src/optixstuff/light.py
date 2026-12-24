@@ -27,6 +27,7 @@ from hwoutils.leaves import (
     as_float_leaf,
     holds_tracer,
     optional,
+    require_range,
 )
 from hwoutils.numerics import same
 from hwoutils.precision import float_dtype, require_float64
@@ -470,15 +471,25 @@ class BandRule(eqx.Module):
         0.6 for two nodes, 1.5 for four and 4.4 for ten. The error grows steeply
         beyond.
 
+        Bare nodes hold as far as their own error on such rings allows, and no farther
+        than as many nodes of Gauss.
+
         It is for light that is smooth, or has many lines. For a source with much of its
         light in one line see :meth:`Passband.held_lod`.
         """
         low, high = self.band.low_nm, self.band.high_nm
         pieces = self.pieces or ((low, high, self.nodes_nm.size),)
-        return min(
+        reach = min(
             _cycles_held(n) / (self.band.center_nm * (1 / a - 1 / b))
             for a, b, n in pieces
         )
+        if self.pieces is not None:
+            return reach
+        ring = 2j * np.pi * self.band.center_nm * np.linspace(0, reach, 65)[1:, None]
+        x, w = gauss_legendre_cells((low, high), 4 * self.nodes_nm.size + 32)
+        missed = np.exp(ring / self.nodes_nm) @ self.weights_nm - np.exp(ring / x) @ w
+        beyond = np.flatnonzero(np.abs(missed) > _RING_ERROR * self.band.width_nm)
+        return reach if not beyond.size else float(reach * beyond[0] / 64)
 
     def reaching(self, separation_lod: float) -> "BandRule":
         """Return a rule that holds to a separation, or this one if it is not open.
@@ -490,6 +501,7 @@ class BandRule(eqx.Module):
             separation_lod: Largest distance from a source at which the image is
                 read, in lambda/D at the center of the band.
         """
+        require_range("separation_lod", separation_lod, 0.0)
         if not self.open:
             return self
         pieces, parts = [], []
@@ -831,7 +843,8 @@ class Passband(eqx.Module):
             missed = missed + np.exp(ring / x) @ share.sum(axis=0)
             missed = missed - np.exp(ring / at) @ share.sum(axis=1)
             whole = whole + share.sum()
-        beyond = np.flatnonzero(np.abs(missed) > _RING_ERROR * abs(whole))
+        # Light that is not a number holds nowhere.
+        beyond = np.flatnonzero(~(np.abs(missed) <= _RING_ERROR * abs(whole)))
         return reach if not beyond.size else float(reach * beyond[0] / 64)
 
     def _reduce(self, breaks_nm, degree) -> Reduction:
@@ -839,7 +852,14 @@ class Passband(eqx.Module):
         quadrature, band = self.quadrature(), self.rule.band
         if degree is None:
             cells = np.linspace(band.low_nm, band.high_nm, _SMOOTH_CELLS + 1)
-            breaks_nm, degree = np.append(np.ravel(breaks_nm), cells), _SMOOTH
+            if isinstance(breaks_nm, Knots):
+                # Still a table with ends, and a band beyond them is refused.
+                nm = breaks_nm.nm
+                cells = cells[(cells > nm[0]) & (cells < nm[-1])]
+                breaks_nm = Knots(np.union1d(nm, cells))
+            else:
+                breaks_nm = np.append(np.ravel(breaks_nm), cells)
+            degree = _SMOOTH
         if isinstance(breaks_nm, Knots):
             return Reduction.build(quadrature, breaks_nm, degree=degree)
         knots = np.unique([band.low_nm, band.high_nm, *np.ravel(breaks_nm)])
@@ -1117,7 +1137,8 @@ class Lattice(eqx.Module):
 
         It is that of the worst wave in the worst place, and ``values_error`` on top. No
         optic that only takes light away has a larger one. It is worked out from the
-        weights, and nobody has to state it.
+        weights, and nobody has to state it. ``values_error`` counts once. What in the
+        values is no wave grows in the read, as the class says.
         """
         kept = 1.0
         for axis, count in enumerate(self.grid.shape[::-1]):

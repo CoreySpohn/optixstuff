@@ -162,7 +162,7 @@ class WavefrontHistory(eqx.Module):
             falls = rows.at[:-1].set(gaps * (part - part**2 / 2))
             return falls.at[1:].add(gaps * part**2 / 2)
 
-        time_s = start_s - self.shift_s
+        time_s = jnp.clip(start_s - self.shift_s, times[0], times[-1])
         k = jnp.clip(
             jnp.searchsorted(times, time_s, side="right") - 1, 0, gaps.size - 1
         )
@@ -170,10 +170,10 @@ class WavefrontHistory(eqx.Module):
         now = rows.at[k].set(1.0 - way)
         if self.held == "linear":
             now = now.at[k + 1].set(way)
-        length_s = stop_s - start_s
+        part = until(stop_s) - until(start_s)
+        length_s = jnp.sum(part)  # what the table holds of it, so the shares add to one
         some = length_s > 0
-        mean = (until(stop_s) - until(start_s)) / jnp.where(some, length_s, 1.0)
-        return jnp.where(some, mean, now)
+        return jnp.where(some, part / jnp.where(some, length_s, 1.0), now)
 
     def over(self, start_s: ArrayLike, stop_s: ArrayLike) -> Wavefront:
         """Return the wavefront of a window of time, as an optic takes it.

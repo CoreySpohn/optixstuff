@@ -370,7 +370,7 @@ class FocalResponse(eqx.Module):
         if energy.ndim == 0 and self.input_energy.ndim:
             energy = jnp.broadcast_to(energy, self.input_energy.shape)
         if grid == self.grid and np.array_equal(energy, self.input_energy):
-            return self if tolerance is None else replace(self, tolerance=tolerance)
+            return replace(self, tolerance=tolerance)
         result = replace(self, grid=grid, input_energy=energy, tolerance=tolerance)
         record = self.remainder
         if record is None:

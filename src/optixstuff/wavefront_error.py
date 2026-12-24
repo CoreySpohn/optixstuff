@@ -28,6 +28,8 @@ from optixstuff.starlight import Ripples, spread_power, turned_grid, wave_axis
 
 __all__ = ["WavefrontError", "changing_light", "fit_contrast"]
 
+_EDGE = 1e-6  # tol: algorithm, width of the end of a range, several float32 spacings
+
 
 class WavefrontError(eqx.Module):
     """A power spectrum of errors on the entrance pupil, and how long they last.
@@ -86,7 +88,7 @@ class WavefrontError(eqx.Module):
             if not self.tau_s > 0:
                 raise ValueError(f"tau_s must be above 0, got {self.tau_s}")
             if places is not None and (
-                not places.size or places[0] < 0 or np.any(np.diff(places) <= 0)
+                not places.size or places[0] < 0 or not np.all(np.diff(places) > 0)
             ):
                 raise ValueError("cycles_per_m must increase from 0 or above")
 
@@ -132,7 +134,7 @@ class WavefrontError(eqx.Module):
         if not 0 < low < high:
             raise ValueError("expected two frequencies above 0, the lower one first")
         inside = np.geomspace(low, high, 65)
-        f = np.concatenate(([low * (1 - 1e-9)], inside, [high * (1 + 1e-9)]))
+        f = np.concatenate(([low * (1 - _EDGE)], inside, [high * (1 + _EDGE)]))
         power = np.concatenate(([0.0], (inside / low) ** -float(slope), [0.0]))
         # The square of the rms is the integral of the power over the plane.
         step, here, there = np.diff(f), f[:-1], f[1:]
@@ -185,7 +187,9 @@ def changing_light(
         (left < -slack * light) | (jnp.sqrt(jnp.maximum(left, 0.0)) < least),
         "images differ by more than the light that is there can change in this time",
     )
-    return change**2 / 2 / (light + jnp.sqrt(jnp.maximum(left, 0.0))) / forgotten
+    both = light + jnp.sqrt(jnp.maximum(left, 0.0))
+    dark = both == 0  # where no light is, none changes
+    return change**2 / 2 / jnp.where(dark, 1.0, both) / forgotten
 
 
 def fit_contrast(
@@ -291,7 +295,9 @@ def fit_contrast(
         return jnp.sum(ripples.row(turn_y) ** 2, axis=0).T @ jnp.tile(strong, 2).T
 
     light = jax.lax.map(shine, (ripples.turn_y, jnp.moveaxis(hats, 1, 0)))
-    light = (jnp.sum(light, axis=0) / peak).reshape(*part.shape, -1)
+    light = (
+        (jnp.sum(light, axis=0) / peak).reshape(-1, *part.shape, len(knots)).sum(axis=0)
+    )
     makes = jnp.einsum("arw,arwk->rk", part, light) / jnp.atleast_1d(curve)[:, None]
     # Each frequency starts from its own separation, as if the spectrum were even.
     power = 1 / jnp.sum(makes, axis=1)

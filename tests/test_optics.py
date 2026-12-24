@@ -27,7 +27,7 @@ from optixstuff.light import (
 )
 from optixstuff.optics import AbstractOptics, Support
 from optixstuff.spectral import Band
-from optixstuff.testing_optics import check_optics
+from optixstuff.testing_optics import _check_slope, check_optics
 from optixstuff.toy_optics import ToyCoronagraph
 
 BAND = Band(500.0, 560.0)
@@ -575,3 +575,15 @@ def test_the_open_share_is_that_of_the_entrance_pupil():
     np.testing.assert_allclose(optic.open_share, 1 - 0.2**2, rtol=2e-3)
     assert Delivered(TOY, jnp.zeros(1), None).open_share is None
     assert TOY.open_share == 1.0
+
+
+def test_constant_optic_has_zero_slope():
+    """An exact zero difference agrees with a zero tangent."""
+    _check_slope(
+        lambda _: jnp.ones(3),
+        {"x": jnp.zeros(1)},
+        {"x": jnp.ones(1)},
+        1e-3,
+        1e-6,
+        "apply",
+    )

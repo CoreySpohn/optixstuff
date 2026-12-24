@@ -1389,6 +1389,8 @@ def test_padded_refinement_keeps_every_native_footprint_on_a_sheared_crop():
     padded = PixelGrid((3 + 2 * m, 4 + 2 * m), 0.25 + m, 1.5 + m, basis, "arcsec")
     fine = native.refined(q, m)
     assert fine.shape == (q * 7, q * 8)
+    # Rounding would move this axis by one bit, and grids are compared by their bits.
+    assert replace(native, center_x=0.1).padded(0) == replace(native, center_x=0.1)
     np.testing.assert_allclose(fine.pixel_area, native.pixel_area / q**2, rtol=1e-15)
     tol = float(ulps(4, 8.0))
 
@@ -1489,3 +1491,10 @@ def test_registration_tolerance_at_zero_centre(frame):
         replace(grid, unit="meter"),
     ):
         assert not grid.same_registration(other)
+
+
+def test_large_grid_preserves_half_phase():
+    """Index magnitude cannot change the fractional offset."""
+    fine = PixelGrid.regular((4, 1000000004), 1.0, "arcsec")
+    coarse = PixelGrid.regular((1, 1), 2.0, "arcsec")
+    assert fine.relation_to(coarse).phase_xy == (0.5, 0.5)

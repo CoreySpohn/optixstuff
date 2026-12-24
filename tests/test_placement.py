@@ -305,6 +305,15 @@ def test_outline_construction_refusals():
         )
     with pytest.raises(ValueError, match="shape"):
         Placement(pivot_m=(0.0, 0.0, 0.0))
+    # The tip of a sliver moves out by the offset over the tangent of half its angle.
+    tip, angle = (1.0, 0.0), 1e-6
+    sliver = [
+        Segment((0, 0), tip),
+        Segment(tip, (0, angle)),
+        Segment((0, angle), (0, 0)),
+    ]
+    (moved,) = Outline.from_loops([sliver], unit="m", frame="f").boundary(None, 1e-3)
+    np.testing.assert_allclose(moved[1, 0] - 1, 1e-3 * 2 / angle, rtol=1e-6)
     # Identical geometry has an identical digest; a changed frame does not.
     again = Outline.from_loops([base], unit="m", frame="f")
     other = Outline.from_loops([base], unit="m", frame="g")

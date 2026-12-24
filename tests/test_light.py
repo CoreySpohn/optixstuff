@@ -710,6 +710,15 @@ def test_a_rule_holds_the_ring_that_it_says(n, cycles):
 
     assert error(rule.held_lod() * per_lod) < 0.036
     assert error(1.3 * rule.held_lod() * per_lod) > 0.036
+    # Bare nodes hold what they are found to hold: these of the same number, less.
+    ends, weights = np.linspace(500.0, 560.0, n), np.full(n, 60.0 / (n - 1))
+    weights[[0, -1]] /= 2
+    rule, gauss = BandRule(ends, weights, BAND), rule
+    assert error(rule.held_lod() * per_lod) < 0.036
+    assert 0 < rule.held_lod() < 0.8 * gauss.held_lod()
+    assert BandRule(gauss.nodes_nm, gauss.weights_nm, BAND).held_lod() > (
+        0.9 * gauss.held_lod()
+    )
 
 
 def test_only_a_rule_that_left_the_number_open_gets_nodes():
@@ -727,6 +736,9 @@ def test_only_a_rule_that_left_the_number_open_gets_nodes():
         BandRule.from_band(BAND, field_lod=3),
     ):
         assert said.reaching(60.0) is said
+    # No number of nodes reaches this, and the search would not end.
+    with pytest.raises(ValueError, match="separation_lod"):
+        free.reaching(np.inf)
 
 
 CURVE_NM = np.linspace(490.0, 570.0, 161)
@@ -835,6 +847,12 @@ def test_the_rule_of_an_instrument_is_no_passband():
         bare.moments(lambda nm: nm, [530.0])
     with pytest.raises(ValueError, match="leaves the table"):
         ideal.moments(lambda nm: nm, Knots([510.0, 560.0]), 1)
+    with pytest.raises(ValueError, match="leaves the table"):
+        ideal.moments(lambda nm: nm, Knots([510.0, 560.0]))
+    _same(ideal.moments(lambda nm: nm, Knots([490.0, 560.0])), rule.nodes_nm, 64)
+    # Nobody knows the light behind a filter whose curve is not a number.
+    hole = Passband(rule.owned(), lambda nm: jnp.where(nm < 505.0, jnp.nan, 1.0))
+    assert np.all(np.isnan(hole.moments(lambda nm: nm)))
 
 
 @pytest.mark.parametrize("line_nm", [505.0, 531.0, 552.0])
@@ -859,3 +877,4 @@ def test_a_line_shortens_the_reach(line_nm):
     off = np.abs(ring - np.exp(2j * np.pi * s[:, 0] * 530.0 / line_nm)) > 0.035
     np.testing.assert_allclose(reach, s[np.argmax(off) - 1, 0], rtol=1e-12)
     assert 0 < reach < 0.9 * rule.held_lod()
+    assert seen.held_lod(lambda nm: jnp.where(nm > line_nm, jnp.nan, 1.0)) == 0

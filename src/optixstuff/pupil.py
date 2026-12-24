@@ -118,10 +118,11 @@ class SimplePupil(AbstractPupil):
             if inscribed_diameter_m is None
             else _structural_length("inscribed_diameter_m", inscribed_diameter_m)
         )
-        if circumscribed <= 0 or inscribed <= 0:
+        if not 0 < inscribed <= circumscribed:
             raise ValueError(
-                f"pupil diameters must be positive, got {circumscribed} m "
-                f"circumscribed and {inscribed} m inscribed"
+                "pupil diameters must be positive, and the inscribed one at most the "
+                f"circumscribed one, got {circumscribed} m circumscribed and "
+                f"{inscribed} m inscribed"
             )
         self.circumscribed_diameter_m = circumscribed
         self.inscribed_diameter_m = inscribed

@@ -85,6 +85,9 @@ def test_a_model_at_the_nodes_is_refused():
     with pytest.raises(ValueError, match="cover"):
         fine = np.linspace(601, 640, 400)
         spectrum.expected((fine, np.ones_like(fine)))
+    # One node tells no wavelengths apart, and takes any grid that covers the band.
+    broad, few = BandRule.from_band(RULE.band, order=1), np.linspace(600, 640, 5)
+    np.testing.assert_allclose(at_nodes(broad, (few, few)), [620.0])
 
 
 def test_joined_spectra_keep_every_channel_and_share_a_level():

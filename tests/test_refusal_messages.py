@@ -26,6 +26,12 @@ def test_frame_time_refusal_message(bad):
     assert message == "frame_time_s must be finite and in (0.0, inf)"
 
 
+def test_a_percentage_is_no_throughput():
+    """Fails if a constant element passes 90 times the light that it gets."""
+    message = _refusal(ox.ConstantThroughput, 90.0)
+    assert message == "throughput must be finite and in [0.0, 1.0]"
+
+
 def test_n_frames_refusal_message():
     """Fails if the frame-count refusal changes wording."""
     message = _refusal(ox.FramePlan, 1, 2.5)

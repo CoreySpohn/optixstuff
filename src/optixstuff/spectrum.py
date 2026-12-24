@@ -79,7 +79,9 @@ def at_nodes(
         if knots_nm[0] > low or knots_nm[-1] < high:
             raise ValueError(f"the grid must cover {low:g} to {high:g} nm")
         inside = (knots_nm[1:] > low) & (knots_nm[:-1] < high)
-        step, gap = np.diff(knots_nm)[inside].max(), np.diff(passband.nodes_nm).min()
+        # One node tells no wavelengths apart, and needs the band resolved.
+        gap = np.diff(passband.nodes_nm).min(initial=high - low)
+        step = np.diff(knots_nm)[inside].max()
         if step > gap:
             raise ValueError(
                 f"the model is sampled every {step:.3g} nm, and the camera tells "
@@ -288,7 +290,7 @@ class Spectrum(eqx.Module):
             name: Name of the measurement, which is also the name of its data.
             edges_nm: Edges of the channels in nm, increasing, shape (C + 1,).
             flux: Flux in each channel in photons/s/m^2/nm, shape (C,).
-            covariance: Covariance of the fluxes, shape (C, C).
+            covariance: Covariance of the fluxes, shape (C, C), both triangles.
 
         Returns:
             The spectrum.

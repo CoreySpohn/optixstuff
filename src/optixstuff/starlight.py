@@ -372,6 +372,9 @@ class Starlight(eqx.Module):
 
 
 def _root(power):
-    """Return a square root whose slope at zero is zero, and not infinite."""
-    some = power > 0
+    """Return a square root whose slope at zero is zero, and not infinite.
+
+    A power that is not a number gives none, and not zero.
+    """
+    some = ~(power <= 0)
     return jnp.where(some, jnp.sqrt(jnp.where(some, power, 1.0)), 0.0)

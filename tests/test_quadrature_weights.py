@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.leaves import HostGrid
 from hwoutils.provenance import Digest
 from hwoutils.testing import ulps
 from numpy.polynomial.legendre import leggauss
@@ -463,6 +464,12 @@ def test_digest_is_the_full_identity_of_the_rule(monkeypatch):
     expected = hashlib.sha256(repr((((480.0, 520.0),), pieces)).encode())
     assert len(base.layout_digest) == 64
     assert Digest(base.layout_digest) and base.layout_digest == expected.hexdigest()
+    # The breaks of a factor belong to the layout, of one band and of a row as well.
+    curved = Quadrature(bands, nodes, weights, pieces, HostGrid([490.0]), 1)
+    assert curved.layout_digest != base.layout_digest
+    assert curved.band(0).layout_digest == curved.layout_digest
+    assert curved.row(0).layout_digest == curved.layout_digest
+    assert base.row(0).layout_digest == base.layout_digest
 
     rule = Quadrature.build(bands, order=3)
     moved = replace(rule, nodes_nm=rule.nodes_nm.at[0, 0].add(0.001))
