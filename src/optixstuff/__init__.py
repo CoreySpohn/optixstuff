@@ -46,12 +46,6 @@ from optixstuff.detector import (
     require_concrete_offset,
 )
 from optixstuff.disperser import AbstractDisperser, LensletDisperser
-from optixstuff.epoch_state import (
-    InstrumentEpoch,
-    InstrumentState,
-    TelescopeEpoch,
-    check_epoch_records,
-)
 from optixstuff.exposure import (
     Exposure,
     ExposureLayout,
@@ -81,10 +75,6 @@ from optixstuff.linear_remainder import (
     l2_norm,
 )
 from optixstuff.observation import Observation, stack_observations
-from optixstuff.observation_optics import (
-    AbstractObservationOptics,
-    check_node_images,
-)
 from optixstuff.observatory import (
     Observatory,
     SelectedInstrument,
@@ -160,7 +150,7 @@ from optixstuff.status import (
     status_names,
     status_ok,
 )
-from optixstuff.surface import AbstractStampedOpdSurface, AbstractSurface, surface_stamp
+from optixstuff.surface import AbstractStampedOpdSurface, AbstractSurface
 from optixstuff.warm_surface import WarmSurface
 from optixstuff.zero_point import (
     ReferenceAperture,
@@ -182,7 +172,6 @@ __all__ = [  # noqa: RUF022
     "AbstractPoissonDetector",
     "AbstractDisperser",
     "AbstractImagingCoronagraph",
-    "AbstractObservationOptics",
     "AbstractOpticalElement",
     "AbstractPupil",
     "AbstractSceneCoronagraph",
@@ -215,8 +204,6 @@ __all__ = [  # noqa: RUF022
     "GridRelation",
     "Image",
     "Instrument",
-    "InstrumentEpoch",
-    "InstrumentState",
     "LensletDisperser",
     "LINEAR_BITS",
     "LinearRemainder",
@@ -263,7 +250,6 @@ __all__ = [  # noqa: RUF022
     "SpectralRow",
     "SpectralSampling",
     "Telescope",
-    "TelescopeEpoch",
     "TransmissiveElement",
     "UNVERIFIED_BITS",
     "WarmEmission",
@@ -277,10 +263,8 @@ __all__ = [  # noqa: RUF022
     "finish_status",
     "diagonal_slopes",
     "check_electrons",
-    "check_node_images",
     "coadded_draw",
     "coadded_moments",
-    "check_epoch_records",
     "check_pupil_forms",
     "check_pupil_matches_frame",
     "check_zero_point",
@@ -308,7 +292,6 @@ __all__ = [  # noqa: RUF022
     "stack_exposure_data",
     "stack_observations",
     "status_names",
-    "surface_stamp",
     "status_ok",
     "within_band",
 ]

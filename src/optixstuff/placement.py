@@ -57,9 +57,8 @@ COORDINATES = (
     "shear_xy",
 )
 
-# The ``Placement`` leaf that holds each coordinate, so a list of qualified
-# coordinate names (``AbstractObservationOptics.placement_qualified``) maps to
-# the leaf paths a fit may free.
+# The ``Placement`` leaf that holds each coordinate, so a list of coordinate
+# names maps to the leaf paths a fit may free.
 COORDINATE_LEAVES = MappingProxyType(
     {
         "shift_x": "shift_m",
