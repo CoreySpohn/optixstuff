@@ -16,7 +16,6 @@ PYPROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"
 # Lowest release of each sibling that optixstuff is tested with.
 FLOORS = {
     "hwoutils": Version("4.0.0"),
-    "orbix": Version("7.0.0"),
     "priorities": Version("0.3.0"),
 }
 

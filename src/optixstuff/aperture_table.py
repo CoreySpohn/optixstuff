@@ -15,13 +15,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import HostGrid, holds_tracer, require_range
-from hwoutils.status import as_status, is_unknown
+from hwoutils.status import INFEASIBLE_RATE, as_status, is_unknown
 from jaxtyping import Array, ArrayLike
 
 from optixstuff.apertures import Circular
 from optixstuff.grids import PixelGrid
 from optixstuff.light import SOURCE_UNKNOWN, _as_float64, _nonfinite
-from optixstuff.status import INFEASIBLE_RATE
 
 __all__ = ["ApertureTable", "IdealCircle"]
 
@@ -82,7 +81,7 @@ class ApertureTable(eqx.Module):
     and row 1 ``sum(w**2 * light)``, the photon noise of independent electrons. Both are
     per unit light of the planet, and none can be negative. A value that is negative or
     not finite stays, and marks its place with ``INFEASIBLE_RATE`` or ``NONFINITE`` of
-    ``optixstuff.status``.
+    ``hwoutils.status``.
 
     Attributes:
         offsets_arcsec: Lattice of places on the detector's axes, in arcsec. Its frame

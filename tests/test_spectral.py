@@ -15,6 +15,7 @@ from optixstuff.spectral import (
     Band,
     Quadrature,
     SpectralBreaks,
+    SpectralResponse,
     SpectralRow,
     Transmission,
     spectral_breaks,
@@ -296,3 +297,22 @@ def test_line_measure():
     ):
         with pytest.raises(ValueError):
             SpectralRow(Band(499, 501), nodes, weights)
+
+
+def test_spectral_tails():
+    """Power is interpolated before splitting. Both tails follow the table rule."""
+    knots = [400.0, 600.0]
+    query = jnp.asarray([300.0, 400.0, 500.0, 600.0, 700.0])
+    split = SpectralResponse(knots, [0.0, 1.0], "split", "clamp")
+    np.testing.assert_array_equal(split(query), [0.0, 0.0, 0.5, 1.0, 1.0])
+    np.testing.assert_array_equal(split.spectral_breaks_nm(), knots)
+    weighted = SpectralResponse(knots, [1.0, 3.0], "weighted", "zero")
+    np.testing.assert_array_equal(weighted(query), [0.0, 1.0, 2.0, 3.0, 0.0])
+    for quantity, outside in (
+        ("split", "zero"),
+        ("qe", "zero"),
+        ("unknown", "zero"),
+        ("weighted", "hold"),
+    ):
+        with pytest.raises(ValueError):
+            SpectralResponse(knots, [1.0, 3.0], quantity, outside)

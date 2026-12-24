@@ -1,74 +1,25 @@
-"""optixstuff -- Hardware abstractions for the HWO simulation suite."""
+"""optixstuff -- The contract of optics, grids, bands and plans of the HWO suite."""
 
-from optixstuff._emccd import EMCCDDetector
-from optixstuff._offset import align_offset
 from optixstuff._version import __version__
 from optixstuff.apertures import ApertureWeights, Circular
-from optixstuff.calculator import ExposureTime, PostProcessing, exposure_time, snr
-from optixstuff.data import (
-    ELECTRON_COUNT_QUANTITIES,
-    ExposureData,
-    stack_exposure_data,
-)
-from optixstuff.detector import (
-    AbstractDetector,
-    AbstractFrameDetector,
-    AbstractGaussianDetector,
-    AbstractPoissonDetector,
-    DeliveredVarianceDetector,
-    Detector,
-    DetectorResidual,
-    GaussianDetector,
-    IdealDetector,
-    PoissonDetector,
-    align_band,
-    check_electrons,
-    coadded_draw,
-    coadded_moments,
-    moment_rate,
-    offset_mean,
-    per_pixel_rate,
-    require_concrete_offset,
-)
-from optixstuff.disperser import AbstractDisperser, LensletDisperser
-from optixstuff.exposure import (
-    Exposure,
-    ExposureLayout,
-    FramePlan,
-    Pointing,
-    RampPlan,
-    frames_for_time,
-)
+from optixstuff.disperser import LensletDisperser
+from optixstuff.exposure import FramePlan, Pointing, frames_for_time
 from optixstuff.focal_response import FocalResponse
 from optixstuff.grids import (
-    PLANE_QUANTITIES,
     GridRelation,
     Image,
     Measure,
     PixelGrid,
-    SkyMapping,
     SkyOrientation,
     can_reconstruct,
-    plane_power,
-    plane_unit,
     require_band_limit,
 )
-from optixstuff.information import AbstractInformation
-from optixstuff.instrument import Instrument, WarmEmission
 from optixstuff.linear_remainder import (
     LinearRemainder,
     l2_norm,
 )
-from optixstuff.observation import Observation, stack_observations
-from optixstuff.observatory import (
-    Observatory,
-    SelectedInstrument,
-    Telescope,
-    require_selected,
-)
 from optixstuff.optical_elements import (
     AbstractOpticalElement,
-    AbstractUniformElement,
     ConstantThroughput,
     TransmissiveElement,
 )
@@ -85,21 +36,6 @@ from optixstuff.psflet_pack import (
     save_psflet_pack,
 )
 from optixstuff.pupil import AbstractPupil, SegmentedPupil, SimplePupil
-from optixstuff.rates import (
-    PreparedRates,
-    Rates,
-    diagonal_slopes,
-    finish_status,
-    prepare_rates,
-)
-from optixstuff.sampling import (
-    SpectralSampling,
-    build_facts,
-    check_pupil_forms,
-    hardware_facts,
-    quadrature_facts,
-    require_tiling,
-)
 from optixstuff.spectral import (
     Band,
     ProductKey,
@@ -112,147 +48,49 @@ from optixstuff.spectral import (
     same_wavelength,
     within_band,
 )
-from optixstuff.status import (
-    HEAD_ACCURACY,
-    INFEASIBLE_RATE,
-    LINEAR_BITS,
-    NO_LINEAR_BOUND,
-    NONFINITE,
-    OUT_OF_CALIBRATION_DOMAIN,
-    OUT_OF_LINEAR_RANGE,
-    UNVERIFIED_BITS,
-    merge_status,
-    status_names,
-    status_ok,
-)
-from optixstuff.surface import AbstractStampedOpdSurface, AbstractSurface
 from optixstuff.warm_surface import WarmSurface
-from optixstuff.zero_point import (
-    ReferenceAperture,
-    ReferenceWeights,
-    ZeroPoint,
-    check_zero_point,
-    gain_stamps,
-    reference_weights_jy,
-)
 
-# Keep the PSFlet origin constant next to the pack class.
-__all__ = [  # noqa: RUF022
-    "PLANE_QUANTITIES",
-    "AbstractDetector",
-    "AbstractFrameDetector",
-    "AbstractGaussianDetector",
-    "AbstractPoissonDetector",
-    "AbstractDisperser",
+__all__ = [
+    "TEMPLATE_ORIGIN",
     "AbstractOpticalElement",
     "AbstractPupil",
-    "AbstractInformation",
-    "AbstractStampedOpdSurface",
-    "AbstractSurface",
-    "AbstractUniformElement",
     "ApertureWeights",
+    "Arc",
     "Band",
     "Circular",
     "ConstantThroughput",
-    "ELECTRON_COUNT_QUANTITIES",
-    "DeliveredVarianceDetector",
-    "Detector",
-    "DetectorResidual",
-    "EMCCDDetector",
-    "Arc",
-    "Exposure",
-    "ExposureLayout",
-    "ExposureData",
-    "ExposureTime",
     "FocalResponse",
     "FramePlan",
-    "GaussianDetector",
-    "HEAD_ACCURACY",
-    "INFEASIBLE_RATE",
-    "IdealDetector",
     "GridRelation",
     "Image",
-    "Instrument",
     "LensletDisperser",
-    "LINEAR_BITS",
     "LinearRemainder",
     "Measure",
-    "NONFINITE",
-    "NO_LINEAR_BOUND",
-    "OUT_OF_CALIBRATION_DOMAIN",
-    "OUT_OF_LINEAR_RANGE",
-    "Observation",
-    "Observatory",
     "Outline",
     "PixelGrid",
-    "SkyMapping",
-    "SkyOrientation",
     "Placement",
-    "can_reconstruct",
-    "plane_power",
-    "plane_unit",
     "Pointing",
-    "PoissonDetector",
-    "PostProcessing",
-    "PsfletPack",
-    "TEMPLATE_ORIGIN",
     "ProductKey",
+    "PsfletPack",
     "Quadrature",
-    "RampPlan",
-    "PreparedRates",
-    "Rates",
     "Reduction",
-    "ReferenceAperture",
-    "ReferenceWeights",
     "Resolution",
     "Segment",
     "SegmentedPupil",
-    "SelectedInstrument",
     "SimplePupil",
+    "SkyOrientation",
     "SpectralResponse",
     "SpectralRow",
-    "SpectralSampling",
-    "Telescope",
     "TransmissiveElement",
-    "UNVERIFIED_BITS",
-    "WarmEmission",
     "WarmSurface",
-    "ZeroPoint",
     "__version__",
-    "align_band",
-    "align_offset",
-    "build_facts",
-    "prepare_rates",
-    "finish_status",
-    "diagonal_slopes",
-    "check_electrons",
-    "coadded_draw",
-    "coadded_moments",
-    "check_pupil_forms",
-    "check_zero_point",
-    "exposure_time",
+    "can_reconstruct",
     "frames_for_time",
-    "gain_stamps",
     "gauss_legendre_cells",
-    "hardware_facts",
     "l2_norm",
     "load_psflet_pack",
-    "merge_status",
-    "moment_rate",
-    "offset_mean",
-    "per_pixel_rate",
-    "quadrature_facts",
-    "reference_weights_jy",
     "require_band_limit",
-    "require_concrete_offset",
-    "require_selected",
-    "require_tiling",
-    "save_psflet_pack",
     "same_wavelength",
-    "snr",
-    "stack_exposure_data",
-    "stack_observations",
-    "status_names",
-    "status_ok",
+    "save_psflet_pack",
     "within_band",
 ]

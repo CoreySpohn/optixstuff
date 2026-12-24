@@ -5,9 +5,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.status import NONFINITE
 from test_linear_remainder import _record
-
-import optixstuff as ox
 
 
 def _measure(precision, *, nan_holdout):
@@ -48,7 +47,7 @@ def test_nan_held_out_residual_rejects_suggested_radius(precision):
     np.testing.assert_array_equal(measured.probe_errors, [[0.0625, 0.25]])
     assert measured.suggested_radius == 0
     assert measured.exceedance_upper == 1
-    assert measured.probe_status == ox.NONFINITE
+    assert measured.probe_status == NONFINITE
 
 
 def test_clean_probe_bytes(precision):
@@ -141,7 +140,7 @@ def test_nonfinite_selection_probes_set_the_status():
     measured = _measure_two_modes(exact, seed=3, n_probes=8, radii=[1.0])
     assert measured.suggested_radius == 0
     assert measured.exceedance_upper == 1
-    assert measured.probe_status == ox.NONFINITE
+    assert measured.probe_status == NONFINITE
 
     scale = jnp.full(2, jnp.finfo(jnp.ones(()).dtype).max / 2)
     record = _record(scale, jnp.ones((2, 1)), scale)
@@ -150,6 +149,6 @@ def test_nonfinite_selection_probes_set_the_status():
         lambda eps: jnp.full(1, 0.25), jnp.zeros_like, tolerance=0.5, **options
     )
     assert not np.isfinite(overflowed.probe_radii).all()
-    assert overflowed.probe_status == ox.NONFINITE
+    assert overflowed.probe_status == NONFINITE
     with pytest.raises(ValueError, match="tolerance"):
         record.probe(jnp.ones_like, jnp.zeros_like, tolerance=jnp.nan, **options)

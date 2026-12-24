@@ -292,24 +292,10 @@ def test_order_rule_on_a_rough_source_through_the_reduction(phoenix):
 def test_piece_without_cycles_keeps_its_order(order, precision):
     """Fails if a piece that holds no chromatic cycles changes its layout.
 
-    Exact (floating-point identity): with ``field_lod=0`` and with
-    ``field_lod=None`` and no model that declares a field, every piece keeps
+    Exact (floating-point identity): with ``field_lod=0`` every piece keeps
     exactly ``order`` Gauss-Legendre nodes, typed here per piece, so a rule
-    that rounds an odd order up fails at orders 1 and 3. A model that declares
-    a field through ``spectral_field_lod`` raises the order of a piece and the
-    largest declaration wins.
+    that rounds an odd order up fails at orders 1 and 3. A field raises the order.
     """
-
-    class Field:
-        def __init__(self, lod):
-            self.lod = lod
-
-        def spectral_breaks_nm(self):
-            return np.empty(0)
-
-        def spectral_field_lod(self, band):
-            return self.lod
-
     bands = (Band(1.0, 6.0), Band(2.0, 3.0), Band(6.0, 7.0))
     knots = (1.0, 2.0, 4.0, 6.0)
     pieces = (
@@ -320,9 +306,6 @@ def test_piece_without_cycles_keeps_its_order(order, precision):
     for rule in (
         Quadrature.build(bands, order=order, breaks_nm=knots),
         Quadrature.build(bands, order=order, breaks_nm=knots, field_lod=0),
-        Quadrature.build(
-            bands, Field(0.0), order=order, breaks_nm=knots, field_lod=None
-        ),
     ):
         assert rule.pieces == pieces
         for i, row in enumerate(pieces):
@@ -334,11 +317,8 @@ def test_piece_without_cycles_keeps_its_order(order, precision):
                 rule.weights()[i, : nodes.size], weights.astype(precision)
             )
             np.testing.assert_array_equal(rule.weights()[i, nodes.size :], 0.0)
-    declared = Quadrature.build(
-        bands, Field(0.5), Field(2.0), order=order, field_lod=None
-    )
-    assert declared.pieces == Quadrature.build(bands, order=order, field_lod=2.0).pieces
-    assert declared.pieces[1][0][2] > order
+    wide = Quadrature.build(bands, order=order, field_lod=2.0)
+    assert wide.pieces[1][0][2] > order
 
 
 def test_layout_floor_on_eleven_twenty_percent_bands():
@@ -480,7 +460,6 @@ def test_digest_is_the_full_identity_of_the_rule(monkeypatch):
     digests = {base.digest, *(rule.digest for rule in edited.values())}
     assert len(digests) == 4 and all(len(d) == 64 for d in digests)
     assert {rule.layout_digest for rule in edited.values()} == {base.layout_digest}
-    assert len(base.key) == 16 and base.key == base.digest[:16]
     expected = hashlib.sha256(repr((((480.0, 520.0),), pieces)).encode())
     assert len(base.layout_digest) == 64
     assert Digest(base.layout_digest) and base.layout_digest == expected.hexdigest()
@@ -499,7 +478,7 @@ def test_digest_is_the_full_identity_of_the_rule(monkeypatch):
             )
         ),
     )
-    assert rule.key == moved.key and rule.digest != moved.digest
+    assert rule.digest[:16] == moved.digest[:16] and rule.digest != moved.digest
     with pytest.raises(ValueError, match="share a layout"):
         Resolution.build((rule, moved))
 

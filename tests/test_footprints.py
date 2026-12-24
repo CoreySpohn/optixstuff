@@ -127,7 +127,7 @@ def test_traced_wavelength_and_shift(precision):
     def weights(wavelength, shift):
         target = detector.to_lod(wavelength, frame)
         return footprint_overlap(
-            source, target, center_shift=shift, dtype=np.float32
+            source, target, shift_xy_px=shift[::-1], dtype=np.float32
         ).axes
 
     shift = np.array([0.25, -0.375], dtype=precision)

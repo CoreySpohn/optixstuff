@@ -1,6 +1,6 @@
 """Stored outputs of the two zero-extended table reads in float64.
 
-The reads are ``Detector.quantum_efficiency`` and ``Transmission.__call__``.
+The reads are those of ``SpectralResponse`` and of ``Transmission``.
 Each is evaluated on tables whose knots are exact in float32 and on tables
 whose float64 knots are not, with queries on a dense grid, on every knot, one
 representable step either side of every knot, outside the support, as a tuple,
@@ -24,8 +24,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.testing import PeakUlps, stored_reference
 
-import optixstuff as ox
-from optixstuff.spectral import Transmission
+from optixstuff.spectral import SpectralResponse, Transmission
 
 STORED = Path(__file__).parent / "data" / "interp_zero_stored.npz"
 REGEN = "OPTIXSTUFF_INTERP_REGEN"
@@ -65,13 +64,8 @@ def _reads(read, knots, dtype):
     }
 
 
-def _detector_read(knots, dtype):
-    detector = ox.Detector(
-        pixel_scale_arcsec=0.01,
-        shape=(1, 1),
-        qe_curve=(knots, VALUES[len(knots)]),
-    )
-    return detector.quantum_efficiency
+def _response_read(knots, dtype):
+    return SpectralResponse(knots, VALUES[len(knots)], "qe", "zero")
 
 
 def _transmission_read(knots, dtype):
@@ -81,7 +75,7 @@ def _transmission_read(knots, dtype):
 def test_zero_extended_reads_match_stored_values(precision):
     """Fails if either table read leaves the stored array by more than ``BOUND``."""
     values = {}
-    for site, make in (("qe", _detector_read), ("trans", _transmission_read)):
+    for site, make in (("qe", _response_read), ("trans", _transmission_read)):
         for label, knots in (("exact", EXACT), ("inexact", INEXACT)):
             read = make(knots, precision)
             for form, out in _reads(read, knots, precision).items():

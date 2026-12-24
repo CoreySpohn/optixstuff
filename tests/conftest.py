@@ -10,7 +10,6 @@ import pytest
 from hypothesis import settings
 
 import optixstuff as ox
-from optixstuff import SimplePupil
 from optixstuff.grids import PixelGrid
 from optixstuff.linear_remainder import peak_row_norm
 
@@ -44,70 +43,6 @@ def phoenix():
     path = Path(__file__).parent / "data" / "phoenix_5800K_logg4.5_535_665nm.npz"
     with np.load(path) as data:
         return data["wavelength_nm"], data["photon_flux_density"]
-
-
-def make_telescope(diameter_m=6.0, **kwargs):
-    """Telescope with a simple circular pupil of the given diameter."""
-    return ox.Telescope(
-        SimplePupil(circumscribed_diameter_m=diameter_m, collecting_area_m2=28.0),
-        **kwargs,
-    )
-
-
-def make_instrument(**kwargs):
-    """Observatory with one configuration named "imager".
-
-    Extra keywords go to the configuration.
-    """
-    return ox.Observatory(
-        make_telescope(),
-        (
-            ox.Instrument(
-                "imager",
-                attenuating_elements=(
-                    ox.ConstantThroughput(throughput=1.0, name="optics"),
-                ),
-                detector=ox.Detector(pixel_scale_arcsec=0.01, shape=(512, 512), qe=0.9),
-                **kwargs,
-            ),
-        ),
-    )
-
-
-@pytest.fixture
-def record_property(record_property):
-    """Record test properties as Python values, which xdist can serialize."""
-
-    def record(name, value):
-        if isinstance(value, (np.generic, np.ndarray)):
-            value = value.tolist()
-        record_property(name, value)
-
-    return record
-
-
-@pytest.fixture
-def simple_pupil():
-    """A basic 6m pupil with 14% obscuration."""
-    return ox.SimplePupil(
-        circumscribed_diameter_m=6.0,
-        collecting_area_m2=3.141592653589793 * 9 * (1 - 0.14**2),
-    )
-
-
-@pytest.fixture
-def simple_detector():
-    """A simple detector with typical HWO-like parameters."""
-    return ox.IdealDetector(
-        pixel_scale_arcsec=0.010,
-        shape=(100, 100),
-    )
-
-
-@pytest.fixture
-def throughput_element():
-    """A constant 80% throughput optical element."""
-    return ox.ConstantThroughput(throughput=0.8, name="test_filter")
 
 
 def make_small_response():
@@ -151,7 +86,7 @@ def record_from_basis(
     scale = jnp.asarray(scale, dtype=dtype)
     return ox.LinearRemainder(
         command_law=command_law,
-        is_exact=(bounded and command_law == "affine") if exact is None else exact,
+        exact=(bounded and command_law == "affine") if exact is None else exact,
         bounded=bounded,
         pure_phase=pure_phase,
         path_gain=jnp.asarray(path_gain, dtype=dtype),
