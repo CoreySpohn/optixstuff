@@ -5,6 +5,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.status import INFEASIBLE_RATE, NONFINITE
 from hwoutils.testing import ulps
 from jax.test_util import check_grads
 
@@ -12,7 +13,6 @@ from optixstuff.aperture_table import ApertureTable, IdealCircle
 from optixstuff.apertures import Circular
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.light import PIXEL_UNKNOWN, SOURCE_LEFT_OUT, SOURCE_UNKNOWN
-from optixstuff.status import INFEASIBLE_RATE, NONFINITE
 
 FRAME = Frame(550.0, 6.0, "circumscribed")
 LATTICE = PixelGrid.regular((6, 8), 0.1, "arcsec", center=(3.0, 2.0), frame=FRAME)

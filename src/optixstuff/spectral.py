@@ -594,22 +594,13 @@ NODES_PER_CYCLE = 3
 """Nodes ``Quadrature.build`` adds to a piece per chromatic cycle it holds."""
 
 
-def _field_radii(bands, models, field_lod):
-    """Field radius [lambda/D] of each band: supplied, or the largest declared."""
-    if field_lod is None:
-        declared = [
-            model.spectral_field_lod
-            for model in models
-            if callable(getattr(model, "spectral_field_lod", None))
-        ]
-        radii = [max((float(fn(b)) for fn in declared), default=0.0) for b in bands]
-        radii = np.asarray(radii, dtype=float)
-    else:
-        radii = np.asarray(field_lod, dtype=float)
-        if radii.ndim == 0:
-            radii = np.full(len(bands), float(radii))
-        if radii.shape != (len(bands),):
-            raise ValueError("field_lod must be a number or one value per band")
+def _field_radii(bands, field_lod):
+    """Field radius [lambda/D] of each band."""
+    radii = np.asarray(field_lod, dtype=float)
+    if radii.ndim == 0:
+        radii = np.full(len(bands), float(radii))
+    if radii.shape != (len(bands),):
+        raise ValueError("field_lod must be a number or one value per band")
     if not np.all(np.isfinite(radii)) or np.any(radii < 0):
         raise ValueError("field_lod must be finite and nonnegative")
     return radii
@@ -938,9 +929,7 @@ class Quadrature(eqx.Module):
             order: Nodes per piece that holds no chromatic cycles.
             breaks_nm: Extra break wavelengths in nm.
             field_lod: Largest separation, in lambda/D at the band center, at which
-                the response is read: a number, one value per band, or None for
-                the largest value a model declares through
-                ``spectral_field_lod(band)`` (zero when none does).
+                the response is read: a number, or one value per band.
             dtype: Real dtype for the nodes and weights. Defaults to construction
                 precision.
 
@@ -956,7 +945,7 @@ class Quadrature(eqx.Module):
         if any(band.width_nm == 0 for band in bands):
             raise ValueError("use Quadrature.monochromatic for a zero-width band")
         breaks = _merge_breaks(spectral_breaks(*models), _break_array(breaks_nm))
-        radii = _field_radii(bands, models, field_lod)
+        radii = _field_radii(bands, field_lod)
         pieces, rows = [], []
         for band, radius in zip(bands, radii, strict=True):
             inside = breaks[

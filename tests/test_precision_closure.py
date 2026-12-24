@@ -1,17 +1,16 @@
-"""Mixed precision checks for the optics and detector forwards."""
+"""Mixed precision checks of the forwards."""
 
 from dataclasses import replace
 from functools import partial
+from types import SimpleNamespace
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from conftest import make_instrument, make_small_response
-from hwoutils.epoch import Epoch
+from conftest import make_small_response
 from hwoutils.leaves import canonical
-from hwoutils.random import poisson
 from hwoutils.testing import assert_precision_closed, precision_pair, ulps
 from test_disperser import _lenslet
 
@@ -25,14 +24,12 @@ from optixstuff.grids import (
     resample,
 )
 from optixstuff.radial import radial_profile
-from optixstuff.rates import floor_rate, rate_below_floor
-from optixstuff.spectral import Knots, Transmission, trapezoid_weights
-
-
-def _deterministic_poisson(key, lam, shape=None):
-    """Return integer fixture means while exercising the caller's mean arithmetic."""
-    values = lam if shape is None else jnp.broadcast_to(lam, shape)
-    return values.astype(jnp.int32)
+from optixstuff.spectral import (
+    Knots,
+    SpectralResponse,
+    Transmission,
+    trapezoid_weights,
+)
 
 
 def _spectral_cases():
@@ -176,46 +173,9 @@ def _grid_case(entry):
     }[entry]
 
 
-def _detector_case(entry):
-    detector = ox.Detector(
-        shape=(2, 2),
-        pixel_scale_arcsec=0.01,
-        qe_curve=([480.0, 520.0], [0.7, 0.8]),
-        read_noise_e_rms=1.5,
-        dark_current_e_per_pixel_s=0.125,
-        clock_induced_charge_e_per_pixel_frame=0.25,
-        excess_noise_factor_sq=1.5,
-    )
-    ideal = ox.IdealDetector(shape=(2, 2), pixel_scale_arcsec=0.01)
-    rule = ox.Quadrature.build((ox.Band(480, 520),), order=3)
+def _plan_case(entry):
     plan = ox.FramePlan(jnp.array(2.0), jnp.array(3.0))
-    poisson_detector = ox.Detector(
-        shape=(2, 2),
-        pixel_scale_arcsec=0.01,
-        read_noise_e_rms=0,
-        excess_noise_factor_sq=1,
-    )
-    photons = ox.Rates(rule, "photon", planet=jnp.array([[1.0, 1.25, 1.5]]))
-    electrons = ox.Rates(rule.bands, "electron", planet=jnp.array([2.0]))
-    wave = rule.nodes_nm
-    rate, scale = jnp.array([-0.125, -1e-6, 0.5]), jnp.array(1.0)
-    key = jax.random.key(0)
-    post = ox.PostProcessing(background_variance_factor=1.25)
     return {
-        "rate_total": (ox.Rates.total, (electrons,), 6),
-        "rate_construct": (
-            lambda x: ox.Rates(rule.bands, "electron", planet=x).total(),
-            (electrons.planet,),
-            6,
-        ),
-        "rate_zeros": (
-            lambda q: ox.Rates.zeros(q, "photon").total(),
-            (rule,),
-            0,
-        ),
-        "rate_integrate": (ox.Rates.integrate, (photons,), 6),
-        "rate_below_floor": (rate_below_floor, (rate, scale), 0),
-        "floor_rate": (floor_rate, (rate, scale), 1),
         "frame_plan": (
             lambda t, dt: ox.frames_for_time(t, dt).live_time_s,
             (jnp.array(5.0), plan.frame_time_s),
@@ -226,66 +186,18 @@ def _detector_case(entry):
             (plan.frame_time_s,),
             0,
         ),
-        "occupied_time": (ox.FramePlan.occupied_time_s, (plan, detector), 2),
+        "occupied_time": (
+            lambda p, r: p.occupied_time_s(
+                SimpleNamespace(read_time_s=r, overlaps_read=False)
+            ),
+            (plan, jnp.array(1.5)),
+            2,
+        ),
         "collection_span": (
             lambda p, r: p.collection_span_s(read_time_s=r, overlaps_read=False),
             (plan, jnp.array(4.0)),
             4,
         ),
-        "on_epoch_zero": (
-            lambda e: e.on_epoch(e.epoch).time_d,
-            (
-                ox.Exposure(
-                    1.5,
-                    ox.Pointing(0.0),
-                    epoch=Epoch(),
-                    instrument="eac1",
-                    bands=rule.bands,
-                ),
-            ),
-            0,
-        ),
-        "sampling": (
-            lambda n, w: ox.SpectralSampling(
-                ox.Quadrature(rule.bands, n, w)
-            ).quadrature.integrate(n),
-            (rule.nodes_nm, rule.weights_nm),
-            6,
-        ),
-        "qe": (ox.Detector.quantum_efficiency, (detector, wave), 8),
-        "ideal_qe": (ox.IdealDetector.quantum_efficiency, (ideal, wave), 0),
-        "electrons": (ox.AbstractDetector.electrons, (detector, photons), 16),
-        "ideal_electrons": (ox.AbstractDetector.electrons, (ideal, photons), 8),
-        "counts": (
-            ox.Detector.mean_and_variance,
-            (detector, electrons, plan),
-            16,
-        ),
-        "counts_aperture": (
-            lambda d, r, p: d.mean_and_variance(
-                eqx.tree_at(lambda x: x.n_pix, r, jnp.asarray(3, dtype=np.int64)), p
-            ),
-            (
-                detector,
-                ox.Rates(rule.bands, "electron", planet=electrons.planet, n_pix=3),
-                plan,
-            ),
-            16,
-        ),
-        "snr": (
-            lambda r, d, p, t: ox.snr(r, d, t, frame_time_s=t / 2, post_processing=p),
-            (electrons, detector, post, plan.frame_time_s),
-            32,
-        ),
-        "exposure_time": (
-            lambda r, d, p, t: ox.exposure_time(
-                r, d, t, frame_time_s=t / 2, post_processing=p
-            ),
-            (electrons, detector, post, plan.frame_time_s),
-            32,
-        ),
-        "draw": (ox.Detector.draw, (poisson_detector, key, electrons, plan), 0),
-        "ideal_draw": (ox.IdealDetector.draw, (ideal, key, electrons, plan), 0),
     }[entry]
 
 
@@ -294,12 +206,7 @@ def _optics_case(entry):
     table = Transmission([550.0, 800.0], [0.5, 1.0])
     element = ox.TransmissiveElement(table)
     lenslet = _lenslet(dispersion_coeffs=jnp.array([2.0, 100.0, 0.0]))
-    model = make_instrument().select("imager")
-    warm = ox.WarmEmission(jnp.array(290.0), jnp.array(0.125))
-    warm_model = make_instrument(warm_emission=warm).select("imager")
-    telescope = ox.Telescope(
-        model.pupil, attenuating_elements=(ox.ConstantThroughput(0.75), element)
-    )
+    warm = ox.WarmSurface(jnp.array(290.0), jnp.array(0.125))
     response = make_small_response()
     return {
         "dispersion": (ox.LensletDisperser.dispersion_px, (lenslet, wavelength), 16),
@@ -307,11 +214,6 @@ def _optics_case(entry):
             ox.LensletDisperser.throughput,
             (lenslet, wavelength),
             2,
-        ),
-        "optical_apply": (
-            ox.TransmissiveElement.apply,
-            (element, wavelength / 500, wavelength),
-            8,
         ),
         "optical_throughput": (
             ox.TransmissiveElement.get_throughput,
@@ -323,43 +225,8 @@ def _optics_case(entry):
             (ox.ConstantThroughput(jnp.array(0.75)), wavelength),
             0,
         ),
-        "telescope_throughput": (
-            ox.Telescope.throughput,
-            (telescope, wavelength),
-            8,
-        ),
-        "telescope_throughput_empty": (
-            ox.Telescope.throughput,
-            (ox.Telescope(model.pupil), wavelength),
-            0,
-        ),
-        "system_throughput": (
-            ox.SelectedInstrument.system_throughput,
-            (model, wavelength),
-            2,
-        ),
-        "effective_area": (
-            ox.SelectedInstrument.effective_area_m2,
-            (model, wavelength),
-            3,
-        ),
-        "thermal_none": (
-            ox.SelectedInstrument.thermal_photon_rate_per_sr,
-            (model, wavelength),
-            0,
-        ),
-        "thermal_none_scalar": (
-            lambda m: m.thermal_photon_rate_per_sr(500.0),
-            (model,),
-            0,
-        ),
-        "thermal_warm": (
-            lambda m: m.thermal_photon_rate_per_sr(7000.0),
-            (warm_model,),
-            32,
-        ),
         "photon_radiance": (
-            ox.WarmEmission.photon_radiance,
+            ox.WarmSurface.photon_radiance,
             (warm, jnp.array([7000.0, 9000.0])),
             32,
         ),
@@ -420,30 +287,12 @@ def _optics_case(entry):
             )
         ),
         *(
-            ("detector", name)
+            ("plan", name)
             for name in (
-                "rate_total",
-                "rate_construct",
-                "rate_zeros",
-                "rate_integrate",
-                "rate_below_floor",
-                "floor_rate",
                 "frame_plan",
                 "frame_plan_float_duration",
                 "occupied_time",
                 "collection_span",
-                "on_epoch_zero",
-                "sampling",
-                "qe",
-                "ideal_qe",
-                "electrons",
-                "ideal_electrons",
-                "counts",
-                "counts_aperture",
-                "snr",
-                "exposure_time",
-                "draw",
-                "ideal_draw",
             )
         ),
         *(
@@ -451,16 +300,8 @@ def _optics_case(entry):
             for name in (
                 "dispersion",
                 "disperser_throughput",
-                "optical_apply",
                 "optical_throughput",
                 "constant_throughput",
-                "telescope_throughput",
-                "telescope_throughput_empty",
-                "system_throughput",
-                "effective_area",
-                "thermal_none",
-                "thermal_none_scalar",
-                "thermal_warm",
                 "photon_radiance",
                 "focal_per_pixel",
                 "focal_field",
@@ -468,15 +309,13 @@ def _optics_case(entry):
         ),
     ],
 )
-def test_forward_precision_closed(group, entry, monkeypatch):
+def test_forward_precision_closed(group, entry):
     """Trace each forward and compare to float64 at the peak of each leaf.
 
-    Masks and dyadic frame counts agree exactly. The two coadded Poisson draws
-    use the same key and a positive mean of twelve electrons. The closure
-    check isolates Poisson, whose trace is tested directly below.
+    Masks and dyadic frame counts agree exactly.
 
-    Allow up to 24 float32 epsilons for short spectral and count sums and
-    32 for two footprint products or the ratio of count statistics. Allow
+    Allow up to 24 float32 epsilons for short spectral sums and 32 for two
+    footprint products. Allow
     16 for radial sums and three-node reduction dot products, and eight for
     linear interpolation fractions. The wavelengths are exactly representable,
     and local subtraction is exact for these nearby knots (Sterbenz's lemma).
@@ -510,61 +349,14 @@ def test_forward_precision_closed(group, entry, monkeypatch):
         build = {
             "reduction": _reduction_case,
             "grid": _grid_case,
-            "detector": _detector_case,
+            "plan": _plan_case,
             "optics": _optics_case,
         }[group]
         fn, args, n_ops = build(entry)
     compare = eqx.filter_jit(fn) if group == "grid" else fn
     bound = float(ulps(n_ops, np.float32(1)))
-    draw = entry in {"draw", "ideal_draw"}
-    if draw:
-        precision_pair(compare, args, bound=bound)
-        detector, key, rates, plan = args
-        source_key = jax.random.split(key, 4)[0] if entry == "draw" else key
-        # Uniform band illumination supplies an independent mean at each pixel.
-        expected = poisson(source_key, jnp.full((1, 2, 2), 12.0))
-        assert np.all(np.asarray(expected) > 0)
-        np.testing.assert_array_equal(compare(detector, key, rates, plan), expected)
-        monkeypatch.setattr("optixstuff.detector.poisson", _deterministic_poisson)
     assert_precision_closed(fn, *canonical(args, precision="float32"))
-    if not draw:
-        precision_pair(compare, args, bound=bound)
-
-
-def test_noisy_draw_after_poisson(monkeypatch):
-    """Check the nonzero gamma gain and Gaussian read term with separate keys."""
-    monkeypatch.setattr("optixstuff.detector.poisson", _deterministic_poisson)
-    detector = ox.Detector(
-        shape=(2, 2),
-        pixel_scale_arcsec=0.01,
-        dark_current_e_per_pixel_s=0.5,
-        clock_induced_charge_e_per_pixel_frame=1.0,
-        excess_noise_factor_sq=1.5,
-        read_noise_e_rms=1.5,
-    )
-    rates = ox.Rates((ox.Band(480, 520),), "electron", planet=jnp.array([2.0]))
-    plan = ox.FramePlan(jnp.array(2.0), 3)
-    key = jax.random.key(0)
-    fn = ox.Detector.draw
-    narrow = canonical((detector, key, rates, plan), precision="float32")
-    assert_precision_closed(fn, *narrow)
-    _, _, gain_key, read_key = jax.random.split(key, 4)
-    for dtype, args in [
-        (np.float32, narrow),
-        (np.float64, (detector, key, rates, plan)),
-    ]:
-        # Six seconds give 15 source electrons plus 3 CIC electrons.
-        # The gain scale is half an electron and the read variance is 3*1.5**2.
-        shape = (1, 2, 2)
-        gain = 0.5 * jax.random.gamma(gain_key, jnp.full(shape, 36, dtype), dtype=dtype)
-        read = dtype(1.5 * np.sqrt(3)) * jax.random.normal(read_key, shape, dtype=dtype)
-        assert np.all(np.asarray(gain) > 0) and np.all(np.asarray(read) != 0)
-        np.testing.assert_allclose(
-            eqx.filter_jit(fn)(*args),
-            gain + read,
-            rtol=0,
-            atol=ulps(4, jnp.max(jnp.abs(gain) + jnp.abs(read))),
-        )
+    precision_pair(compare, args, bound=bound)
 
 
 @pytest.mark.parametrize("compile_forward", [False, True], ids=["eager", "jit"])
@@ -597,10 +389,8 @@ def test_close_host_knots(compile_forward, entry):
     if entry == "transmission":
         fn, model = Transmission.__call__, Transmission(knots, [0.5, 1])
     elif entry == "qe":
-        fn = ox.Detector.quantum_efficiency
-        model = ox.Detector(
-            shape=(1, 1), pixel_scale_arcsec=0.1, qe_curve=(knots, [0.5, 1])
-        )
+        fn = SpectralResponse.__call__
+        model = SpectralResponse(knots, [0.5, 1], "qe", "zero")
     else:
         knots = np.array([499, 500.000014, 500.000138, 500.000262, 900, 901, 902])
         response = np.array([0, 0, 1, 0, 0, 0.000124, 0])
@@ -632,48 +422,6 @@ def test_close_host_knots(compile_forward, entry):
 
 
 @pytest.mark.parametrize("compile_forward", [False, True], ids=["eager", "jit"])
-@pytest.mark.parametrize("aperture", [False, True], ids=["frames", "pixels"])
-def test_detector_preserves_integer_counts_until_floating_use(
-    compile_forward, aperture
-):
-    """Half an electron of dark current per count has an exact binary64 mean."""
-    detector = ox.Detector(
-        shape=(1, 1),
-        pixel_scale_arcsec=0.01,
-        dark_current_e_per_pixel_s=0.5,
-        read_noise_e_rms=1,
-    )
-    band = ox.Band(500, 510)
-    zero = jnp.zeros(1, np.float32)
-    count = 2**24 + 1
-    rates = ox.Rates(
-        (band,), "electron", planet=zero, n_pix=np.int64(count) if aperture else None
-    )
-    if aperture:
-        plan = ox.FramePlan(1.0, 1)
-    else:
-        plan = ox.FramePlan(jnp.float32(1), count)
-        assert np.asarray(plan.n_frames).item() == count
-    fn = ox.Detector.mean_and_variance
-    run = eqx.filter_jit(fn) if compile_forward else fn
-    mean, var = run(detector, rates, plan)
-    np.testing.assert_array_equal(mean, [count / 2])
-    np.testing.assert_array_equal(var, [count * 1.5])
-
-
-@pytest.mark.parametrize("compile_forward", [False, True], ids=["eager", "jit"])
-def test_float64_wavelength_list(compile_forward):
-    """A binary64 wavelength list returns two binary64 zeros."""
-    model = make_instrument().select("imager")
-    fn = ox.SelectedInstrument.thermal_photon_rate_per_sr
-    run = eqx.filter_jit(fn) if compile_forward else fn
-    assert run(model, [np.float64(500), np.float64(501)]).dtype == np.float64
-    np.testing.assert_array_equal(
-        run(model, [np.float64(500), np.float64(501)]), [0, 0]
-    )
-
-
-@pytest.mark.parametrize("compile_forward", [False, True], ids=["eager", "jit"])
 def test_float64_timing_sequences(compile_forward):
     """JIT can form a timing vector from traced scalars in lists and tuples."""
 
@@ -682,22 +430,3 @@ def test_float64_timing_sequences(compile_forward):
 
     run = jax.jit(plan) if compile_forward else plan
     np.testing.assert_array_equal(run(jnp.float64(0.1), jnp.float64(3)), [3.0])
-
-
-@pytest.mark.parametrize("compile_forward", [False, True], ids=["eager", "jit"])
-@pytest.mark.parametrize("sequence", [list, tuple])
-def test_rate_array_like_components_set_precision(compile_forward, sequence):
-    """The total includes both nonzero values, which underflow in float32."""
-    band = ox.Band(500, 510)
-
-    def forward(leakage):
-        return ox.Rates(
-            (band,),
-            "electron",
-            planet=sequence([1e-50]),
-            star_leakage=leakage,
-            thermal=1e-50,
-        ).total()
-
-    run = jax.jit(forward) if compile_forward else forward
-    np.testing.assert_array_equal(run(jnp.zeros(1, np.float32)), [2e-50])

@@ -25,7 +25,6 @@ from numpy.polynomial import Polynomial
 from numpy.polynomial.legendre import leggauss
 from scipy.special import j1
 
-from optixstuff import SpectralSampling
 from optixstuff.spectral import (
     _RULE_CACHE,
     Band,
@@ -535,16 +534,6 @@ def test_resolution_finds_rules_by_digest_and_refuses_the_rest(phoenix):
     node_values = identity.apply(
         np.interp(np.asarray(exact_rule.nodes_nm), knots, values)
     )
-
-    sampling = SpectralSampling(rule, resolution)
-    np.testing.assert_array_equal(
-        eqx.filter_jit(lambda s, t: s.resolution.rule(s.quadrature, t).apply(t.values))(
-            sampling, star
-        ),
-        read(resolution, star),
-    )
-    with pytest.raises(ValueError, match="another quadrature"):
-        SpectralSampling(exact_rule, resolution)
 
     def shifted(a, b):
         u = Polynomial(

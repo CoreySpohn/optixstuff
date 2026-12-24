@@ -420,7 +420,7 @@ class BandRule(eqx.Module):
         *models: SpectralBreaks,
         order: int | None = None,
         breaks_nm: ArrayLike = (),
-        field_lod: float | None = 0.0,
+        field_lod: float = 0.0,
     ) -> Self:
         """Build a Gauss-Legendre rule on each piece of a band between breaks.
 

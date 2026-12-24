@@ -19,13 +19,13 @@ from hwoutils.leaves import (
     require_range,
 )
 from hwoutils.precision import like
+from hwoutils.status import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
 from optixstuff.grids import PixelGrid
 from optixstuff.linear_remainder import LinearRemainder, _command
 from optixstuff.spectral import same_wavelength, within_band
-from optixstuff.status import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 
 
 class FocalResponse(eqx.Module):

@@ -1,9 +1,4 @@
-"""The commanded exposure event, its gates and the spectral sampling.
-
-Every expected value is closed-form arithmetic typed here from the stated
-gates, never a call to the helper under test. Times are multiples of 2**-20 d
-where a test needs exact binary64 sums.
-"""
+"""Frames, the time that they take, and where a telescope points."""
 
 from types import SimpleNamespace
 
@@ -12,188 +7,128 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from conftest import make_instrument
-from hwoutils.epoch import Epoch
-from hwoutils.leaves import check_tree
-from hwoutils.precision import PrecisionError
-from hwoutils.provenance import Digest, StampMismatchError
+from hwoutils.conversions import arcsec_to_mas
 from hwoutils.testing import ulps
 
 import optixstuff as ox
-from optixstuff import build_facts
+from optixstuff.grids import PixelGrid
 
-EPOCH = Epoch(2460000.5, 0.0, "tdb")
-# The same instant as EPOCH on a different day zero: EPOCH is 1000 d after SHIFTED.
-SHIFTED = Epoch(2460000.5, -1000.0, "tdb")
-BANDS = (ox.Band(480.0, 520.0), ox.Band(540.0, 600.0))
-K = 3 * 2.0**-20
-
-
-def event(time_d=5.0 + K, *, epoch=EPOCH, plan=None, bands=BANDS, **kwargs):
-    """A two-band event on EPOCH with no scene and no observatory."""
-    return ox.Exposure(
-        time_d,
-        kwargs.pop("pointing", ox.Pointing(0.0)),
-        plan,
-        epoch=epoch,
-        instrument=kwargs.pop("instrument", "eac1"),
-        bands=bands,
-        **kwargs,
-    )
-
-
-def test_event_fields_are_a_leaf_and_static_metadata(precision):
-    """Fails if the pedestal is missing, misaligned, or has the wrong dtype.
-
-    Exact. ``time_d`` and the pedestal are strong leaves of the active dtype.
-    The epoch, configuration name and bands are static, and the event builds
-    with no scene or observatory. A bad name, an empty band tuple and a
-    non-epoch are refused.
-    """
-    e = event()
-    assert e.time_d.dtype == precision and not e.time_d.weak_type
-    pedestal = e.pedestal_e_per_s
-    assert pedestal.dtype == precision and not pedestal.weak_type
-    assert pedestal.shape == ()
-    leaves = jax.tree.leaves(e)
-    assert len(leaves) == 3
-    for leaf in (e.time_d, e.pointing.roll_deg, pedestal):
-        assert any(candidate is leaf for candidate in leaves)
-    batched = event([1.0, 2.0], pointing=ox.Pointing([0.0, 30.0]))
-    assert jnp.array_equal(batched.pedestal_e_per_s, jnp.zeros(2, dtype=precision))
-    with pytest.raises(ValueError, match=r"pedestal_e_per_s.*shape"):
-        event(pedestal_e_per_s=[-2.0, 3.0])
-    assert check_tree(e) == ()
-    for static in (e.epoch, e.instrument, e.bands):
-        assert not any(leaf is static for leaf in leaves)
-    assert isinstance(e.bands, tuple)
-    assert not hasattr(e, "quadrature") and not hasattr(e, "resolution")
-    listed = ox.Exposure(
-        1.0, ox.Pointing(0.0), epoch=EPOCH, instrument="a-b_1", bands=list(BANDS)
-    )
-    assert listed.bands == BANDS
-    for bad in (
-        dict(instrument="two words"),
-        dict(instrument=""),
-        dict(instrument=3),
-        dict(bands=()),
-        dict(bands=(500.0,)),
-    ):
-        with pytest.raises(ValueError, match=r"instrument name|bands"):
-            event(**bad)
-    with pytest.raises(TypeError, match="Epoch"):
-        event(epoch=2460000.5)
-    with pytest.raises(TypeError):
-        ox.Exposure(1.0, ox.Pointing(0.0), instrument="eac1", bands=BANDS)
-
-
-def _on_shifted(time_d, source=EPOCH, target=SHIFTED):
-    return event(time_d, epoch=source).on_epoch(target)
-
-
-def test_on_epoch_adds_the_shift_exactly_and_round_trips():
-    """Fails if the shift is subtracted, rounded, or the pedestal changes.
-
-    Closed form on exactly representable days: ``5 + 3 * 2**-20`` plus the
-    1000 d between the epochs is exact in binary64, so the comparison is
-    exact, the way back restores the leaf, and two events for one instant on
-    shifted epochs give one Julian date. Equal epochs return the event itself.
-    """
-    e = event(pedestal_e_per_s=-2.5)
-    assert e.on_epoch(e.epoch) is e
-    moved = e.on_epoch(SHIFTED)
-    assert moved.epoch is SHIFTED
-    assert float(moved.time_d) == 5.0 + K + 1000.0
-    assert float(moved.on_epoch(EPOCH).time_d) == float(e.time_d)
-    assert moved.epoch.jd(moved.time_d) == e.epoch.jd(e.time_d)
-    assert moved.bands == e.bands and moved.instrument == e.instrument
-    assert moved.time_d.dtype == jnp.float64
-    assert moved.pedestal_e_per_s == -2.5
-    assert moved.on_epoch(EPOCH).pedestal_e_per_s == -2.5
-    host = e.on_epoch(SHIFTED)
-    np.testing.assert_array_equal(host.time_d, jnp.float64(5.0 + K + 1000.0))
-    batched = event(jnp.array([1.0, 2.0 + K]), pedestal_e_per_s=[-2.5, 0.75])
-    moved_batch = batched.on_epoch(SHIFTED)
-    np.testing.assert_array_equal(moved_batch.time_d, np.array([1001.0, 1002.0 + K]))
-    assert jnp.array_equal(moved_batch.pedestal_e_per_s, batched.pedestal_e_per_s)
-
-
-def test_on_epoch_for_one_instant_on_a_different_split_returns_the_event(precision):
-    """Fails if a split-equivalent epoch is treated as a shift, or the leaf moves.
-
-    Two epochs for one instant with different splits (``jd1 + jd2`` of
-    2460000.5 + 0.25 and 2460000.75 + 0) are equal, so the event is returned
-    itself with its bit-identical leaf, and the two events
-    have equal treedefs. A scale mismatch raises. Exact.
-    """
-    first, second = Epoch(2460000.5, 0.25), Epoch(2460000.75, 0.0)
-    assert first == second and first.days_between(second) == 0.0
-    e = event(5.0 + K, epoch=first)
-    assert e.on_epoch(second) is e
-    assert e.time_d.dtype == precision
-    other = event(5.0 + K, epoch=second)
-    assert jax.tree.structure(e) == jax.tree.structure(other)
-    with pytest.raises(ValueError, match="scale"):
-        e.on_epoch(Epoch(2460000.75, 0.0, "utc"))
-    with pytest.raises(ValueError, match="scale"):
-        e.on_epoch(Epoch(3.0, 0.0, "utc"))
-
-
-def test_on_epoch_refuses_a_narrow_leaf_in_every_context():
-    """Fails if a float32 leaf is shifted in float32, eagerly or inside a transform.
-
-    Exact. A nonzero shift of a float32 time raises ``PrecisionError`` eagerly,
-    at trace time under jit, under vmap and inside grad, and the message gives
-    the remedy; the remedy (restating the host date on the target epoch)
-    builds the event directly.
-    """
-
-    def narrow_event(time):
-        return eqx.tree_at(lambda e: e.time_d, event(), time)
-
-    e = narrow_event(jnp.float32(5.0 + K))
-    with pytest.raises(PrecisionError, match="original host date"):
-        e.on_epoch(SHIFTED)
-    with pytest.raises(PrecisionError):
-        eqx.filter_jit(lambda x: x.on_epoch(SHIFTED).time_d)(e)
-    with pytest.raises(PrecisionError):
-        jax.vmap(lambda t: narrow_event(t).on_epoch(SHIFTED).time_d)(
-            jnp.arange(3, dtype=jnp.float32)
-        )
-    with pytest.raises(PrecisionError):
-        jax.grad(lambda t: narrow_event(t).on_epoch(SHIFTED).time_d)(jnp.float32(1))
-    jd = 2460005.5 + K
-    restated = event(SHIFTED.days(jd=jd), epoch=SHIFTED)
-    assert restated.epoch.jd(np.float64(restated.time_d)) == jd
-    assert restated.time_d.dtype == jnp.float64
-    assert float(restated.time_d) == SHIFTED.days(jd=jd)
-
-
-def test_on_epoch_adds_on_the_device_for_a_float64_tracer():
-    """Fails if a float64 shift drops a traced pedestal or has the wrong time slope.
-
-    Closed form: the shifted time is ``t + 1000``, with derivative one. Exact.
-    """
-    shifted = eqx.filter_jit(lambda e: e.on_epoch(SHIFTED))(
-        event(5.0, pedestal_e_per_s=0.75)
-    )
-    assert shifted.time_d == 1005.0 and shifted.time_d.dtype == jnp.float64
-    assert shifted.pedestal_e_per_s == 0.75
-    assert (
-        jax.grad(lambda t: event(t).on_epoch(SHIFTED).time_d)(jnp.float64(5.0)) == 1.0
-    )
-
-
-def test_on_epoch_refuses_a_scale_mismatch():
-    """Fails if a mismatched time scale is converted silently. Exact."""
-    with pytest.raises(ValueError, match="scale"):
-        event().on_epoch(Epoch(2460000.5, 0.0, "utc"))
-    with pytest.raises(ValueError, match="scale"):
-        jax.jit(lambda t: event(t).on_epoch(Epoch(2460000.5, 1.0, "tt")).time_d)(1.0)
-
-
-# Gates of two 10 s frames and a 4 s read that does not overlap: [0, 10], [14, 24].
 PLAN = ox.FramePlan(10.0, 2)
+
+
+def test_frames_for_time(precision):
+    """Fails if tolerance rounds down, subframes vanish, or JIT casts to integer.
+
+    NumPy products in the working dtype give exact counts from the first
+    covering candidate. The discrete count derivative is exactly zero.
+    """
+    dtype = precision
+    integer = np.array(3.0, dtype=dtype)
+    ratios = np.array(
+        [
+            0.0,
+            0.1,
+            1.0,
+            3.0,
+            np.nextafter(integer, -np.inf, dtype=dtype),
+            np.nextafter(integer, np.inf, dtype=dtype),
+        ],
+        dtype=np.dtype(dtype),
+    )
+    plan = eqx.filter_jit(ox.frames_for_time)(
+        jnp.array(ratios), jnp.array(1.0, dtype=dtype)
+    )
+    np.testing.assert_array_equal(plan.n_frames, [0, 1, 1, 3, 3, 4])
+    assert jnp.issubdtype(plan.n_frames.dtype, jnp.floating)
+    rng = np.random.default_rng(0)
+    frame = rng.uniform(0.01, 100.0, 2000)
+    duration = rng.uniform(0.0, 1000.0, 2000) * frame
+    duration[:1000] = (
+        rng.integers(1, 1000, 1000)
+        * frame[:1000]
+        * (1 + rng.uniform(-2e-12, 2e-12, 1000))
+    )
+    frame, duration = frame.astype(dtype), duration.astype(dtype)
+    ceiling = np.ceil(duration / frame)
+    candidates = ceiling[:, None] + np.array([-1.0, 0.0, 1.0], dtype=dtype)
+    covers = (candidates >= 1) & (candidates * frame[:, None] >= duration[:, None])
+    expected = np.min(np.where(covers, candidates, np.inf), axis=1)
+    np.testing.assert_array_equal(
+        ox.frames_for_time(duration, frame).n_frames, expected
+    )
+    derivative = jax.vmap(jax.grad(lambda t: ox.frames_for_time(t, 1.0).n_frames))
+    np.testing.assert_array_equal(derivative(jnp.array(ratios)), 0.0)
+
+    with pytest.raises(ValueError, match=r"scalar.*\(W,\)"):
+        ox.frames_for_time(jnp.ones((2, 1)), frame)
+    with pytest.raises(ValueError, match=r"scalar.*\(W,\)"):
+        ox.frames_for_time(jnp.ones(1), jnp.ones(2))
+
+
+@pytest.mark.parametrize(
+    "make_plan",
+    [ox.frames_for_time, eqx.filter_jit(ox.frames_for_time)],
+    ids=["eager", "jit"],
+)
+def test_frames_for_invalid_and_zero_time(make_plan):
+    """Exact frame-plan rules catch invalid requests reported as zero frames."""
+    times = jnp.array([jnp.nan, jnp.inf, -jnp.inf, -1.0, 0.0])
+    plan = make_plan(times, jnp.array(1.0))
+    expected = [np.nan, np.nan, np.nan, np.nan, 0.0]
+    np.testing.assert_array_equal(plan.n_frames, expected)
+    np.testing.assert_array_equal(plan.live_time_s, expected)
+
+
+@pytest.mark.parametrize(
+    ("time_s", "frame_time_s", "expected"),
+    [(655360.25, 1.0, 655361), (0.3, 0.1, 3), (0.7, 0.1, 7)],
+)
+def test_frames_cover_the_request_in_the_working_dtype(
+    precision, time_s, frame_time_s, expected
+):
+    """Hand values give exact counts and catch tolerant or division-only rounding."""
+    request = jnp.asarray(time_s, dtype=precision)
+    plan = ox.frames_for_time(request, jnp.asarray(frame_time_s, dtype=precision))
+    assert plan.n_frames == expected
+    assert plan.live_time_s >= request
+    assert (plan.n_frames - 1) * plan.frame_time_s < request
+
+
+def test_frames_cover_a_request_past_the_float32_integer_range():
+    """Exact float32 products catch a count step that cannot advance past 2**24.
+
+    3963.617431640625 s at 0.00021 s needs more than 2**24 frames, where adding
+    one frame rounds back to the same float32 count; the plan must still cover
+    the request and its next lower representable count must not.
+    """
+    request = np.float32(3963.617431640625)
+    frame = np.float32(0.00021)
+    for make_plan in (ox.frames_for_time, eqx.filter_jit(ox.frames_for_time)):
+        plan = make_plan(jnp.float32(request), jnp.float32(frame))
+        count = np.float32(plan.n_frames)
+        assert count > 2**24
+        assert count * frame >= request
+        assert np.nextafter(count, np.float32(-np.inf)) * frame < request
+
+
+def test_frame_plan_validates_concrete_values_only():
+    """Exact value checks catch invalid concrete fields and validation of tracers."""
+    for frame_time_s, n_frames, field in (
+        (-1, 1, "frame_time_s"),
+        (0, 1, "frame_time_s"),
+        (np.inf, 1, "frame_time_s"),
+        (1 + 1j, 1, "frame_time_s"),
+        (1, 2.5, "n_frames"),
+        (1, -1, "n_frames"),
+        (1, np.inf, "n_frames"),
+        (1, 1 + 1j, "n_frames"),
+    ):
+        with pytest.raises(ValueError, match=field):
+            ox.FramePlan(frame_time_s, n_frames)
+    assert np.isnan(ox.FramePlan(1, np.nan).n_frames)
+    plan = jax.jit(ox.FramePlan)(-1.0, 2.5)
+    assert plan.frame_time_s == -1
+    assert plan.n_frames == 2.5
 
 
 def test_gates_with_a_read_between_frames(precision):
@@ -206,8 +141,10 @@ def test_gates_with_a_read_between_frames(precision):
         span = PLAN.collection_span_s(read_time_s=read, overlaps_read=False)
         np.testing.assert_allclose(span, 24.0, rtol=float(ulps(2, 1.0)), atol=0)
         assert span.dtype == precision
-    detector = ox.Detector(shape=(2, 2), pixel_scale_arcsec=0.01, read_time_s=4.0)
-    assert float(PLAN.occupied_time_s(detector)) == 28.0
+    clock = SimpleNamespace(read_time_s=4.0, overlaps_read=False)
+    assert float(PLAN.occupied_time_s(clock)) == 28.0
+    clock.overlaps_read = True
+    assert float(PLAN.occupied_time_s(clock)) == PLAN.live_time_s == 20.0
     single = ox.FramePlan(10.0, 1)
     np.testing.assert_allclose(
         single.collection_span_s(read_time_s=4.0, overlaps_read=False), 10.0
@@ -234,30 +171,18 @@ def test_no_collection_has_no_span():
             assert np.isnan(span)
 
 
-def test_the_default_pedestal_is_zero(precision):
-    """Fails if an event without a pedestal has another one than zero. Exact."""
-    zero = jnp.asarray(0.0, dtype=precision).view(jnp.uint64)
-    default = event(1.0, plan=PLAN).pedestal_e_per_s.view(jnp.uint64)
-    assert jnp.array_equal(default, zero)
+def test_plans_of_several_exposures_and_whole_counts():
+    """Fails if exposures share a span, or integer counts lose their value.
 
-
-def test_per_band_plans_give_one_span_per_band():
-    """Fails if bands share a span, a plan of another band count is accepted,
-    or integer counts lose their value.
-
-    Closed form per band: frame times 10 and 20 s with counts 2 and 3 and a 4 s
+    Closed form for each: frame times 10 and 20 s with counts 2 and 3 and a 4 s
     read give spans ``1 * 14 + 10 = 24`` and ``2 * 24 + 20 = 68`` s. A count of
     ``2**24 + 1`` stays an exact integer in the plan and gives ``n`` seconds of
     1 s frames within two roundings.
     """
     plan = ox.FramePlan([10.0, 20.0], [2, 3])
     assert jnp.issubdtype(plan.n_frames.dtype, jnp.integer)
-    span = event(plan=plan).plan.collection_span_s(read_time_s=4.0, overlaps_read=False)
+    span = plan.collection_span_s(read_time_s=4.0, overlaps_read=False)
     np.testing.assert_allclose(span, [24.0, 68.0], rtol=float(ulps(2, 1.0)), atol=0)
-    with pytest.raises(ValueError, match="bands"):
-        event(plan=ox.FramePlan([10.0, 20.0, 30.0], 2))
-    with pytest.raises(ValueError, match="bands"):
-        event(plan=ox.FramePlan(10.0, [1, 2, 3]))
     big = ox.FramePlan(1.0, 2**24 + 1)
     assert int(big.n_frames) == 2**24 + 1
     got = big.collection_span_s(read_time_s=0.0, overlaps_read=True)
@@ -310,613 +235,63 @@ def test_span_under_transforms_when_the_read_overlaps():
     assert jax.grad(span, argnums=1)(10.0, 4.0) == 0.0
 
 
-def test_events_stack_only_with_equal_static_fields(precision):
-    """Fails if stacking loses a signed pedestal or the static layout is ignored.
-
-    Pytree structure, exact. Two events with equal static fields stack with
-    ``jax.tree.map(jnp.stack)`` and map under vmap. Each signed pedestal retains
-    its dtype and has an independent derivative in a linear consumer. A
-    different band tuple, configuration name or epoch is another tree structure.
-    """
-    first = event(1.0, pedestal_e_per_s=-2.5)
-    second = event(2.0, pointing=ox.Pointing(30.0), pedestal_e_per_s=0.75)
-    stacked = jax.tree.map(lambda *x: jnp.stack(x), first, second)
-    assert stacked.time_d.shape == (2,) and stacked.pointing.roll_deg.shape == (2,)
-    np.testing.assert_array_equal(
-        jax.vmap(lambda e: e.time_d + e.pointing.roll_deg)(stacked), [1.0, 32.0]
-    )
-    read = eqx.filter_jit(jax.vmap(lambda e: e.pedestal_e_per_s))
-    values = read(stacked)
-    assert values.dtype == precision
-    assert jnp.array_equal(values, jnp.asarray([-2.5, 0.75], dtype=precision))
-    # The derivative of 3 * sum(p) is exactly 3 for each exposure.
-    gradient = eqx.filter_grad(lambda e: 3 * jnp.sum(read(e)))(stacked)
-    assert gradient.pedestal_e_per_s.dtype == precision
-    assert jnp.array_equal(gradient.pedestal_e_per_s, jnp.full_like(values, 3))
-    structure = jax.tree.structure(first)
-    assert structure == jax.tree.structure(second)
-    for other in (
-        event(1.0, bands=BANDS[::-1]),
-        event(1.0, bands=BANDS[:1]),
-        event(1.0, instrument="other"),
-        event(1.0, epoch=SHIFTED),
-    ):
-        assert jax.tree.structure(other) != structure
-    with pytest.raises(ValueError):
-        jax.tree.map(lambda *x: x, first, event(1.0, instrument="other"))
-
-
-def test_pointing_offsets_are_structural_and_the_sign_anchor_holds():
-    """Fails if a None offset equals a zero offset in structure, or the roll sign flips.
-
-    Structure and sky-to-detector arithmetic, as released: at roll 90 degrees a
-    one pixel offset along x moves a source at the target by one pixel along
-    +x; a None and a zero offset agree on the detector offsets, exact.
-    """
-    bare = event(pointing=ox.Pointing(30.0, None))
-    zero = event(pointing=ox.Pointing(30.0, jnp.zeros(2)))
-    assert jax.tree.structure(bare) != jax.tree.structure(zero)
-    east, north = jnp.array([0.1, -0.2]), jnp.array([0.3, 0.05])
-    for a, b in zip(
-        bare.pointing.detector_offsets_arcsec(east, north, -1),
-        zero.pointing.detector_offsets_arcsec(east, north, -1),
-        strict=True,
-    ):
-        np.testing.assert_array_equal(a, b)
-    one_pixel_mas = 0.05 * 1000.0
-    rolled = event(pointing=ox.Pointing(90.0, (one_pixel_mas, 0.0)))
-    x, y = jax.jit(lambda e: e.pointing.detector_offsets_arcsec(0.0, 0.0, -1))(rolled)
-    np.testing.assert_allclose([x, y], [0.05, 0.0], rtol=float(ulps(4, 1.0)), atol=0)
-
-
-def _tracer_rule(row):
-    return ox.Quadrature(BANDS, row[None, None] * jnp.ones((2, 3)), jnp.ones((2, 3)))
-
-
-def test_sampling_holds_a_resolution_for_its_own_quadrature():
-    """Fails if the layout guard is removed or a hand-built rule is refused.
-
-    A resolution built for another layout raises at construction; a hand-built
-    rule with the empty resolution constructs, also from tracers inside jit and
-    scan. Exact.
-    """
-    band = ox.Band(480.0, 528.0)
-    rule = ox.Quadrature.build((band,), order=3)
-    other = ox.Quadrature.build((band,), order=4)
-    with pytest.raises(ValueError, match="another quadrature"):
-        ox.SpectralSampling(other, ox.Resolution.build(rule))
-    assert ox.SpectralSampling(rule, ox.Resolution.build(rule)).bands == (band,)
-    hand = ox.SpectralSampling(ox.Quadrature((band,), rule.nodes_nm, rule.weights_nm))
-    assert hand.built_at == () and hand.reads == () and hand.resolution.keys == ()
-    assert jax.jit(lambda r: ox.SpectralSampling(_tracer_rule(r)).quadrature.nodes_nm)(
-        2.0
-    ).shape == (2, 3)
-    scanned = jax.lax.scan(
-        lambda c, r: (
-            c,
-            ox.SpectralSampling(_tracer_rule(r)).quadrature.integrate(jnp.ones((2, 3))),
-        ),
-        0.0,
-        jnp.array([1.0, 2.0]),
-    )[1]
-    np.testing.assert_array_equal(scanned, np.full((2, 2), 3.0))
-    for bad in ("3", "9scene.x", "bad owner.x", 3):
-        with pytest.raises(ValueError, match="owner-qualified"):
-            ox.SpectralSampling(hand.quadrature, reads=(bad,))
-    ok = ox.SpectralSampling(
-        hand.quadrature, reads=["scene.star", "observatory.telescope"]
-    )
-    assert ok.reads == ("scene.star", "observatory.telescope")
-    with pytest.raises(ValueError, match="sorted"):
-        ox.SpectralSampling(hand.quadrature, built_at=(("b", "x"), ("a", "y")))
-
-
-class _Table:
-    """Static digest facts of a tabulated source."""
-
-    def __init__(self, digest, degree=1):
-        self.knot_digest, self.spectral_degree = digest, degree
-
-
-class _View(ox.SelectedInstrument):
-    """A real view whose breaks and field radius are set by the test."""
-
-    breaks: tuple = eqx.field(static=True, default=(540.0,))
-    lod: float = eqx.field(static=True, default=9.0)
-
-    def spectral_breaks_nm(self):
-        return np.asarray(self.breaks)
-
-    def spectral_field_lod(self, band):
-        return self.lod
-
-
-def _view(pupil="p1", breaks=(540.0,), lod=9.0, diameter=6.0, area=28.0):
-    """A selected view with a declared pupil identifier (None for unknown)."""
-    observatory = ox.Observatory(
-        ox.Telescope(
-            ox.SimplePupil(
-                circumscribed_diameter_m=diameter,
-                collecting_area_m2=area,
-                pupil_id=pupil,
-            )
-        ),
-        (
-            ox.Instrument(
-                "eac1",
-                detector=ox.Detector(pixel_scale_arcsec=0.01, shape=(8, 8), qe=0.9),
-            ),
-        ),
-    )
-    chosen = observatory.select("eac1")
-    return _View(chosen.telescope, chosen.instrument, breaks=breaks, lod=lod)
-
-
-class _Table:
-    """Static digest facts of a tabulated source."""
-
-    def __init__(self, digest, degree=1):
-        self.knot_digest, self.spectral_degree = digest, degree
-
-
-def _scene(*digests):
-    return SimpleNamespace(spectral_tables=lambda: tuple(_Table(d) for d in digests))
-
-
-def _built(view=None, scene=None, **kwargs):
-    rule = ox.Quadrature.build(BANDS, order=3)
-    stamps = build_facts(rule, instrument="eac1", selected=view, scene=scene, **kwargs)
-    return ox.SpectralSampling(rule, built_at=stamps), rule
-
-
-def test_hardware_facts_name_the_configuration_and_the_pupil():
-    """Fails if a label is missing, or a wrong object is read as an unknown.
-
-    Exact. A pupil that declares no identifier is a ``tree:`` digest of its static
-    definition. The instrument, the observatory and None are not views and raise
-    ``TypeError``.
-    """
-    assert dict(ox.hardware_facts(_view())) == {
-        "instrument": "str:eac1",
-        "telescope.pupil_id": "str:p1",
-    }
-    digest = dict(ox.hardware_facts(_view(pupil=None)))["telescope.pupil_id"]
-    assert digest.startswith("tree:")
-    observatory = make_instrument()
-    for wrong in (observatory, observatory.instruments[0], None, SimpleNamespace()):
-        with pytest.raises(TypeError, match=r"Observatory\.select\(name\)"):
-            ox.require_selected(wrong)
-        with pytest.raises(TypeError, match=r"Observatory\.select\(name\)"):
-            ox.hardware_facts(wrong)
-    ox.require_selected(observatory.select("imager"))
-
-
-def test_undeclared_telescope_pupil_digests_its_geometry_and_not_its_area():
-    """Fails if the area leaf enters the digest, a traced area makes it unknown,
-    or the geometry stops mattering.
-
-    Truth: a sampling depends on the pupil's static geometry (the diameters and
-    the segment layout), not on the collecting area a sweep or a fit moves. The
-    digest therefore ignores the area at any dtype, is known under a trace, and
-    changes with a diameter.
-    """
-
-    view = _view(pupil=None)
-
-    def read(area, diameter=6.0):
-        if diameter != 6.0:
-            other = _view(pupil=None, area=area, diameter=diameter)
-            return dict(ox.hardware_facts(other))["telescope.pupil_id"]
-        pupil = ox.SimplePupil(circumscribed_diameter_m=6.0, collecting_area_m2=area)
-        traced = _View(ox.Telescope(pupil), view.instrument)
-        return dict(ox.hardware_facts(traced))["telescope.pupil_id"]
-
-    seen = []
-    jax.make_jaxpr(lambda a: seen.append(read(a)) or a)(1.0)
-    assert seen == [read(28.0)] and seen[0].startswith("tree:")
-    assert read(28.0) == read(27.0) == read(jnp.float32(28.1))
-    assert read(28.0) != read(28.0, diameter=7.0)
-    segmented = ox.SegmentedPupil(
-        segment_point_to_point_m=1.5,
-        segment_gap_m=0.006,
-        n_rings=2,
-    )
-    other = ox.SegmentedPupil(
-        segment_point_to_point_m=1.5,
-        segment_gap_m=0.006,
-        n_rings=3,
-    )
-    digests = [
-        dict(ox.hardware_facts(_View(ox.Telescope(p), view.instrument)))[
-            "telescope.pupil_id"
-        ]
-        for p in (segmented, other)
-    ]
-    assert digests[0] != digests[1]
-
-
-def test_an_eager_sweep_over_collecting_area_passes_check_event():
-    """Fails if a sampling refuses a telescope that differs only in its area.
-
-    Truth: the area is a leaf a sweep moves; the sampling does not depend on it,
-    so every value verifies, while another diameter is still refused.
-    """
-    sampling, _ = _built(_view(pupil=None))
-    for area in (26.0, 28.0, 30.0):
-        assert (
-            sampling.check_event(event(), selected=_view(pupil=None, area=area)) == ()
-        )
-    with pytest.raises(StampMismatchError, match=r"telescope\.pupil_id"):
-        sampling.check_event(event(), selected=_view(pupil=None, diameter=7.0))
-
-
-def test_quadrature_facts_stamp_full_digests_and_build_facts_stamps_the_layout():
-    """Fails if a digest is truncated, the layout is copied rather than computed,
-    or a caller can override it.
-
-    Exact. ``layout`` is the 64-hex ``layout_digest`` and ``quadrature`` the
-    64-hex ``digest`` only with ``values=True``; a hand-built rule has an
-    ``absent`` layout; traced nodes give an unknown ``quadrature`` and a known
-    ``layout``; ``build_facts`` carries the same ``layout`` and refuses ``layout`` or
-    ``quadrature`` in ``extra`` and a non-view ``selected``.
-    """
-    rule = ox.Quadrature.build(BANDS, order=3)
-    assert len(rule.layout_digest) == 64 and Digest(rule.layout_digest)
-    assert dict(ox.quadrature_facts(rule)) == {"layout": f"sha256:{rule.layout_digest}"}
-    both = dict(ox.quadrature_facts(rule, values=True))
-    assert both == {
-        "layout": f"sha256:{rule.layout_digest}",
-        "quadrature": f"sha256:{rule.digest}",
-    }
-    hand = ox.Quadrature(BANDS, rule.nodes_nm, rule.weights())
-    assert dict(ox.quadrature_facts(hand, values=True))["layout"] == "absent"
-    moved = eqx.tree_at(lambda q: q.nodes_nm, rule, rule.nodes_nm + 0.001)
-    assert (
-        dict(ox.quadrature_facts(moved, values=True))["quadrature"]
-        != both["quadrature"]
-    )
-
-    def traced(nodes):
-        q = eqx.tree_at(lambda r: r.nodes_nm, rule, nodes)
-        facts = dict(ox.quadrature_facts(q, values=True))
-        assert facts["quadrature"] == "unknown"
-        return nodes.sum() + int(facts["layout"] == both["layout"])
-
-    jax.jit(traced)(rule.nodes_nm)
-    stamps = dict(build_facts(rule, instrument="eac1", order=3))
-    assert stamps["layout"] == both["layout"] and "quadrature" not in stamps
-    for label in ("layout", "quadrature"):
-        with pytest.raises(ValueError, match=label):
-            build_facts(rule, instrument="eac1", **{label: "x"})
-    with pytest.raises(TypeError, match=r"Observatory\.select\(name\)"):
-        build_facts(rule, instrument="eac1", selected=SimpleNamespace())
-
-
-def test_check_event_compares_ordered_bands_and_the_configuration():
-    """Fails if bands compare as a set, a known instrument mismatch passes, or
-    a hand-built sampling is refused.
-
-    Exact. Equal ordered bands pass with nothing unverified; reordered bands of
-    unequal node count raise; a known different ``instrument`` stamp raises
-    ``StampMismatchError``; a hand-built sampling is admitted with
-    ``("instrument", "layout")`` unverified (it records neither).
-    """
-    sampling, _ = _built()
-    assert sampling.check_event(event()) == ()
-    with pytest.raises(StampMismatchError, match="instrument"):
-        sampling.check_event(event(instrument="other"))
-    with pytest.raises(ValueError, match="bands"):
-        sampling.check_event(event(bands=BANDS[:1]))
-    uneven = ox.Quadrature.build(BANDS, order=3, breaks_nm=(550.0,), field_lod=10.0)
-    assert len({int(row.sum()) for row in np.asarray(uneven.active)}) == 2
-    with pytest.raises(ValueError, match="bands"):
-        ox.SpectralSampling(uneven).check_event(event(bands=BANDS[::-1]))
-    hand = ox.SpectralSampling(ox.Quadrature.build(BANDS, order=3))
-    assert hand.check_event(event()) == ("instrument", "layout")
-    assert hand.check_event(event(), selected=_view(), scene=_scene("k")) == tuple(
-        sorted(
-            (
-                "instrument",
-                "telescope.pupil_id",
-                "layout",
-                "breaks_nm",
-                "field_lod",
-                "scene_layout",
-            )
-        )
-    )
-
-
-def _refined(commanded, n=3):
-    """A sampling whose bands split each commanded band into ``n`` pieces."""
-    fine = tuple(piece for band in commanded for piece in band.split(n))
-    return ox.SpectralSampling(ox.Quadrature.build(fine, order=2)), fine
-
-
-def _hand_sampling(bands):
-    """A hand-built sampling over ``bands`` (any layout, zero width included)."""
-    centers = jnp.asarray([[band.center_nm] for band in bands])
-    weights = jnp.asarray([[band.width_nm or 1.0] for band in bands])
-    return ox.SpectralSampling(ox.Quadrature(bands, centers, weights))
-
-
-def test_check_event_accepts_sampling_bands_that_tile_the_commanded_bands():
-    """Fails if equality stops passing or a refinement is refused.
-
-    Exact, on host binary64 edges. SRQ: accept or raise. Truth: the
-    construction (``Band.split`` shares edges by design). Equal bands, a
-    three-way split of each of two commanded bands and a seven-way split of one
-    dispersed band pass with only the hand-built labels unverified, and a
-    monochromatic (zero-width) commanded band is tiled by itself.
-    """
-    sampling, _ = _built()
-    assert sampling.check_event(event()) == ()
-    refined, _ = _refined(BANDS)
-    assert refined.check_event(event()) == ("instrument", "layout")
-    wide = (ox.Band(480.0, 600.0),)
-    dispersed, _ = _refined(wide, n=7)
-    assert dispersed.check_event(event(bands=wide)) == ("instrument", "layout")
-    line = (ox.Band(550.0, 550.0),)
-    ox.require_tiling(line, line)
-
-
-def _tiling_cases():
-    fine = tuple(piece for band in BANDS for piece in band.split(3))
-    lo, hi = fine[1].low_nm, fine[1].high_nm
-    before = np.nextafter(lo, 0.0)
-    after = np.nextafter(fine[5].high_nm, np.inf)
-    return {
-        "dropped-piece": (fine[:2] + fine[3:], "a gap in commanded band 0"),
-        "gap": (
-            (fine[0], ox.Band(lo + 0.5, hi), *fine[2:]),
-            "a gap in commanded band 0",
-        ),
-        "overlap": (
-            (fine[0], ox.Band(lo - 0.5, hi), *fine[2:]),
-            "an overlap in commanded band 0",
-        ),
-        "one-ulp-gap": (
-            (fine[0], ox.Band(float(np.nextafter(lo, np.inf)), hi), *fine[2:]),
-            "a gap in commanded band 0",
-        ),
-        "one-ulp-overlap": (
-            (fine[0], ox.Band(float(before), hi), *fine[2:]),
-            "an overlap in commanded band 0",
-        ),
-        "overshoot": (
-            (*fine[:5], ox.Band(fine[5].low_nm, float(after))),
-            "beyond the high edge of commanded band 1",
-        ),
-        "extra-band": ((*fine, ox.Band(600.0, 650.0)), "lie outside"),
-        "starts-late": (fine[1:], "starts at"),
-        "stops-short": (fine[:-1], "short of the high edge of commanded band 1"),
-        "zero-width": (
-            (*fine[:1], ox.Band(fine[0].high_nm, fine[0].high_nm), *fine[1:]),
-            "zero width",
-        ),
-    }
-
-
-@pytest.mark.parametrize("name", list(_tiling_cases()))
-def test_check_event_refuses_sampling_bands_that_do_not_tile(name):
-    """Fails if a gap, overlap, one-ulp edge error, overshoot, missing or extra
-    band or a zero-width band passes, or is refused with another case's message.
-
-    Exact, on host binary64 edges (``np.nextafter`` moves one edge by one ulp).
-    SRQ: raise with a message naming the case. Truth: the construction.
-    """
-    broken, message = _tiling_cases()[name]
-    with pytest.raises(ValueError, match=message):
-        _hand_sampling(broken).check_event(event())
-
-
-def test_check_event_refuses_commanded_bands_in_the_wrong_order():
-    """Fails if a reordered event is served by a refined sampling (exact)."""
-    refined, _ = _refined(BANDS)
-    with pytest.raises(ValueError, match="starts at"):
-        refined.check_event(event(bands=BANDS[::-1]))
-
-
-def test_check_event_refuses_a_recorded_layout_of_another_rule():
-    """Fails if a hand-assembled sampling can name another layout, or a
-    hand-built rule is treated as a match.
-
-    Exact. A sampling whose stamps record the ``layout`` of a different band
-    layout raises ``StampMismatchError`` on ``layout``; one recorded from its own
-    rule passes; a hand-built rule has no layout, so two of them agree on
-    ``absent`` and a hand-built rule against a built one raises.
-    """
-    rule = ox.Quadrature.build(BANDS, order=3)
-    other = ox.Quadrature.build(BANDS, order=3, breaks_nm=(550.0,))
-    assert other.layout_digest != rule.layout_digest
-    wrong = ox.SpectralSampling(rule, built_at=build_facts(other, instrument="eac1"))
-    with pytest.raises(StampMismatchError, match="layout"):
-        wrong.check_event(event())
-    hand = ox.Quadrature(BANDS, rule.nodes_nm, rule.weights())
-    blind = ox.SpectralSampling(hand, built_at=build_facts(hand, instrument="eac1"))
-    assert blind.check_event(event()) == ()
-    with pytest.raises(StampMismatchError, match="layout"):
-        ox.SpectralSampling(
-            rule, built_at=build_facts(hand, instrument="eac1")
-        ).check_event(event())
-
-
-def test_check_event_recomputes_the_hardware_and_scene_facts():
-    """Fails if a hardware or scene change is compared by name only.
-
-    Exact. A different pupil identifier, a same-name swap with another filter
-    break, another derived field radius and a changed scene each raise naming
-    the label; unknown on either side is unverified; with no scene, the
-    recorded scene layout is unverified rather than compared.
-    """
-    view, scene = _view(), _scene("k1", "k2")
-    sampling, _ = _built(view, scene)
-    assert sampling.check_event(event(), selected=view, scene=scene) == ()
-    assert sampling.check_event(event(), selected=view) == ("scene_layout",)
-    assert sampling.check_event(event(), scene=scene) == (
-        "breaks_nm",
-        "field_lod",
-        "telescope.pupil_id",
-    )
-    for changed, label in (
-        (_view(pupil="p2"), "telescope.pupil_id"),
-        (_view(breaks=(545.0,)), "breaks_nm"),
-        (_view(lod=8.0), "field_lod"),
-    ):
-        with pytest.raises(StampMismatchError, match=label):
-            sampling.check_event(event(), selected=changed, scene=scene)
-    with pytest.raises(StampMismatchError, match="scene_layout"):
-        sampling.check_event(event(), selected=view, scene=_scene("k1", "other"))
-    unknown_pupil = _view(pupil=None)
-    assert "telescope.pupil_id" in sampling.check_event(
-        event(), selected=unknown_pupil, scene=scene
-    )
-    blind, _ = _built(_view(pupil=None), scene)
-    assert "telescope.pupil_id" in blind.check_event(
-        event(), selected=view, scene=scene
-    )
-    for wrong in (make_instrument(), SimpleNamespace()):
-        with pytest.raises(TypeError, match=r"Observatory\.select\(name\)"):
-            sampling.check_event(event(), selected=wrong)
-
-
-def test_check_event_stamps_an_explicit_field_override():
-    """Fails if an explicit override is compared to the derived radius.
-
-    Exact. An explicit ``field_lod`` is stamped with its source; it is neither
-    compared to the view nor reported as unverified.
-    """
-    view = _view(lod=9.0)
-    sampling, rule = _built(view, field_lod=(2.5, 3.5))
-    recorded = dict(sampling.built_at)
-    assert recorded["field_lod_source"] == "str:explicit"
-    derived = dict(build_facts(rule, instrument="eac1", selected=view))["field_lod"]
-    assert recorded["field_lod"] != derived
-    assert sampling.check_event(event(), selected=_view(lod=1.0)) == ()
-
-
-def test_check_event_accepts_a_sampling_built_from_the_selected_view():
-    """Fails if a rule built from a configuration is refused by its own view.
-
-    ``Quadrature.build(exposure.bands, observatory.select(exposure.instrument))``
-    wrapped in a sampling with the view's facts passes ``check_event`` with the
-    breaks and field radius verified, and a view of another telescope pupil
-    raises, exact.
-    """
-    observatory = make_instrument()
-    exposure = event(instrument="imager")
-    selected = observatory.select(exposure.instrument)
-    rule = ox.Quadrature.build(exposure.bands, selected)
-    sampling = ox.SpectralSampling(
-        rule, built_at=build_facts(rule, instrument="imager", selected=selected)
-    )
-    unverified = sampling.check_event(exposure, selected=selected)
-    assert "breaks_nm" not in unverified and "field_lod" not in unverified
-    assert "instrument" not in unverified and "layout" not in unverified
-
-
-def test_sampling_nodes_are_live_leaves():
-    """Fails if the nodes are static or stopped for gradients.
-
-    Closed form: for ``sum(integrate(a * nodes + b))`` the derivative with
-    respect to each node is ``a * weight``, zero on padded nodes, and the
-    weights' derivative is the integrand. ``ulps(4, expected)``.
-    """
-    rule = ox.Quadrature.build(BANDS, order=3, breaks_nm=(550.0,), field_lod=10.0)
-    assert not bool(np.all(np.asarray(rule.active)))
-    sampling = ox.SpectralSampling(rule)
-    a, b = 0.37, 1.5
-
-    def total(s):
-        q = s.quadrature
-        return jnp.sum(q.integrate(a * q.nodes_nm + b))
-
-    grad = jax.grad(total)(sampling).quadrature
-    np.testing.assert_allclose(
-        grad.nodes_nm, a * rule.weights_nm, rtol=float(ulps(4, 1.0)), atol=0
-    )
-    assert np.all(np.asarray(grad.nodes_nm)[~np.asarray(rule.active)] == 0.0)
-    assert len(jax.tree.leaves(sampling)) == 2
-
-
-_FORMS = {
-    "declared": "str:decl",
-    "other_declared": "str:other",
-    "digest": "tuple:aa",
-    "other_digest": "tuple:bb",
-    "absent": "absent",
-}
-
-
 @pytest.mark.parametrize(
-    ("left", "right", "outcome"),
+    ("roll_deg", "east_pixels", "north_pixels", "offset_x_pixels", "dx", "dy"),
     [
-        ("declared", "digest", "unverified"),
-        ("digest", "declared", "unverified"),
-        ("absent", "declared", "raises"),
-        ("digest", "absent", "raises"),
-        ("absent", "absent", "agrees"),
-        ("digest", "digest", "agrees"),
-        ("digest", "other_digest", "raises"),
-        ("declared", "other_declared", "raises"),
+        (0, 0, 0, 1, 1, 0),
+        (0, 1, 0, None, -1, 0),
+        (0, 0, 1, None, 0, 1),
+        (90, 0, 0, 1, 1, 0),
     ],
 )
-def test_check_pupil_forms_leaves_only_declared_against_digest_unverified(
-    left, right, outcome
+def test_pointing_detector_pixel_sign(
+    roll_deg, east_pixels, north_pixels, offset_x_pixels, dx, dy
 ):
-    """Fails if a pair of pupil facts is judged by a policy other than this one.
-
-    Truth: a declared id against a digest cannot be verified; every other pair,
-    absent included, is a known value that matches only an equal one.
-    """
-    a = (("telescope.pupil_id", _FORMS[left]),)
-    b = (("telescope.pupil_id", _FORMS[right]),)
-    if outcome == "raises":
-        with pytest.raises(StampMismatchError, match=r"telescope\.pupil_id"):
-            ox.check_pupil_forms(a, b, what="test")
-    else:
-        expected = () if outcome == "agrees" else ("telescope.pupil_id",)
-        assert ox.check_pupil_forms(a, b, what="test") == expected
-
-
-def test_exact_bands_refuses_tiling():
-    """Fails if an image silently takes one sub-band for the whole command."""
-    refined, _ = _refined(BANDS)
-    assert refined.check_event(event()) == ("instrument", "layout")
-    with pytest.raises(ValueError, match="exact ordered"):
-        refined.check_event(event(), exact_bands=True)
-    sampling, _ = _built()
-    assert sampling.check_event(event(), exact_bands=True) == ()
-
-
-def test_plan_matches_across_dtypes():
-    """Fails if a width, a lost count bit or scalar broadcasting decides equality."""
-    a = ox.FramePlan(jnp.float32(1), jnp.int32(3))
-    b = ox.FramePlan(1.0, 3.0)
-    check = eqx.filter_jit(ox.FramePlan.matches)
-    assert a.matches(b) is True and check(a, b)
-    different = (ox.FramePlan([1.0], 3), ox.FramePlan(1.0, 4), ox.RampPlan(1.0, 2, 3))
-    for other in different:
-        assert not a.matches(other) and not check(a, other)
-    assert not ox.RampPlan(1.0, 2, 3).matches(ox.RampPlan(1.0, 3, 3))
-    wide = ox.FramePlan(jnp.nextafter(b.frame_time_s, jnp.inf), 3)
-    assert not a.matches(wide) and not check(a, wide)
-    large = ox.FramePlan(jnp.float32(1), jnp.int32(2**24 + 1))
-    rounded = ox.FramePlan(jnp.float32(1), jnp.float32(2**24))
-    assert not large.matches(rounded) and not check(large, rounded)
-
-
-def test_same_acquisition_differs_by_roll():
-    """Fails if a fitted angle changes layout or an adjacent roll aliases a key."""
-    first = event(pointing=ox.Pointing(180))
-    wrapped = event(pointing=ox.Pointing(-180))
-    near = event(pointing=ox.Pointing(np.nextafter(np.float32(180), np.float32(181))))
-    assert first.layout == near.layout == wrapped.layout
-    assert len({e.acquisition_key() for e in (first, wrapped, near)}) == 2
-    assert first.layout != event(pointing=ox.Pointing(180, [0, 0])).layout
-    assert (
-        event(plan=ox.RampPlan(1, 2, 3)).layout
-        != event(plan=ox.RampPlan(1, 3, 3)).layout
+    """Sky rotation precedes translation along the detector axes."""
+    scale_arcsec = 0.05
+    cx, cy = 4.5, 3.0
+    grid = PixelGrid.regular((7, 10), scale_arcsec, "arcsec", center=(cx, cy))
+    offset_mas = (
+        None
+        if offset_x_pixels is None
+        else (arcsec_to_mas(offset_x_pixels * scale_arcsec), 0.0)
     )
-    with pytest.raises(ValueError, match="concrete"):
-        eqx.filter_jit(ox.Exposure.acquisition_key)(first)
+    pointing = ox.Pointing(roll_deg, offset_mas)
+    x, y = jax.jit(
+        lambda p: p.detector_offsets_arcsec(
+            east_pixels * scale_arcsec, north_pixels * scale_arcsec, parity=-1
+        )
+    )(pointing)
+    pixel = tuple(float(v) for v in grid.unit_to_pixel(x, y))
+    assert pixel == pytest.approx((cx + dx, cy + dy))
+
+
+def test_pointing_float_leaves(precision):
+    """Roll and offset trace as strong floats in the working dtype."""
+    pointing = ox.Pointing(15, (1, -2))
+    roll, offset = jax.tree.leaves(pointing)
+    assert roll.shape == ()
+    assert offset.shape == (2,)
+    assert roll.dtype == offset.dtype == precision
+    assert not roll.weak_type
+    assert not offset.weak_type
+    assert ox.Pointing(15).offset_mas is None
+    assert len(jax.tree.leaves(ox.Pointing(15))) == 1
+
+
+def test_a_roll_that_changes_is_read_at_an_instant():
+    """Fails if a turning telescope is read as one that holds still, or is wrapped."""
+    turning = ox.Pointing(350.0, (1.0, 2.0), roll_stop_deg=370.0)
+    half = turning.at(0.5)
+    assert half.roll_deg == 360.0 and half.roll_stop_deg is None
+    np.testing.assert_array_equal(half.offset_mas, turning.offset_mas)
+    still = ox.Pointing(15.0)
+    assert still.at(0.5) is still
+    with pytest.raises(ValueError, match="one instant"):
+        turning.detector_offsets_arcsec(0.1, 0.2, parity=-1)
+
+
+def test_pointing_requires_two_offset_components():
+    """Reject offsets that cannot represent one detector (x, y) pair."""
+    with pytest.raises(ValueError, match="offset_mas must have shape"):
+        ox.Pointing(0, (1, 2, 3))

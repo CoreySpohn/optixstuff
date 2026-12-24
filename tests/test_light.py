@@ -9,6 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.precision import PrecisionError
+from hwoutils.status import NONFINITE
 from hwoutils.testing import ulps
 from jax.test_util import check_grads
 from numpy.polynomial import Legendre
@@ -25,7 +26,6 @@ from optixstuff.light import (
     as_passband,
 )
 from optixstuff.spectral import Band, Knots, Transmission
-from optixstuff.status import NONFINITE
 
 GRID = PixelGrid.regular((4, 5), 0.1, "arcsec")
 BAND = Band(500.0, 560.0)

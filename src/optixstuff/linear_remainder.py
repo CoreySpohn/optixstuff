@@ -10,11 +10,10 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_float_leaf, as_leaf, is_traced, require_range
 from hwoutils.numerics import roundoff
+from hwoutils.status import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 from jax.typing import ArrayLike
 from jaxtyping import Array
 from scipy.stats import beta
-
-from optixstuff.status import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 
 
 def _sqrt_at_zero(squared):

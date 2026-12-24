@@ -1,4 +1,4 @@
-"""The pixel-integration contract of an abstract detector and the image tags."""
+"""Area overlap between grids, and the tags of an image."""
 
 from dataclasses import replace
 
@@ -28,7 +28,7 @@ def _fine(precision, *, measure=None, **tags):
     return Image(data, grid, (), measure, "photon/s", "band_limited", **tags)
 
 
-def test_default_collect_is_the_exact_area_overlap(precision):
+def test_the_area_overlap_is_the_sum_over_the_cells(precision):
     """Fails if the default pixel integral differs from the area overlap.
 
     The expected values are the 2 by 2 block sums of density times cell area,
@@ -36,37 +36,23 @@ def test_default_collect_is_the_exact_area_overlap(precision):
     """
     image = _fine(precision)
     target = PixelGrid.regular((2, 3), 1.0, "arcsec")
-    detector = ox.IdealDetector(pixel_scale_arcsec=1.0, shape=(2, 3))
-    out = detector.collect(image, target)
+    out = integrate_footprints(image, footprint_overlap(image.grid, target))
     blocks = np.asarray(image.data).reshape(2, 2, 3, 2).sum(axis=(1, 3)) * 0.25
     assert out.grid == target
     assert out.measure == Measure.integral()
-    assert out.footprint == "box"
     np.testing.assert_array_max_ulp(out.data, blocks.astype(precision), maxulp=4)
-    direct = integrate_footprints(image, footprint_overlap(image.grid, target))
-    np.testing.assert_array_equal(out.data, direct.data)
     # An integral and the equal density collect to the same pixel values.
     integral = image.integrated()
     np.testing.assert_allclose(
-        detector.collect(integral, target).data,
+        integrate_footprints(integral, footprint_overlap(image.grid, target)).data,
         out.data,
         atol=ulps(4, float(np.max(out.data))),
     )
 
 
-def test_collect_refuses_collected_image():
-    """Fails if an intensive image, or a box image on another grid, is collected."""
-    detector = ox.IdealDetector(pixel_scale_arcsec=1.0, shape=(2, 3))
+def test_only_an_integral_carries_the_pixel_box():
+    """Fails if a density, or another word, is accepted as a true cell integral."""
     target = PixelGrid.regular((2, 3), 1.0, "arcsec")
-    intensive = Image(
-        jnp.ones((4, 6)),
-        PixelGrid.regular((4, 6), 0.5, "arcsec"),
-        (),
-        Measure.intensive(),
-        "1",
-    )
-    with pytest.raises(ValueError, match="intensive"):
-        detector.collect(intensive, target)
     box = Image(
         jnp.ones((2, 3)),
         target,
@@ -76,9 +62,6 @@ def test_collect_refuses_collected_image():
         "nearest",
         footprint="box",
     )
-    assert detector.collect(box, target) is box
-    with pytest.raises(ValueError, match="footprint='box'"):
-        detector.collect(box, PixelGrid.regular((1, 3), 1.0, "arcsec"))
     with pytest.raises(ValueError, match="only an integral"):
         Image(
             jnp.ones((2, 3)), target, (), Measure.density("grid"), "x", footprint="box"
@@ -161,69 +144,6 @@ def test_padded_adds_native_margin_without_moving_pixels():
 
 
 @pytest.mark.parametrize(
-    "detector",
-    [
-        ox.IdealDetector(pixel_scale_arcsec=1.0, shape=(2, 2)),
-        ox.Detector(pixel_scale_arcsec=1.0, shape=(2, 2), read_noise_e_rms=1.0),
-        ox.EMCCDDetector(pixel_scale_arcsec=1.0, shape=(2, 2)),
-    ],
-    ids=["ideal", "analog", "emccd"],
-)
-def test_existing_detectors_keep_their_behaviour(detector):
-    """Fails if a contract default changes what an existing detector reports."""
-    grid = PixelGrid.regular((2, 2), 1.0, "arcsec")
-    image = Image(
-        jnp.ones((2, 2)), grid, (), Measure.integral(), "electron/s", "nearest"
-    )
-    assert detector.charge_rate(image) is image
-    assert detector.margin_px() == 0
-    fine = Image(
-        jnp.arange(16.0).reshape(4, 4) + 1,
-        PixelGrid.regular((4, 4), 0.5, "arcsec"),
-        (),
-        Measure.integral(),
-        "electron/s",
-        "nearest",
-    )
-    native = detector.native_rate(fine, grid)
-    expected = detector.charge_rate(detector.collect(fine, grid))
-    np.testing.assert_array_equal(native.data, expected.data)
-    assert native.grid == grid
-    assert native.footprint == "box"
-    detector.check_zero_point(None)  # no gain or readout state to compare
-
-
-@pytest.mark.parametrize(
-    "detector",
-    [
-        ox.IdealDetector(pixel_scale_arcsec=1.0, shape=(2, 3)),
-        ox.Detector(pixel_scale_arcsec=1.0, shape=(2, 3), read_noise_e_rms=2.0),
-        ox.GaussianDetector(pixel_scale_arcsec=1.0, shape=(2, 3), read_noise_e_rms=2.0),
-    ],
-    ids=["ideal", "analog", "gaussian"],
-)
-def test_charge_rate_is_the_mean_of_the_frame_law_without_dark_and_cic(detector):
-    """Fails if the charge rate and the frame-law mean differ for a detector.
-
-    With no dark current and no clock-induced charge the mean integrated electrons
-    are the charge rate times the frame time and count (``mean_and_variance``
-    states the same quantity), so the two public routes agree to the exact
-    algebra tolerance of 4 ulps. A detector that scales the rate in one and not
-    the other fails.
-    """
-    rate = jnp.asarray([[1.0, 2.0, 3.0], [4.0, 5.0, 6.5]])
-    grid = PixelGrid.regular((2, 3), 1.0, "arcsec")
-    image = Image(rate, grid, (), Measure.integral(), "electron/s", "nearest")
-    charge = detector.charge_rate(image).data
-    plan = ox.FramePlan(jnp.asarray(10.0), jnp.asarray(3.0))
-    rates = ox.Rates(("b",), "electron", planet=rate[None])
-    mean, _ = detector.mean_and_variance(rates, plan)
-    np.testing.assert_array_max_ulp(
-        np.asarray(mean[0]), np.asarray(charge * 30.0), maxulp=4
-    )
-
-
-@pytest.mark.parametrize(
     ("step", "expected"),
     [
         (1.0, (0.4, 0.48)),  # 2x coarsening, still below 0.5
@@ -295,10 +215,8 @@ def test_collected_flux_is_conserved(precision):
     data = np.zeros(fine.shape, dtype=precision)
     data[2, 1] = 7
     image = Image(jnp.asarray(data), fine, (), Measure.integral(), "photon")
-    detector = ox.IdealDetector(pixel_scale_arcsec=1, shape=grid.shape)
-    np.testing.assert_array_equal(
-        detector.collect(image, grid).data, [[0, 0, 0], [7, 0, 0]]
-    )
+    still = integrate_footprints(image, footprint_overlap(fine, grid))
+    np.testing.assert_array_equal(still.data, [[0, 0, 0], [7, 0, 0]])
     for overlap in (
         footprint_overlap(fine, grid, shift_xy_px=(2, -1)),
         footprint_overlap(fine, grid, center_shift=(-1, 2)),

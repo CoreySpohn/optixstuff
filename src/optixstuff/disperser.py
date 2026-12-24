@@ -1,12 +1,7 @@
-"""Disperser hardware descriptors for integral field spectrographs.
+"""The hardware of a lenslet spectrograph, as numbers.
 
-optixstuff owns the descriptor: the interface plus a cheap closed-form
-scalar/ETC face. The heavy render logic (building the forward operator) lives
-in coronachrome, so analytic and yield tools can read IFS hardware info without
-importing the render engine.
+The forward operator is built from it in coronachrome.
 """
-
-import abc
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -17,31 +12,7 @@ from jax import Array
 from optixstuff.optical_elements import AbstractOpticalElement, ConstantThroughput
 
 
-class AbstractDisperser(eqx.Module):
-    """Interface for a dispersing IFS element (lenslet array, slicer, MSA).
-
-    Only the scalar/ETC face is defined here. Render geometry lives in
-    coronachrome and dispatches on the concrete descriptor type.
-    """
-
-    @abc.abstractmethod
-    def spectral_breaks_nm(self) -> np.ndarray:
-        """Return the host wavelength breaks [nm] for this model.
-
-        Returns:
-            Break wavelengths in nm as a 1D array; empty when the model declares none.
-        """
-
-    @abc.abstractmethod
-    def throughput(self, wavelength_nm):
-        """Disperser optical throughput in [0, 1] at the given wavelength.
-
-        Args:
-            wavelength_nm: Wavelength in nm.
-        """
-
-
-class LensletDisperser(AbstractDisperser):
+class LensletDisperser(eqx.Module):
     """Lenslet-array IFS disperser (CRISPY heritage).
 
     Config only. The render geometry (IR build) is performed by coronachrome,
