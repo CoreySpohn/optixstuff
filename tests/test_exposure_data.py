@@ -23,11 +23,9 @@ from optixstuff import (
     Quadrature,
     stack_exposure_data,
 )
-from optixstuff.coronagraph import on_grid
 from optixstuff.grids import (
     SkyMapping,
     SkyOrientation,
-    coverage,
     footprint_overlap,
     integrate_footprints,
     resample,
@@ -451,18 +449,8 @@ def test_source_lands_at_documented_pixel():
         )
         np.testing.assert_array_equal(moved.data, jnp.zeros(shape).at[3, 5].set(1))
         samples = replace(impulse, footprint=None, reconstruction="nearest")
-        for read in (on_grid, resample):
-            shifted = read(samples, grid, shift_xy_px=(2, -1))
-            np.testing.assert_array_equal(shifted.data, moved.data)
-            np.testing.assert_array_equal(
-                shifted.data, read(samples, grid, shift_pix=(2, -1)).data
-            )
-            with pytest.raises(ValueError, match="only"):
-                read(samples, grid, shift_pix=(1, 1), shift_xy_px=(1, 1))
-        np.testing.assert_array_equal(
-            coverage(grid, grid, shift_xy_px=(2, -1)),
-            coverage(grid, grid, shift_pix=(2, -1)),
-        )
+        shifted = resample(samples, grid, shift_xy_px=(2, -1))
+        np.testing.assert_array_equal(shifted.data, moved.data)
 
 
 def test_mapping_round_trip(measurement):

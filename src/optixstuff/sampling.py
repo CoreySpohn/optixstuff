@@ -18,15 +18,12 @@ from hwoutils.provenance import (
     stamp_value,
 )
 
-from optixstuff.coronagraph import MultiBandCoronagraph
 from optixstuff.exposure import Exposure
 from optixstuff.observatory import SelectedInstrument, require_selected
 from optixstuff.spectral import Band, Quadrature, Resolution
 
 _ABSENT_WORD = stamp_value(ABSENT)
-_CHECKABLE = frozenset(
-    ("pupil_id", "children", "breaks_nm", "field_lod", "scene_layout", "layout")
-)
+_CHECKABLE = frozenset(("pupil_id", "breaks_nm", "field_lod", "scene_layout", "layout"))
 _READ = re.compile(r"[A-Za-z_]\w*(?:[.\[].*)?")
 
 
@@ -48,26 +45,6 @@ def _pupil_geometry(pupil):
     readable under a trace and the same in every precision lane.
     """
     return jax.tree.map(lambda _: None, pupil)
-
-
-def _coronagraph_pupil(coronagraph):
-    """A coronagraph's pupil fact: its declared id, else its static frame.
-
-    A view with no coronagraph is ``ABSENT``. A coronagraph that declares no id
-    still has a pupil, known to the slot through its ``frame`` (reference
-    wavelength, diameter and its convention), which is digested as a value.
-    """
-    if coronagraph is None:
-        return ABSENT
-    if coronagraph.pupil_id is not None:
-        return coronagraph.pupil_id
-    frame = coronagraph.frame
-    return (
-        frame.reference_wavelength_nm,
-        frame.diameter_m,
-        frame.diameter_convention,
-        frame.coordinate_model,
-    )
 
 
 def check_pupil_forms(
@@ -116,18 +93,12 @@ def check_pupil_forms(
 def hardware_facts(selected: SelectedInstrument) -> Stamps:
     """Stamp the hardware identity a selected view determines.
 
-    The labels are ``instrument`` (the configuration name),
-    ``telescope.pupil_id``, ``coronagraph.children`` (the number of children of
-    a multiband product, ``int:0`` for a single product or none) and, for a
-    single product or none, ``coronagraph.pupil_id`` or, for a multiband
-    product, ``coronagraph.child{i}.pupil_id`` for every child. A view with no
-    coronagraph is ``ABSENT``. A telescope pupil that declares no identifier
-    is digested from its type and static fields (the diameters and segment
-    layout) with every leaf, the collecting area included, left out: the
-    digest is known under a trace and the same in every precision lane. A
-    coronagraph that declares none is digested from its ``frame``, the one
-    pupil-facing definition the slot carries. The stamps are computed from the
-    view in hand, never copied from another product.
+    The labels are ``instrument`` (the configuration name) and
+    ``telescope.pupil_id``. A telescope pupil that declares no identifier is
+    digested from its type and static fields (the diameters and segment layout)
+    with every leaf, the collecting area included, left out: the digest is
+    known under a trace and the same in every precision lane. The stamps are
+    computed from the view in hand, never copied from another product.
 
     Args:
         selected: The view returned by ``Observatory.select(name)``.
@@ -139,18 +110,10 @@ def hardware_facts(selected: SelectedInstrument) -> Stamps:
         TypeError: If ``selected`` is not a ``SelectedInstrument``.
     """
     require_selected(selected)
-    coronagraph = selected.coronagraph
     pupil_id = selected.pupil.pupil_id
     facts = {"instrument": selected.name}
     if pupil_id is not None:
         facts["telescope.pupil_id"] = pupil_id
-    if isinstance(coronagraph, MultiBandCoronagraph):
-        facts["coronagraph.children"] = len(coronagraph.coronagraphs)
-        for i, child in enumerate(coronagraph.coronagraphs):
-            facts[f"coronagraph.child{i}.pupil_id"] = _coronagraph_pupil(child)
-    else:
-        facts["coronagraph.children"] = 0
-        facts["coronagraph.pupil_id"] = _coronagraph_pupil(coronagraph)
     stamps = build_stamps(**facts)
     if pupil_id is None:
         digest = stamp_tree(_pupil_geometry(selected.pupil), label="telescope.pupil")
@@ -210,8 +173,8 @@ def build_facts(
 ) -> Stamps:
     """Encode the host facts that determine a sampling, as build stamps.
 
-    A builder passes the result (merged with its own ``order``,
-    ``allow_wide_bands``, ``precision`` and ``producer`` facts) as ``built_at``;
+    A builder passes the result (merged with its own ``order``, ``precision``
+    and ``producer`` facts) as ``built_at``;
     ``SpectralSampling.check_event`` recomputes the same facts to compare. The
     ``layout`` stamp is written here, from the quadrature in hand.
 

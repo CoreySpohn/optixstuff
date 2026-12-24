@@ -1,6 +1,6 @@
 """A traced image displacement composes with the grid reads.
 
-``shift_pix`` is (columns, rows) in pixels of the target grid. Truth sources:
+``shift_xy_px`` is (columns, rows) in pixels of the target grid. Truth sources:
 the unshifted read of the same image (identity and integer-pixel roll), a
 central finite difference (gradient), a Python loop (vmap), the number of traces
 of the traced function (compile count), and the pixel basis itself (unit
@@ -16,16 +16,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.precision import PrecisionError
-from hwoutils.testing import assert_precision_closed, ulps
+from hwoutils.testing import assert_precision_closed
 
-from optixstuff.coronagraph import on_grid
 from optixstuff.grids import (
     Frame,
     Image,
     Measure,
     PixelGrid,
     coverage,
-    require_grid_for_shift,
     resample,
 )
 
@@ -35,7 +33,7 @@ SIGMA_ARCSEC = 3 * STEP  # blob width, the same sky size at every pitch
 MARGIN = 8  # interior kept clear of the zero-extension edge, in target pixels
 
 # (measure, reconstruction) pairs that reach the three read families: the
-# footprint integral, the band-limited matrices and the local kernels.
+# spline matrices, the band-limited matrices and the local kernels.
 READS = [
     (Measure.density("grid"), "cubic_spline"),
     (Measure.integral(), "band_limited"),
@@ -63,7 +61,7 @@ def _setup(read, ratio=1.0, x0=0.0):
 
 
 def _render(image, grid, shift):
-    return resample(image, grid, shift_pix=shift).data
+    return resample(image, grid, shift_xy_px=shift).data
 
 
 @pytest.fixture(scope="module")
@@ -134,16 +132,12 @@ def test_linear_kernel_gradient_between_knots():
 
 
 @pytest.mark.parametrize("at", [0.0, 2.0], ids=["zero", "integer"])
-@pytest.mark.parametrize(
-    "read",
-    [*READS, (Measure.integral(), "nearest")],
-    ids=lambda r: r[1],
-)
+@pytest.mark.parametrize("read", READS, ids=lambda r: r[1])
 def test_gradient_at_a_knot_is_finite_and_between_the_one_sided_slopes(read, at):
     """Fails if the shift gradient at a whole-pixel shift is NaN or off the span.
 
-    The linear and nearest reads are piecewise linear in the shift with a kink
-    at every whole pixel; the smooth reads have none. Truth: the one-sided
+    The linear read is piecewise linear in the shift with a kink at every whole
+    pixel; the smooth reads have none. Truth: the one-sided
     differences of the same scalar, step 1e-6 pixel (exact on a linear piece,
     ~1e-6 relative on a smooth one). The reverse-mode gradient there is a
     subgradient: it must be finite and lie between the two one-sided slopes,
@@ -151,15 +145,9 @@ def test_gradient_at_a_knot_is_finite_and_between_the_one_sided_slopes(read, at)
     """
     image, grid = _setup(read)
     weights = jnp.asarray(np.random.default_rng(3).normal(size=(N, N)))
-    measured = read[1] == "nearest"
 
     def scalar(shift):
-        out = (
-            on_grid(image, grid, shift_pix=shift).data
-            if measured
-            else _render(image, grid, shift)
-        )
-        return jnp.sum(weights * out)
+        return jnp.sum(weights * _render(image, grid, shift))
 
     shift = jnp.array([at, -at])
     gradient = jax.grad(scalar)(shift)
@@ -260,7 +248,7 @@ def test_whole_pixel_shift_conserves_flux_with_a_blob_near_the_edge(read):
     assert abs(shifted - (unshifted.sum() - outgoing)) < tol * unshifted.sum()
 
 
-def test_on_grid_lod_target_reads_pixels_of_the_target(frame):
+def test_a_lod_target_reads_pixels_of_the_target(frame):
     """Fails if a lod target reads the shift in a unit other than its own pixels.
 
     Truth: np.roll of the unshifted read by two columns, interior, agreement
@@ -283,8 +271,8 @@ def test_on_grid_lod_target_reads_pixels_of_the_target(frame):
     target = detector.to_lod(550.0, frame)
     pixels = target.shift_to_pixels(jnp.array([2 * 0.2, 0.0]))
     np.testing.assert_allclose(pixels, [2.0, 0.0], rtol=1e-12, atol=1e-12)
-    out = on_grid(image, target, shift_pix=pixels).data
-    ref = np.roll(on_grid(image, target).data, 2, axis=1)
+    out = resample(image, target, shift_xy_px=pixels).data
+    ref = np.roll(resample(image, target).data, 2, axis=1)
     inner = (slice(MARGIN, -MARGIN),) * 2
     peak = float(np.max(ref))
     np.testing.assert_allclose(out[inner], ref[inner], rtol=0, atol=2e-12 * peak)
@@ -304,62 +292,13 @@ def test_shift_composes_with_an_offset_source():
     centred = Image(jnp.asarray(_blob(grid)), grid, (), **kw)
     moved = Image(jnp.asarray(_blob(grid, x0=2.0)), grid, (), **kw)
     both = Image(jnp.asarray(_blob(grid, x0=1.0)), grid, (), **kw)
-    a = resample(both, grid, shift_pix=jnp.array([1.0, 0.0])).data
+    a = resample(both, grid, shift_xy_px=jnp.array([1.0, 0.0])).data
     b = resample(moved, grid).data
-    c = resample(centred, grid, shift_pix=jnp.array([2.0, 0.0])).data
+    c = resample(centred, grid, shift_xy_px=jnp.array([2.0, 0.0])).data
     tol = 1e-9 * float(jnp.max(b))
     np.testing.assert_allclose(a, b, rtol=0, atol=tol)
     np.testing.assert_allclose(c, b, rtol=0, atol=tol)
     assert replace(centred, data=c).grid == grid
-
-
-def test_measured_cells_shift_collects_covered_fractions(frame):
-    """Fails if a shifted piecewise-constant cell integral loses or misplaces flux.
-
-    Truth: closed form. A shift of half a pixel along +x gives each output
-    column the mean of its own and its left neighbour, a whole-pixel shift
-    rolls the columns, and the central difference of the sum of squares is
-    exact between knots (the read is piecewise linear in the shift); roundoff
-    bound 8 ulp of the peak, difference step 1e-3 pixel, tolerance 1e-9 in
-    float64. With either zero shift, a traced half-pitch read collects
-    one quarter of the central cell, allowing 16 ulps for conversion and overlap.
-    """
-    grid = PixelGrid.regular((12, 12), STEP, "arcsec")
-    data = jnp.asarray(np.random.default_rng(6).random((12, 12)))
-    image = Image(data, grid, (), Measure.integral(), "x", "nearest")
-    atol = 8 * np.finfo(data.dtype).eps
-    half = on_grid(image, grid, shift_pix=jnp.array([0.5, 0.0])).data
-    expected = (0.5 * (data + jnp.roll(data, 1, axis=1))).at[:, 0].set(0.5 * data[:, 0])
-    np.testing.assert_allclose(half, expected, rtol=0, atol=atol)
-    whole = on_grid(image, grid, shift_pix=jnp.array([0.0, 2.0])).data
-    np.testing.assert_allclose(whole[2:], data[:-2], rtol=0, atol=atol)
-    np.testing.assert_allclose(whole[:2], 0.0, atol=atol)
-
-    def total(shift):
-        read = on_grid(image, grid, shift_pix=shift).data
-        return jnp.sum(read**2)
-
-    shift = jnp.array([0.3, 0.2])
-    h = 1e-3
-    for axis in range(2):
-        step = jnp.zeros(2).at[axis].set(h)
-        fd = (total(shift + step) - total(shift - step)) / (2 * h)
-        np.testing.assert_allclose(jax.grad(total)(shift)[axis], fd, rtol=1e-9)
-
-    source = PixelGrid.regular((1, 3), 1.0, "lod", frame=frame)
-    cells = replace(image, data=jnp.array([[0.0, 4.0, 0.0]]), grid=source)
-
-    @eqx.filter_jit
-    def read(wavelength, detector):
-        target = detector.to_lod(wavelength, frame)
-        return tuple(on_grid(cells, target, shift_pix=s).data for s in (None, (0, 0)))
-
-    for full, half in ((cells.data, [[0.5, 1.0, 0.5]]), (cells.data[:, 1:2], [[1.0]])):
-        detector = PixelGrid.regular(full.shape, frame.lod_to_arcsec(550.0), "arcsec")
-        for result in read(jnp.asarray(550.0), detector):
-            np.testing.assert_allclose(result, full, rtol=0, atol=ulps(16, 4.0))
-        for result in read(jnp.asarray(1100.0), detector):
-            np.testing.assert_allclose(result, half, rtol=0, atol=ulps(16, 1.0))
 
 
 # A rotated and sheared target basis (pixel offsets to arcsec), not symmetric.
@@ -407,20 +346,14 @@ def test_rotated_target_whole_pixel_shift_rolls_the_target_lattice():
     assert np.abs(shifted - base).max() > 0.1 * base.max()
 
 
-def test_shift_must_be_a_pair_and_needs_a_grid():
-    """Fails if a scalar or a batch is accepted, or a grid-less shift is silent."""
+def test_shift_must_be_a_pair():
+    """Fails if a scalar or a batch is accepted."""
     image, grid = _setup(READS[2])
     for bad in (1.0, [1.0, 2.0, 3.0], [[1.0, 2.0]]):
         with pytest.raises(ValueError, match="shape"):
-            resample(image, grid, shift_pix=bad)
+            resample(image, grid, shift_xy_px=bad)
         with pytest.raises(ValueError, match="shape"):
-            on_grid(image, grid, shift_pix=bad)
-        with pytest.raises(ValueError, match="shape"):
-            coverage(grid, grid, shift_pix=bad)
-    with pytest.raises(ValueError, match="needs a grid"):
-        require_grid_for_shift(None, jnp.zeros(2))
-    require_grid_for_shift(None, None)
-    require_grid_for_shift(grid, jnp.zeros(2))
+            coverage(grid, grid, shift_xy_px=bad)
 
 
 def test_coverage_follows_the_shifted_footprint_and_may_be_traced():
@@ -434,7 +367,7 @@ def test_coverage_follows_the_shifted_footprint_and_may_be_traced():
     grid = PixelGrid.regular((N, N), STEP, "arcsec")
     base = np.asarray(coverage(grid, grid))
     assert base.all()
-    shifted = np.asarray(coverage(grid, grid, shift_pix=np.array([3.0, 0.0])))
+    shifted = np.asarray(coverage(grid, grid, shift_xy_px=np.array([3.0, 0.0])))
     np.testing.assert_array_equal(shifted[:, 3:], base[:, :-3])
     assert not shifted[:, :3].any()
     traces = []
@@ -442,13 +375,15 @@ def test_coverage_follows_the_shifted_footprint_and_may_be_traced():
     @jax.jit
     def traced(shift):
         traces.append(1)
-        return coverage(grid, grid, shift_pix=shift)
+        return coverage(grid, grid, shift_xy_px=shift)
 
     np.testing.assert_array_equal(traced(jnp.array([3.0, 0.0])), shifted)
     traced(jnp.array([-2.0, 1.0]))
     assert len(traces) == 1
     assert isinstance(coverage(grid, grid), np.ndarray)
-    assert isinstance(coverage(grid, grid, shift_pix=np.array([3.0, 0.0])), np.ndarray)
+    assert isinstance(
+        coverage(grid, grid, shift_xy_px=np.array([3.0, 0.0])), np.ndarray
+    )
 
 
 @pytest.mark.parametrize("read", READS, ids=lambda r: r[1])
@@ -469,9 +404,8 @@ def test_float32_shift_stays_float32_in_an_x64_process(read):
         image.reconstruction,
     )
     shift = jnp.array([0.25, -0.5], dtype=jnp.float32)
-    assert_precision_closed(lambda s: coverage(image.grid, grid, shift_pix=s), shift)
-    assert_precision_closed(lambda s: resample(image, grid, shift_pix=s).data, shift)
-    assert_precision_closed(lambda s: on_grid(image, grid, shift_pix=s).data, shift)
+    assert_precision_closed(lambda s: coverage(image.grid, grid, shift_xy_px=s), shift)
+    assert_precision_closed(lambda s: resample(image, grid, shift_xy_px=s).data, shift)
 
 
 def _exact_support(n, ratio, shift):
@@ -515,11 +449,11 @@ def test_support_decision_agrees_across_precisions_and_traces():
     expected = _exact_support(n, Fraction(3, 2), (Fraction(1, 3), Fraction(1, 4)))
     assert 0 < expected.sum() < n * n
     shift = np.array([1 / 3, 0.25])
-    traced = jax.jit(lambda s: coverage(source, target, shift_pix=s))
+    traced = jax.jit(lambda s: coverage(source, target, shift_xy_px=s))
     reads = {
-        "host": coverage(source, target, shift_pix=shift),
+        "host": coverage(source, target, shift_xy_px=shift),
         "host float32 value": coverage(
-            source, target, shift_pix=shift.astype(np.float32)
+            source, target, shift_xy_px=shift.astype(np.float32)
         ),
         "traced float64": traced(jnp.asarray(shift, dtype=jnp.float64)),
         "traced float32": traced(jnp.asarray(shift, dtype=jnp.float32)),
@@ -538,9 +472,8 @@ def test_float32_shift_on_a_float64_image_reads_at_the_image_precision(read):
     """
     image, grid = _setup(read, ratio=0.7)
     shift = jnp.array([1 / 3, 0.123456789], dtype=jnp.float32)
-    for read_fn in (resample, on_grid):
-        traced = jax.jit(lambda s, f=read_fn: f(image, grid, shift_pix=s).data)
-        np.testing.assert_array_equal(traced(shift), traced(shift.astype(jnp.float64)))
+    traced = jax.jit(lambda s: resample(image, grid, shift_xy_px=s).data)
+    np.testing.assert_array_equal(traced(shift), traced(shift.astype(jnp.float64)))
 
 
 def test_coverage_refuses_a_shift_and_a_map_of_different_traced_precisions():
@@ -558,7 +491,7 @@ def test_coverage_refuses_a_shift_and_a_map_of_different_traced_precisions():
     @jax.jit
     def support(step, shift):
         source = PixelGrid((8, 8), 3.5, 3.5, ((step, 0.0), (0.0, step)), "arcsec")
-        return coverage(source, target, shift_pix=shift)
+        return coverage(source, target, shift_xy_px=shift)
 
     step = jnp.asarray(STEP, dtype=jnp.float64)
     with pytest.raises(PrecisionError, match="Mixed floating precisions"):

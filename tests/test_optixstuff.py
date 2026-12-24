@@ -54,7 +54,7 @@ class TestConstantThroughputElement:
         assert jnp.allclose(result, 0.8 * jnp.ones((10, 10)))
 
 
-def _select(pupil, detector, elements=(), coronagraph=None, **kwargs):
+def _select(pupil, detector, elements=(), **kwargs):
     """Observatory of one configuration "imager", returned as its selected view."""
     observatory = ox.Observatory(
         ox.Telescope(pupil),
@@ -62,7 +62,6 @@ def _select(pupil, detector, elements=(), coronagraph=None, **kwargs):
             ox.Instrument(
                 "imager",
                 attenuating_elements=elements,
-                coronagraph=coronagraph,
                 detector=detector,
                 **kwargs,
             ),
@@ -325,10 +324,7 @@ def test_exposure_is_a_record_of_one_observation(precision):
 
 
 def test_documented_host_surface_is_exported():
-    """The performance-record builder and the grid helper are public."""
-    from optixstuff.coronagraph import on_grid
-    from optixstuff.performance import performance_curves
-
+    """Fails if a documented class or function is not exported."""
     for name in (
         "Telescope",
         "Observatory",
@@ -336,21 +332,14 @@ def test_documented_host_surface_is_exported():
         "AbstractPupil",
         "SimplePupil",
         "SegmentedPupil",
-        "check_pupil_matches_frame",
         "require_selected",
         "hardware_facts",
         "quadrature_facts",
         "build_facts",
     ):
         assert name in ox.__all__ and callable(getattr(ox, name))
-    from optixstuff import observatory
-
-    assert "check_pupil_matches_frame" not in observatory.__all__
     assert not [name for name in dir(ox) if "rimary" in name]
-    assert "performance_curves" in ox.__all__
-    assert ox.performance_curves is performance_curves
     assert "SpectralSampling" in ox.__all__
-    assert callable(on_grid)
 
 
 def _arcsec_per_lod(wavelength_nm, diameter_m):
@@ -363,15 +352,12 @@ def test_instrument_declares_the_detector_half_diagonal_as_its_field():
     Truth: arithmetic from the detector geometry, written out here. A 96 by 128
     detector with 0.2 lambda/D pixels at 550 nm on a 7.2 m aperture has a
     half-diagonal of 0.2 * 80 = 16 lambda/D at 550 nm, and the same angle is
-    16 * 550 / 450 lambda/D at the center of a 450 nm band. The result holds
-    with a coronagraph (its frame) and without one (the pupil). Tolerance 1e-12
+    16 * 550 / 450 lambda/D at the center of a 450 nm band. Tolerance 1e-12
     relative, basis floating-point arithmetic on a few products. The field sizes a
     quadrature, so it is read from the float64 diameter, and 7.2 m is not a float32
     number (a float32 diameter misses by 3e-8). The half-width (12.8 lambda/D at 550
     nm) is 20 percent smaller, far outside it.
     """
-    from conftest import table_coronagraph
-
     from optixstuff.spectral import Band
 
     diameter = 7.2
@@ -379,14 +365,12 @@ def test_instrument_declares_the_detector_half_diagonal_as_its_field():
     detector = ox.IdealDetector(pixel_scale_arcsec=scale, shape=(96, 128))
     pupil = ox.SimplePupil(circumscribed_diameter_m=diameter, collecting_area_m2=28.0)
     elements = (ox.ConstantThroughput(throughput=1.0),)
-    bare = _select(pupil, detector, elements)
-    framed = _select(pupil, detector, elements, table_coronagraph(diameter))
-    for instrument in (bare, framed):
-        for center, expected in ((550.0, 16.0), (450.0, 16.0 * 550.0 / 450.0)):
-            band = Band(0.9 * center, 1.1 * center)
-            np.testing.assert_allclose(
-                instrument.spectral_field_lod(band), expected, rtol=1e-12
-            )
+    instrument = _select(pupil, detector, elements)
+    for center, expected in ((550.0, 16.0), (450.0, 16.0 * 550.0 / 450.0)):
+        band = Band(0.9 * center, 1.1 * center)
+        np.testing.assert_allclose(
+            instrument.spectral_field_lod(band), expected, rtol=1e-12
+        )
 
 
 def test_quadrature_build_takes_the_instrument_field_when_asked():

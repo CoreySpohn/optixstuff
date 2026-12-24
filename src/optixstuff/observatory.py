@@ -7,11 +7,9 @@ import dataclasses
 import equinox as eqx
 import numpy as np
 from hwoutils.constants import arcsec2mas
-from hwoutils.provenance import build_stamps, compare_stamps
 from jaxtyping import Array
 from orbix.observatory import AbstractObserver
 
-from optixstuff.coronagraph import AbstractCoronagraph
 from optixstuff.detector import (
     AbstractDetector,
 )
@@ -19,7 +17,7 @@ from optixstuff.disperser import AbstractDisperser
 from optixstuff.exposure import Exposure, FramePlan, Pointing
 from optixstuff.instrument import Instrument, WarmEmission, train_throughput
 from optixstuff.optical_elements import AbstractOpticalElement, check_element_names
-from optixstuff.pupil import AbstractPupil, check_pupil_matches_frame
+from optixstuff.pupil import AbstractPupil
 from optixstuff.rates import Rates, _in_frame
 from optixstuff.spectral import Band
 from optixstuff.status import (
@@ -70,12 +68,10 @@ class Telescope(eqx.Module):
         attenuating_elements: Ordered throughput elements shared by every
             configuration.
         surface: The one wavefront the telescope imposes on every configuration
-            (an ``AbstractSurface`` that a relay coronagraph prepends to its
-            path), or None for an ideal surface. Its array leaves are
-            differentiable. Setting a surface on a telescope that holds None
-            changes the pytree structure, so a surface cannot be freed from
-            None by ``eqx.tree_at``; build the telescope with one. Every
-            coronagraph of the observatory must consume it.
+            (an ``AbstractSurface``), or None for an ideal surface. Its array
+            leaves are differentiable. Setting a surface on a telescope that
+            holds None changes the pytree structure, so a surface cannot be
+            freed from None by ``eqx.tree_at``; build the telescope with one.
     """
 
     pupil: AbstractPupil
@@ -119,40 +115,6 @@ class Telescope(eqx.Module):
         return np.unique(np.concatenate(breaks))
 
 
-def _coronagraph_children(coronagraph):
-    if coronagraph is None:
-        return ()
-    return tuple(getattr(coronagraph, "coronagraphs", None) or (coronagraph,))
-
-
-def _bind(instrument, telescope):
-    """Bind the coronagraph to the telescope, naming the owner on a refusal."""
-    if instrument.coronagraph is None:
-        return None
-    try:
-        return instrument.coronagraph.for_telescope(telescope)
-    except ValueError as error:
-        owner = f"instruments[{instrument.name}].coronagraph"
-        raise type(error)(f"{owner}: {error}") from error
-
-
-def _check_configuration(instrument, telescope):
-    for child in _coronagraph_children(instrument.coronagraph):
-        check_pupil_matches_frame(
-            telescope.pupil,
-            child.frame,
-            source=f"instrument '{instrument.name}' coronagraph",
-        )
-        if telescope.surface is not None and not child.consumes_telescope_surface:
-            raise ValueError(
-                f"instrument '{instrument.name}' coronagraph "
-                f"{type(child).__name__} does not consume the telescope surface; "
-                "use a coronagraph that takes its wavefront from the telescope "
-                "or leave the surface unset"
-            )
-    _bind(instrument, telescope)
-
-
 def _instruments(value):
     if isinstance(value, Instrument):
         raise TypeError(
@@ -168,9 +130,8 @@ class Observatory(eqx.Module):
     Every configuration shares the telescope's pupil and its throughput train,
     so a leaf of the pupil exists once and a gradient with respect to the
     observatory reaches it from every configuration. Two configurations built
-    from one detector or coronagraph object hold independent copies of its
-    leaves. Select a configuration with :meth:`select`; a raw assignment into
-    the tree is not revalidated until the next ``select``.
+    from one detector object hold independent copies of its leaves. Select a
+    configuration with :meth:`select`.
 
     The observer is the trajectory of the telescope
     (``orbix.observatory.AbstractObserver``), which the parallax of field
@@ -189,12 +150,7 @@ class Observatory(eqx.Module):
     observer: AbstractObserver | None = None
 
     def __check_init__(self):
-        """Require types, a configuration, unique names, a pupil match, an observer.
-
-        Every coronagraph (every child of a multiband product) must carry a
-        lambda/D frame of the telescope's diameter, and two known, different
-        pupil identifiers refuse the pairing here, at construction.
-        """
+        """Require types, a configuration, unique names and an observer's type."""
         if not isinstance(self.telescope, Telescope):
             raise TypeError("telescope must be a Telescope")
         if not self.instruments:
@@ -206,8 +162,6 @@ class Observatory(eqx.Module):
         repeated = sorted({name for name in names if names.count(name) > 1})
         if repeated:
             raise ValueError(f"instrument names repeat: {repeated}")
-        for instrument in self.instruments:
-            _check_configuration(instrument, self.telescope)
         if self.observer is not None and not isinstance(
             self.observer, AbstractObserver
         ):
@@ -226,9 +180,7 @@ class Observatory(eqx.Module):
         """Return the derived view of one configuration on this telescope.
 
         The lookup is on static names, so it is legal under ``jit``, ``vmap``
-        and ``grad``. The checks of construction run again, so an edit made by
-        ``eqx.tree_at`` is validated here. The view is new on every call and
-        owns no leaf.
+        and ``grad``. The view is new on every call and owns no leaf.
 
         Args:
             name: The configuration name.
@@ -237,12 +189,10 @@ class Observatory(eqx.Module):
             The :class:`SelectedInstrument` for ``name``.
 
         Raises:
-            ValueError: If ``name`` is not a configuration, or the coronagraph
-                cannot serve the telescope.
+            ValueError: If ``name`` is not a configuration.
         """
         for instrument in self.instruments:
             if instrument.name == name:
-                _check_configuration(instrument, self.telescope)
                 return SelectedInstrument(self.telescope, instrument)
         raise ValueError(f"no instrument named {name!r}; names are {list(self.names)}")
 
@@ -332,11 +282,6 @@ class SelectedInstrument(eqx.Module):
     def pupil(self) -> AbstractPupil:
         """The telescope pupil."""
         return self.telescope.pupil
-
-    @property
-    def coronagraph(self) -> AbstractCoronagraph | None:
-        """The coronagraph bound to the telescope, or None; bound on each access."""
-        return _bind(self.instrument, self.telescope)
 
     @property
     def detector(self) -> AbstractDetector:
@@ -462,35 +407,6 @@ class SelectedInstrument(eqx.Module):
             electron_rates = eqx.tree_at(lambda r: r.status, electron_rates, status)
         return _in_frame(electron_rates, "detector")
 
-    @property
-    def pupil_match(self) -> str:
-        """``"matched"`` or ``"unverified"``, a display verdict only.
-
-        ``"matched"`` when the pupil identifier is known and every coronagraph
-        child declares the same identifier; ``"unverified"`` otherwise,
-        including no coronagraph. Two unknown identifiers are never a match.
-        """
-        children = _coronagraph_children(self.instrument.coronagraph)
-        if not children:
-            return "unverified"
-        pupil = build_stamps(pupil_id=self.telescope.pupil.pupil_id)
-        for child in children:
-            result = compare_stamps(build_stamps(pupil_id=child.pupil_id), pupil)
-            if result.matched != ("pupil_id",):
-                return "unverified"
-        return "matched"
-
-    def check_bands(self, bands, *, allow_wide_bands=False) -> None:
-        """Check the observing bands against the coronagraph product.
-
-        Args:
-            bands: Concrete observing bands.
-            allow_wide_bands: Accept the product's blur for wider observing bands.
-        """
-        self.instrument.check_bands(
-            bands, selected=self, allow_wide_bands=allow_wide_bands
-        )
-
     def spectral_breaks_nm(self) -> np.ndarray:
         """Union of the telescope's breaks and the configuration's.
 
@@ -552,9 +468,9 @@ class SelectedInstrument(eqx.Module):
 
         Args:
             attribute: ``""`` for the configuration, or one of ``"detector"``,
-                ``"coronagraph"``, ``"disperser"``, ``"warm_emission"``,
-                ``"flux_scale"``, ``"attenuating_elements"`` (the configuration's own
-                train), ``"pupil"`` or ``"telescope"``.
+                ``"disperser"``, ``"warm_emission"``, ``"flux_scale"``,
+                ``"attenuating_elements"`` (the configuration's own train),
+                ``"pupil"`` or ``"telescope"``.
 
         Returns:
             The path, for example ``instruments[imager].detector``.
@@ -585,13 +501,11 @@ class SelectedInstrument(eqx.Module):
         each of their non-static fields is one read, so a field added to either
         (or to a subclass) is listed without any consumer being edited. A part
         is read as a whole, so a leaf added to a detector, an element or any
-        other part lies under a listed path. The coronagraph is left to the
-        product, because the children it reads
-        depend on the quadrature it is built for. A disperser the
-        configuration lacks forms no dispersed image and reads nothing; the
-        other optional parts are listed even when empty, because setting one
-        later changes the image. An unset telescope surface is not listed either.
-        Zero points act after node image formation.
+        other part lies under a listed path. A disperser the configuration lacks
+        forms no dispersed image and reads nothing; the other optional parts are
+        listed even when empty, because setting one later changes the image. An
+        unset telescope surface is not listed either. Zero points act after node
+        image formation.
 
         Returns:
             Paths from the observatory, in name-key form, in field order:
@@ -602,7 +516,7 @@ class SelectedInstrument(eqx.Module):
         reads += [
             f"{self.owner_path()}.{name}"
             for name in _read_fields(self.instrument)
-            if name not in ("coronagraph", "zero_points")
+            if name != "zero_points"
         ]
         return tuple(reads)
 
@@ -627,7 +541,6 @@ _UNLISTED_WHEN_ABSENT = ("disperser", "surface")
 
 _CONFIGURATION_ATTRIBUTES = (
     "detector",
-    "coronagraph",
     "disperser",
     "warm_emission",
     "flux_scale",

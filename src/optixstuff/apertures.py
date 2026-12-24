@@ -1,8 +1,7 @@
-"""Aperture geometry for pixel totals and reconstructed source intensities.
+"""The share of each pixel that a circular aperture covers.
 
-Circular.weights_on uses absolute (column, row) pixel coordinates. Its
-fractions apply to pixel totals. For continuous photometry, performance
-curves integrate reconstructed intensities on the same geometric region.
+``Circular.weights_on`` uses absolute (column, row) pixel coordinates, and its
+fractions apply to pixel totals.
 """
 
 import math
@@ -120,28 +119,18 @@ def _disk_coverage(shape, center_xy_px, radius_px):
 
 @dataclass(frozen=True)
 class Circular:
-    """Circle of radius ``radius_lod`` with a named centre convention.
-
-    ``centre="source"`` (default) uses the supplied source position exactly,
-    without a peak search: one aperture fixed in angle per band must have a
-    centre independent of pixelization. ``centre="peak"`` follows the PSF's
-    refined local peak instead.
+    """Circle of radius ``radius_lod`` about a given place.
 
     Attributes:
-        radius_lod: Circle radius in lambda/D units of the Image's frame. Must be
-            finite and positive.
-        centre: Center convention, ``"source"`` (the supplied source position) or
-            ``"peak"`` (the refined local PSF peak).
+        radius_lod: Circle radius in lambda/D units of the frame of the grid. Must
+            be finite and positive.
     """
 
     radius_lod: float
-    centre: str = "source"
 
     def __post_init__(self):
         """Validate the static rule parameter."""
         require_range("radius_lod", self.radius_lod, 0.0, open_low=True)
-        if not isinstance(self.centre, str) or self.centre not in ("source", "peak"):
-            raise ValueError('centre must be "source" or "peak"')
 
     def weights_on(
         self, grid: PixelGrid, center_xy_px: ArrayLike, *, wavelength_nm=None
@@ -159,10 +148,8 @@ class Circular:
 
         Raises:
             ValueError: For nonconformal pixels, missing angular scale, or an
-                invalid center. A peak search requires the image-based weights.
+                invalid center.
         """
-        if self.centre != "source":
-            raise ValueError("peak centering requires an image")
         if grid.unit not in ("lod", "arcsec") or grid.frame is None:
             raise ValueError("a circle needs a lod or arcsec grid with a frame")
         dtype = promoted_dtype(center_xy_px, wavelength_nm)
@@ -187,63 +174,3 @@ class Circular:
             center,
             jnp.asarray(radius, dtype=dtype),
         )
-
-    def weights(self, psf, source_position, *, oversample=10):
-        """Use weights_on for a fixed center or the image for a legacy peak.
-
-        Args:
-            psf: Source image on a diffraction grid.
-            source_position: Source (x, y) in lambda/D.
-            oversample: Sampling factor for the legacy peak search only.
-
-        Returns:
-            Native overlap fractions at the image precision.
-        """
-        from .performance import _aperture_weights
-
-        return _aperture_weights(self, psf, source_position, oversample)
-
-
-#: The photometric core used when a caller names no rule: a 0.7 lambda/D circle.
-DEFAULT_APERTURE_RULE = Circular(0.7)
-
-
-@dataclass(frozen=True)
-class HalfMaximum:
-    """Region about the PSF peak by construction, above ``fraction`` of it.
-
-    Only the connected component of the refined source-local peak is used.
-
-    Attributes:
-        fraction: Level, as a fraction of the refined local peak, above which the
-            region is kept. Strictly between zero and one.
-    """
-
-    fraction: float = 0.5
-
-    def __post_init__(self):
-        """Validate the static rule parameter."""
-        require_range(
-            "fraction", self.fraction, 0.0, 1.0, open_low=True, open_high=True
-        )
-
-    def weights(self, psf, source_position, *, oversample=10):
-        """Fractional native-pixel coverage from the band-limited level set.
-
-        Args:
-            psf: Per-pixel source-flux Image the weights are laid on.
-            source_position: Source position (x, y) in lambda/D units of the Image's
-                frame.
-            oversample: Subpixel sampling factor per axis used to refine the peak and
-                the level set.
-
-        Returns:
-            Fractional native-pixel coverage on the PSF Image's grid, in the dtype
-            of its data and on its device.
-        """
-        from .performance import _aperture_weights
-
-        return _aperture_weights(self, psf, source_position, oversample)
-
-
-ApertureRule = Circular | HalfMaximum

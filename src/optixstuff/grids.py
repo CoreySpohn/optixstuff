@@ -1309,20 +1309,6 @@ def _band_limited_matrix(n_source, positions, width, pad_factor, dtype, integrat
     return (transformed[:, :n_source] / n_padded).astype(evaluate.dtype)
 
 
-def _box_antiderivative(t, xp):
-    """Integral of the nearest (unit box) kernel from -inf to t, piecewise in t."""
-    return xp.where(
-        t < -0.5, t.dtype.type(0), xp.where(t < 0.5, t + 0.5, t.dtype.type(1))
-    )
-
-
-_LOCAL_ANTIDERIVATIVE = {
-    "nearest": _box_antiderivative,
-    "linear": kernels.hat_primitive,
-    "cubic": kernels.keys_primitive,
-}
-
-
 @functools.lru_cache(maxsize=32)
 def _not_a_knot_prefilter(n_source):
     """Map from N samples to the N + 4 cubic B-spline coefficients ``c_-2..c_N+1``.
@@ -1386,26 +1372,6 @@ def _cubic_spline_matrix(n_source, positions, width, dtype, integrate):
     return basis.astype(dtype) @ jnp.asarray(prefilter, dtype=dtype)
 
 
-def _footprint_matrix(n_source, positions, width, reconstruction, dtype):
-    """Integral of each source sample's cardinal function over each target pixel.
-
-    Rows are target pixels [p - w/2, p + w/2] along one axis and columns are
-    source samples, in source pixels. The local kernels sum zero-extended
-    samples and are not clipped, so a covering grid collects the sum of the
-    samples exactly; the cubic spline is restricted to the footprint.
-    """
-    if reconstruction == "cubic_spline":
-        return _cubic_spline_matrix(n_source, positions, width, dtype, True)
-    antiderivative = _LOCAL_ANTIDERIVATIVE[reconstruction]
-    xp = jnp if holds_tracer((positions, width)) else np
-    positions = xp.asarray(positions)
-    samples = np.arange(n_source, dtype=positions.dtype)
-    high = positions[:, None] + width / 2 - samples
-    low = positions[:, None] - width / 2 - samples
-    matrix = antiderivative(high, xp=xp) - antiderivative(low, xp=xp)
-    return matrix.astype(dtype)
-
-
 def _traced_geometry(*grids):
     """Whether comparing grid geometry would inspect a traced value."""
     return any(
@@ -1452,15 +1418,6 @@ def _require_axis_aligned(name, source_grid, target_grid, mapping):
             )
 
 
-def _shift_xy(shift_xy_px, shift_pix):
-    """Translate legacy shift_pix to shift_xy_px."""
-    if shift_pix is None:
-        return shift_xy_px
-    if shift_xy_px is not None:
-        raise ValueError("supply only shift_xy_px or shift_pix")
-    return shift_pix
-
-
 def _check_shift(shift_xy_px, *, name="shift_xy_px"):
     """Keep host displacements in float64 and traced ones in working precision."""
     if shift_xy_px is None:
@@ -1480,20 +1437,6 @@ def _check_shift(shift_xy_px, *, name="shift_xy_px"):
 # of the terms that place it) of a source edge as on the edge, in every
 # precision, so host, traced, float32 and float64 reads make one decision.
 _COVERAGE_ULPS = 16  # tol: algorithm, 16 float32 spacings of the corner terms
-
-
-def require_grid_for_shift(grid, shift_xy_px):
-    """Raise when a shift is requested without the grid it is measured on.
-
-    Args:
-        grid: The requested grid, or None for native samples.
-        shift_xy_px: The requested ``shift_xy_px``, or None.
-
-    Raises:
-        ValueError: If ``shift_xy_px`` is given and ``grid`` is None.
-    """
-    if shift_xy_px is not None and grid is None:
-        raise ValueError("shift_xy_px needs a grid; native samples are not shifted")
 
 
 def _axis_positions(source_grid, target_grid, mapping, shift, data):
@@ -1523,61 +1466,6 @@ def _axis_positions(source_grid, target_grid, mapping, shift, data):
         ) * ratio + source_center
         axes.append((source_grid.shape[1 - axis], positions, abs(ratio)))
     return axes
-
-
-# Density images whose ``on_grid`` read is the footprint integral of the
-# declared reconstruction. A band-limited density is absent because its
-# present read (cell integrals, then the box integral of ``resample``) is
-# already the footprint integral of its reconstruction.
-_FOOTPRINT_READS = frozenset({"nearest", "linear", "cubic", "cubic_spline"})
-
-
-def _reads_footprint(measure, reconstruction):
-    """Whether ``on_grid`` integrates the reconstruction over each pixel.
-
-    The one predicate for the read and its margin: ``on_grid`` routes by it
-    and ``_read_margins`` gives such a read the sampling margin, measured from
-    the pixel corners.
-    """
-    return measure.kind == "density" and reconstruction in _FOOTPRINT_READS
-
-
-def _footprint_integral(image, source_grid, target_grid, shift=None):
-    """Integral of a density's declared reconstruction over each target pixel.
-
-    The density is reconstructed from its point samples and integrated over the
-    footprint of every target pixel, in the area the density is per: a
-    ``grid`` density in the units of ``image.grid`` and an ``sr`` density in
-    steradians, with the source cell area taken as ``Image.integrated`` takes
-    it. ``source_grid`` is ``image.grid`` expressed in the target's unit. The
-    result is a cell integral that keeps the reconstruction name. The read is
-    axis-aligned only: a rotated or sheared map raises NotImplementedError.
-    """
-    area = image._integration_area()
-    mapping = _pixel_map(source_grid, target_grid)
-    _require_axis_aligned(image.reconstruction, source_grid, target_grid, mapping)
-    data = jnp.asarray(image.data, dtype=jnp.result_type(image.data, 1.0))
-    wx, wy = (
-        jnp.asarray(
-            _footprint_matrix(
-                n, positions, width, image.reconstruction, data.real.dtype
-            ),
-            dtype=data.dtype,
-        )
-        for n, positions, width in _axis_positions(
-            source_grid, target_grid, mapping, shift, data
-        )
-    )
-    metadata = (
-        target_grid,
-        image.leading_axes,
-        Measure.integral(),
-        image.quantity,
-        image.reconstruction,
-        None,
-        None,
-    )
-    return Image.tree_unflatten(metadata, ((wy @ data @ wx.T) * area,))
 
 
 _RECONSTRUCTION_MARGIN = {
@@ -1617,10 +1505,7 @@ def _read_margins(source_grid, target_grid, reconstruction, measure, mapping):
     """
     _validate_reconstruction(reconstruction)
     sampling = _RECONSTRUCTION_MARGIN[reconstruction]
-    if (
-        _reads_footprint(measure, reconstruction)
-        or reconstruction not in _DEPOSIT_HALF_SUPPORT
-    ):
+    if reconstruction not in _DEPOSIT_HALF_SUPPORT:
         return sampling, sampling
     deposit = _deposits(source_grid, target_grid, measure, reconstruction)
     traced = holds_tracer((deposit, mapping))
@@ -1665,7 +1550,6 @@ def coverage(
     measure: Measure | None = None,
     valid=None,
     shift_xy_px=None,
-    shift_pix=None,
 ):
     """Boolean (ny, nx) of target pixels wholly inside the source footprint.
 
@@ -1687,16 +1571,9 @@ def coverage(
     cells and kernel half-support k in pixels (1/2 nearest, 1 linear, 2
     cubic). The cubic spline and band-limited reconstructions have no finite
     reach. Their two-cell margin marks the support boundary. They never
-    deposit, so their margin is the sampling margin for every measure.
-    ``on_grid`` reads every density by the
-    footprint integral of its reconstruction, over the whole pixel (a
-    band-limited one through the box integral of ``resample``), so pass the
-    native density measure for that read: its margin is the sampling margin
-    measured from the pixel corners, which is what ``coverage`` tests. The
-    integral measure of the ``on_grid`` output gives the deposit rule for
-    nearest, linear and cubic, which is never too small and may be a ring too
-    wide. An intensive map is sampled at the pixel centers, and its margin is
-    the sampling margin.
+    deposit, so their margin is the sampling margin for every measure. A
+    density and an intensive map are sampled at the pixel centers, and their
+    margin is the sampling margin.
 
     ``valid`` narrows the footprint to the source cells that hold data, for a
     product whose array is wider than its data (zero-filled where ``valid`` is
@@ -1725,7 +1602,6 @@ def coverage(
             target pixel corners are displaced by it, so the footprint tested is
             the one the shifted read samples. None is the unshifted footprint;
             a traced shift gives a traced array.
-        shift_pix: Legacy spelling of shift_xy_px.
 
     Returns:
         Boolean array of shape ``target_grid.shape``, True where a target pixel is
@@ -1754,7 +1630,7 @@ def coverage(
             )
         if tuple(np.shape(valid)) != tuple(source_grid.shape):
             raise ValueError("valid must have the source grid's shape")
-    shift = _check_shift(_shift_xy(shift_xy_px, shift_pix))
+    shift = _check_shift(shift_xy_px)
     mapping = _pixel_map(source_grid, target_grid)
     if reconstruction is None:
         margin_x = margin_y = margin
@@ -1829,7 +1705,6 @@ def resample(
     reconstruction: str | None = None,
     pad_factor: float = 2,
     shift_xy_px=None,
-    shift_pix=None,
 ) -> Image:
     """Resample in one affine interpolation, respecting centers and full bases.
 
@@ -1946,7 +1821,6 @@ def resample(
             displacement in arcsec or lambda/D with ``PixelGrid.shift_to_pixels``.
             The linear and nearest reads are piecewise linear in the shift, so
             their gradient has a kink at every whole-pixel shift.
-        shift_pix: Legacy spelling of shift_xy_px.
 
     Returns:
         The Image on ``target_grid``.
@@ -1956,7 +1830,7 @@ def resample(
         target_grid,
         reconstruction,
         pad_factor,
-        _check_shift(_shift_xy(shift_xy_px, shift_pix)),
+        _check_shift(shift_xy_px),
     )
 
 

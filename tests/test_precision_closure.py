@@ -1,6 +1,5 @@
 """Mixed precision checks for the optics and detector forwards."""
 
-import re
 from dataclasses import replace
 from functools import partial
 
@@ -9,55 +8,25 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from conftest import make_instrument, make_small_response, synthetic_coronagraph
+from conftest import make_instrument, make_small_response
 from hwoutils.epoch import Epoch
 from hwoutils.leaves import canonical
-from hwoutils.numerics import roundoff
 from hwoutils.random import poisson
 from hwoutils.testing import assert_precision_closed, precision_pair, ulps
 from test_disperser import _lenslet
 
 import optixstuff as ox
-from optixstuff.apertures import Circular, HalfMaximum
-from optixstuff.coronagraph import on_grid
+from optixstuff.apertures import Circular
 from optixstuff.grids import (
-    Frame,
     SkyOrientation,
     coverage,
     footprint_overlap,
     integrate_footprints,
     resample,
 )
-from optixstuff.performance import (
-    SampledProfile,
-    _aperture_weights_on,
-    _host_source_pixel,
-    _native_coverage,
-    _rule_samples,
-    _stellar_planes,
-    _stellar_samples,
-)
 from optixstuff.radial import radial_profile
 from optixstuff.rates import floor_rate, rate_below_floor
 from optixstuff.spectral import Knots, Transmission, trapezoid_weights
-
-
-class _UpstreamPrecisionFailure(Exception):
-    """Only a reproduced dependency failure qualifies for strict xfail."""
-
-
-@pytest.mark.parametrize("same_grid", [True, False])
-def test_stellar_samples_precision_closed(same_grid):
-    """Fails if stellar interpolation widens a float32 image with x64 enabled."""
-    frame = Frame(500, 6, "circumscribed")
-    stellar = ox.PixelGrid.focal(6, 0.25, frame)
-    planet = stellar if same_grid else ox.PixelGrid.focal(6, 0.2, frame)
-
-    def samples(data):
-        plane = _stellar_planes(data, stellar, planet, 2)
-        return _stellar_samples(plane, stellar, planet, 1, 2, (4, 4), 2)
-
-    assert_precision_closed(samples, jnp.ones(stellar.shape, dtype=jnp.float32))
 
 
 def _deterministic_poisson(key, lam, shape=None):
@@ -144,32 +113,6 @@ def _grid_case(entry):
             (image, wave),
             bounds[entry.removeprefix("resample_")],
         )
-    if entry.startswith("on_grid_") and entry != "on_grid_cells":
-        method = entry.removeprefix("on_grid_")
-        footprint_bounds = {
-            "nearest": 72,
-            "linear": 84,
-            "cubic": 104,
-            "cubic_spline": 126,
-            "band_limited": bounds["band_limited_integral"],
-        }
-        return (
-            lambda im, w: (
-                on_grid(
-                    ox.Image(
-                        im.data,
-                        im.grid.to_arcsec(w),
-                        (),
-                        im.measure,
-                        im.quantity,
-                        method,
-                    ),
-                    target.to_arcsec(500.0),
-                ).data
-            ),
-            (image, wave),
-            footprint_bounds[method],
-        )
     if entry.startswith("radial_"):
         return (
             partial(radial_profile, nbins=2, stat=entry.removeprefix("radial_")),
@@ -220,59 +163,17 @@ def _grid_case(entry):
             (ox.Image(data, source.to_arcsec(500.0), (), image.measure, "flux"),),
             4,
         ),
+        "circle": (
+            lambda center: Circular(0.7).weights_on(target, center).weights,
+            (x,),
+            64,
+        ),
         "footprints": (
             lambda im, overlap: integrate_footprints(im, overlap).data,
             (image, footprint_overlap(source, target)),
             32,
         ),
-        "on_grid_cells": (
-            lambda im: on_grid(im, target).data,
-            (ox.Image(data, source, (), ox.Measure.integral(), "flux", "nearest"),),
-            32,
-        ),
     }[entry]
-
-
-def _aperture_case(entry):
-    """Aperture weights on the displaced Gaussian, or two disconnected cores."""
-    step = 0.1 if entry.endswith("_fine") else 0.2
-    frame = Frame(500, 6, "circumscribed")
-    grid = ox.PixelGrid.focal(int(12 / step), step, frame)
-    x, y = grid.coordinates()
-
-    def core(offset):
-        return (
-            0.31
-            * np.exp(-((x - offset - 0.08) ** 2 + (y + 0.06) ** 2) / (2 * 0.6**2))
-            / (2 * np.pi * 0.6**2)
-            * step**2
-        )
-
-    two_cores = entry.startswith("half_maximum_two_cores")
-    data = core(1.0) + 1.1 * core(3.0) if two_cores else core(0.375)
-    # Tails below 1e-30 of the unit flux would underflow when narrowed.
-    data = jnp.asarray(np.where(data > 1e-30, data, 0.0))
-    rule = {
-        "circular_source": Circular(0.7),
-        "circular_source_fine": Circular(0.7),
-        "circular_peak": Circular(0.7, centre="peak"),
-        "circular_peak_fine": Circular(0.7, centre="peak"),
-        "half_maximum": HalfMaximum(),
-        "half_maximum_fine": HalfMaximum(),
-        "half_maximum_two_cores": HalfMaximum(),
-    }[entry]
-    position = (1.0, 0.0) if two_cores else (0.375, 0.0)
-    return (
-        partial(
-            _aperture_weights_on,
-            rule,
-            grid=grid,
-            nominal=_host_source_pixel(grid, position),
-            oversample=10,
-        ),
-        (data,),
-        512,
-    )
 
 
 def _detector_case(entry):
@@ -388,104 +289,14 @@ def _detector_case(entry):
     }[entry]
 
 
-def _coronagraph_case(entry):
-    model = synthetic_coronagraph(n=8)
-    wavelength = jnp.array(500.0)
-    position = jnp.array([0.125, 0.25])
-    diameter = jnp.array(0.125)
-    target = ox.PixelGrid.focal(4, 0.5, model.frame)
-    if entry == "source_psfs":
-
-        def forward(coro, w, x):
-            result = coro.source_psfs(w, x, x, grid=target)
-            return result.image.data, result.valid
-
-        return forward, (model, wavelength, position), 80
-    if entry == "stellar_map":
-        return (
-            lambda c, w, d: c.stellar_map(w, d, grid=target).data,
-            (model, wavelength, diameter),
-            64,
-        )
-    if entry == "on_axis_psf":
-        return lambda c, w: c.on_axis_psf(w, target).data, (model, wavelength), 64
-    if entry == "off_axis_psf":
-        return (
-            lambda c, w, x: c.off_axis_psf(w, x, target).data,
-            (model, wavelength, position[0]),
-            80,
-        )
-    if entry == "uniform_sky_map":
-        return (
-            lambda c, w: c.uniform_sky_map(w, grid=target).data,
-            (model, wavelength),
-            24,
-        )
-    curves = model.curves()
-    separation = jnp.array([0.5, 1.375])
-    if entry == "performance_diameter":
-        curves = replace(
-            curves,
-            stellar_diameters_lod=[0.1, 0.2, 0.3],
-            **{
-                name: curve * np.array([[1.0], [1.25], [1.5]])
-                for name in (
-                    "leakage_fraction",
-                    "leakage_density_lod2",
-                    "raw_contrast",
-                    "leakage_fraction_variance",
-                    "leakage_density_variance_lod2",
-                )
-                if (curve := getattr(curves, name)) is not None
-            },
-        )
-        return (
-            lambda c, q, d: c.evaluate("leakage_fraction", q, d),
-            (curves, separation, diameter),
-            48,
-        )
-    # A record is an argument, so the float32 run reads the narrowed record: a
-    # read takes the precision of its record.
-    return {
-        "sampled_profile": (
-            lambda p, q: p.evaluate(q),
-            (model.uniform_sky_profile, separation),
-            16,
-        ),
-        "sampled_profile_dynamic": (
-            lambda y, q: SampledProfile(
-                [0.0, 1.0, 2.0],
-                y,
-                quantity="flux",
-                frame=model.frame,
-                interpolation="log",
-            ).evaluate(q),
-            (jnp.array([0.5, 0.75, 1.0]), separation),
-            48,
-        ),
-        "sampled_support": (model.uniform_sky_profile.supported, (separation,), 0),
-        "performance": (
-            lambda c, q: c.evaluate("throughput", q),
-            (curves, separation),
-            16,
-        ),
-        "performance_leakage": (
-            lambda c, q: c.evaluate("leakage_fraction", q),
-            (curves, separation),
-            32,
-        ),
-        "performance_support": (curves.supported, (separation,), 0),
-    }[entry]
-
-
 def _optics_case(entry):
     wavelength = jnp.array([600.0, 700.0])
     table = Transmission([550.0, 800.0], [0.5, 1.0])
     element = ox.TransmissiveElement(table)
     lenslet = _lenslet(dispersion_coeffs=jnp.array([2.0, 100.0, 0.0]))
-    model = make_instrument(synthetic_coronagraph(n=8)).select("imager")
+    model = make_instrument().select("imager")
     warm = ox.WarmEmission(jnp.array(290.0), jnp.array(0.125))
-    warm_model = make_instrument(model.coronagraph, warm_emission=warm).select("imager")
+    warm_model = make_instrument(warm_emission=warm).select("imager")
     telescope = ox.Telescope(
         model.pupil, attenuating_elements=(ox.ConstantThroughput(0.75), element)
     )
@@ -595,7 +406,7 @@ def _optics_case(entry):
                 "image_integral",
                 "image_density",
                 "footprints",
-                "on_grid_cells",
+                "circle",
                 "radial_mean",
                 "radial_max",
                 "radial_median",
@@ -606,11 +417,6 @@ def _optics_case(entry):
                 "resample_band_limited",
                 "resample_band_limited_integral",
                 "resample_linear_integral",
-                "on_grid_nearest",
-                "on_grid_linear",
-                "on_grid_cubic",
-                "on_grid_cubic_spline",
-                "on_grid_band_limited",
             )
         ),
         *(
@@ -638,43 +444,6 @@ def _optics_case(entry):
                 "exposure_time",
                 "draw",
                 "ideal_draw",
-            )
-        ),
-        *(
-            ("coronagraph", name)
-            for name in (
-                "source_psfs",
-                "stellar_map",
-                "uniform_sky_map",
-                "on_axis_psf",
-                "off_axis_psf",
-                "sampled_profile",
-                "sampled_support",
-                "performance",
-                "performance_leakage",
-                "performance_diameter",
-                "performance_support",
-            )
-        ),
-        pytest.param(
-            "coronagraph",
-            "sampled_profile_dynamic",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=_UpstreamPrecisionFailure,
-                reason="Interpax PCHIP endpoint branches differ in precision.",
-            ),
-        ),
-        *(
-            ("aperture", name)
-            for name in (
-                "circular_source",
-                "circular_source_fine",
-                "circular_peak",
-                "circular_peak_fine",
-                "half_maximum",
-                "half_maximum_fine",
-                "half_maximum_two_cores",
             )
         ),
         *(
@@ -730,24 +499,8 @@ def test_forward_precision_closed(group, entry, monkeypatch):
     integral adds up to eight for sinc and clipping. A factor of two covers
     phase and cancellation at the peak of the positive ramp.
 
-    The on_grid density cases integrate over a footprint. Apart from the
-    band-limited box, allow 12 for the map, four for endpoints and subtraction,
-    18 for two five-term contractions, and two for area scaling. Beyond the
-    nearest box clamp, the hat adds six arithmetic roundings for its endpoint
-    polynomials, Keys adds 16, and the spline adds 27 for its quartic and
-    nine-term prefilter. Double those counts for width differences at both
-    ends of a 25/32-pixel footprint and signed weights on the positive ramp.
-    The grid comparisons compile for both input widths.
-
-    Coronagraph reads allow 64 to 80 for two DFT sums and analytic PSF
-    evaluation, and 24 for the intensive sky lookup. Profile reads allow
-    16 for a cubic, 32 with log-space interpolation, and 48 with the diameter
-    spline. Lenslet reads allow up to 16 for log, Horner and differencing.
-    Aperture weights allow 512: the largest float32 difference from float64
-    measured on these fixtures is 283 epsilons at the weights' peak of one
-    (the refined peak moves by the float32 rounding of the image, and subpixel
-    coordinates near 150 carry about 2e-5 of absolute roundoff), and the
-    support is identical.
+    Lenslet reads allow up to 16 for log, Horner and differencing. The weights of a
+    circle allow 64 for the four differences of the area primitive.
     Planck allows 32 for exponent sensitivity with x near six. A focal field
     allows 12 for its complex two-mode dot, one scale and one sum.
     """
@@ -758,8 +511,6 @@ def test_forward_precision_closed(group, entry, monkeypatch):
             "reduction": _reduction_case,
             "grid": _grid_case,
             "detector": _detector_case,
-            "coronagraph": _coronagraph_case,
-            "aperture": _aperture_case,
             "optics": _optics_case,
         }[group]
         fn, args, n_ops = build(entry)
@@ -775,27 +526,7 @@ def test_forward_precision_closed(group, entry, monkeypatch):
         assert np.all(np.asarray(expected) > 0)
         np.testing.assert_array_equal(compare(detector, key, rates, plan), expected)
         monkeypatch.setattr("optixstuff.detector.poisson", _deterministic_poisson)
-    try:
-        assert_precision_closed(fn, *canonical(args, precision="float32"))
-    except TypeError as error:
-        if (
-            entry == "sampled_profile_dynamic"
-            and re.search(
-                r"true_fun is slope_zero at .*/interpax/_fd_derivs\.py:\d+\n",
-                str(error),
-            )
-            and re.search(
-                r"false_fun is slope_nonzero at .*/interpax/_fd_derivs\.py:\d+\n",
-                str(error),
-            )
-            and str(error).count(
-                "type float32[1,1] but the corresponding output of false_fun "
-                "has type float64[1,1]"
-            )
-            == 2
-        ):
-            raise _UpstreamPrecisionFailure(str(error)) from error
-        raise
+    assert_precision_closed(fn, *canonical(args, precision="float32"))
     if not draw:
         precision_pair(compare, args, bound=bound)
 
@@ -858,7 +589,7 @@ def test_resample_differences_static_centers_before_narrowing(compile_forward):
 
 
 @pytest.mark.parametrize("compile_forward", [False, True], ids=["eager", "jit"])
-@pytest.mark.parametrize("entry", ["transmission", "qe", "profile", "mean"])
+@pytest.mark.parametrize("entry", ["transmission", "qe", "mean"])
 def test_close_host_knots(compile_forward, entry):
     """Read edges and short intervals against interpolation in host coordinates."""
     knots = np.asarray([500.000014, 500.000138])
@@ -870,30 +601,6 @@ def test_close_host_knots(compile_forward, entry):
         model = ox.Detector(
             shape=(1, 1), pixel_scale_arcsec=0.1, qe_curve=(knots, [0.5, 1])
         )
-    elif entry == "profile":
-        # A read takes the precision of its record: narrow it to float32.
-        model = canonical(
-            SampledProfile(
-                [1, 1 + 2**-26, 1 + 2**-25],
-                [0.25, 1, 0.5],
-                quantity="flux",
-                frame=Frame(500, 6, "circumscribed"),
-                interpolation="linear",
-            ),
-            precision="float32",
-        )
-        # The next float32 query above the last knot is six tail intervals away.
-        args = (jnp.asarray([1, 1 + 2**-23], np.float32),)
-
-        def evaluate(radius):
-            return model.evaluate(radius)
-
-        run = jax.jit(evaluate) if compile_forward else evaluate
-        actual = run(*args)
-        assert actual.dtype == np.float32
-        np.testing.assert_array_equal(actual, [0.25, -2.5])
-        assert_precision_closed(evaluate, *args)
-        return
     else:
         knots = np.array([499, 500.000014, 500.000138, 500.000262, 900, 901, 902])
         response = np.array([0, 0, 1, 0, 0, 0.000124, 0])
@@ -957,7 +664,7 @@ def test_detector_preserves_integer_counts_until_floating_use(
 @pytest.mark.parametrize("compile_forward", [False, True], ids=["eager", "jit"])
 def test_float64_wavelength_list(compile_forward):
     """A binary64 wavelength list returns two binary64 zeros."""
-    model = make_instrument(synthetic_coronagraph(n=4)).select("imager")
+    model = make_instrument().select("imager")
     fn = ox.SelectedInstrument.thermal_photon_rate_per_sr
     run = eqx.filter_jit(fn) if compile_forward else fn
     assert run(model, [np.float64(500), np.float64(501)]).dtype == np.float64
@@ -994,72 +701,3 @@ def test_rate_array_like_components_set_precision(compile_forward, sequence):
 
     run = jax.jit(forward) if compile_forward else forward
     np.testing.assert_array_equal(run(jnp.zeros(1, np.float32)), [2e-50])
-
-
-APERTURE_RULES = {
-    "circular_source": Circular(0.7),
-    "circular_peak": Circular(0.7, centre="peak"),
-    "half_maximum": HalfMaximum(),
-}
-
-
-def _gaussian_image(dtype, step=0.2):
-    grid = ox.PixelGrid.focal(int(12 / step), step, Frame(500, 6, "circumscribed"))
-    x, y = grid.coordinates()
-    data = (
-        0.31
-        * np.exp(-((x - 0.455) ** 2 + (y + 0.06) ** 2) / (2 * 0.6**2))
-        / (2 * np.pi * 0.6**2)
-        * step**2
-    )
-    return ox.Image(
-        jnp.asarray(data, dtype=dtype),
-        grid,
-        (),
-        ox.Measure.integral(),
-        "stellar_flux_fraction",
-    )
-
-
-@pytest.mark.parametrize("rule", APERTURE_RULES.values(), ids=APERTURE_RULES)
-@pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_aperture_weights_follow_image_dtype(rule, dtype):
-    """Fails if the weights are computed at a precision other than the image's.
-
-    The float32 image gives float32 weights with x64 enabled, and the support is
-    the one the float64 image gives.
-    """
-    weights = rule.weights(_gaussian_image(dtype), (0.375, 0.0))
-    assert weights.dtype == dtype
-    reference = rule.weights(_gaussian_image(np.float64), (0.375, 0.0))
-    np.testing.assert_array_equal(np.asarray(weights) > 0, np.asarray(reference) > 0)
-
-
-@pytest.mark.parametrize("rule", APERTURE_RULES.values(), ids=APERTURE_RULES)
-@pytest.mark.parametrize("step", [0.2, 0.1])
-def test_aperture_weights_float64_match_the_measurement_path(rule, step):
-    """Fails if the native weights differ from the float64 measurement weights.
-
-    The measurement path aggregates subpixel coverage in float64 for ring
-    leakage. The native weights of a float64 image agree to 512
-    float64 epsilons (measured at most 144) per pixel and in total.
-    """
-    image = _gaussian_image(np.float64, step)
-    native = np.asarray(rule.weights(image, (0.375, 0.0)))
-    _, weights, sy, sx, factor = _rule_samples(rule, image, (0.375, 0.0), 10)
-    measured = np.asarray(
-        _native_coverage(weights, factor, image.grid.shape, sy, sx, weights.dtype)
-    )
-    bound = roundoff(1.0, n_ops=512, dtype=np.float64)
-    np.testing.assert_allclose(native, measured, atol=bound, rtol=0)
-    np.testing.assert_allclose(
-        native.sum(), measured.sum(), atol=roundoff(measured.sum(), n_ops=512), rtol=0
-    )
-
-
-@pytest.mark.parametrize("rule", APERTURE_RULES.values(), ids=APERTURE_RULES)
-def test_leakage_quadrature_stays_float64(rule):
-    """Fails if the shared quadrature of the leakage sums narrows with the image."""
-    image = _gaussian_image(np.float32)
-    fine, weights, *_ = _rule_samples(rule, image, (0.375, 0.0), 10)
-    assert fine.dtype == weights.dtype == np.float64

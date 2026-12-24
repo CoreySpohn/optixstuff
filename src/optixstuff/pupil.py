@@ -26,8 +26,6 @@ class AbstractPupil(eqx.Module):
 
     The pupil also names the calibrated prescription it stands for, when it
     declares one: ``pupil_id`` is a short identifier or ``None`` for unknown.
-    Two known and different identifiers refuse to pair a coronagraph product
-    with this pupil.
 
     Attributes:
         collecting_area_m2: Collecting area in square meters, a leaf.
@@ -513,33 +511,4 @@ class SegmentedPupil(AbstractPupil):
             f"D_insc={self.inscribed_diameter_m:.3g} m, "
             f"{self.n_segments} hexagon segs, {self.n_rings} rings, "
             f"area={self.collecting_area_m2:.3g} m^2)"
-        )
-
-
-_FRAME_DIAMETER_RTOL = 1e-6  # tol: algorithm, 1 ppm relative diameter mismatch
-
-
-def check_pupil_matches_frame(pupil, frame, *, source="coronagraph"):
-    """Raise when a lambda/D frame was measured for another pupil diameter.
-
-    The frame carries the diameter its angular scale was computed for, in the
-    convention it names; a pupil of another diameter would take the angular
-    scale from one telescope and the collecting area from another.
-
-    Args:
-        pupil: The pupil whose diameter is checked.
-        frame: The ``Frame`` of the coronagraph tables or curves.
-        source: What carries the frame, for the error message.
-
-    Raises:
-        ValueError: If the pupil diameter differs from ``frame.diameter_m``.
-    """
-    supplied = float(pupil.diameter(frame.diameter_convention))
-    if not math.isclose(
-        supplied, frame.diameter_m, rel_tol=_FRAME_DIAMETER_RTOL, abs_tol=0.0
-    ):
-        raise ValueError(
-            f"pupil {frame.diameter_convention} diameter {supplied} m "
-            f"differs from the {source}'s lambda/D frame ({frame.diameter_m} m); "
-            f"build the pupil with the {source}'s diameters"
         )

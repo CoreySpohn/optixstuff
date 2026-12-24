@@ -1,10 +1,9 @@
 """Shared formatting helper for hierarchical ``__repr__`` methods.
 
-Each leaf class in optixstuff (pupil, detector, throughput elements,
-coronagraphs) defines its own one-line ``__repr__``; the
-:class:`Instrument` aggregator uses :func:`indent` to nest the
-children one level deeper. Pupil summaries label both diameter conventions;
-coronagraph summaries distinguish data extent from a design working angle.
+Each leaf class in optixstuff (pupil, detector, throughput elements) defines its
+own one-line ``__repr__``; the :class:`Instrument` aggregator uses :func:`indent`
+to nest the children one level deeper. Pupil summaries label both diameter
+conventions.
 """
 
 from __future__ import annotations

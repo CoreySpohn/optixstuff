@@ -11,8 +11,8 @@ from optixstuff.grids import PixelGrid
 class AbstractSurface(eqx.Module):
     """Marker base for a wavefront surface held by a ``Telescope``.
 
-    It requires no members: a coronagraph that consumes the surface (one with
-    ``consumes_telescope_surface`` True) defines what it needs from it.
+    It requires no members: the optics that read the surface define what they
+    need from it.
     """
 
 
