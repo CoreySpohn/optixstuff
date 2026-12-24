@@ -46,6 +46,7 @@ from optixstuff.grids import Measure, PixelGrid, can_reconstruct, coverage, resa
 from optixstuff.history import WavefrontHistory
 from optixstuff.light import BandRule, Image, Lattice, Pose, Wavefront
 from optixstuff.optics import AbstractOptics, Support
+from optixstuff.placement import Placement
 from optixstuff.spectral import Band, within_band
 
 __all__ = ["DeliveredStar", "StarComparison", "star_from_series", "star_of"]
@@ -355,6 +356,10 @@ class DeliveredStar(AbstractOptics):
     def far_transmission(self, x_arcsec: ArrayLike, y_arcsec: ArrayLike) -> Array:
         """Return how much light from far out the masks of ``rest`` let through."""
         return self.rest.far_transmission(x_arcsec, y_arcsec)
+
+    def passed_share(self, stop: Placement) -> Array:
+        """Return the share of the light that passes the stops of ``rest``, mask out."""
+        return self.rest.passed_share(stop)
 
     def coarse(self, rule: BandRule, n: int) -> BandRule:
         """Return a rule with fewer nodes, all of which ``rest`` can apply."""

@@ -42,6 +42,7 @@ from optixstuff.light import (
     Wavefront,
     _as_float64,
 )
+from optixstuff.placement import Placement
 
 __all__ = ["AbstractOptics", "Support"]
 
@@ -136,7 +137,11 @@ class AbstractOptics(eqx.Module):
             offset_arcsec: Position (x, y) of the source, shape (2,).
             diameter_arcsec: Diameter of a star, a uniform disk, or None for a point.
                 Zero is a star too: an optic with separate data for stars and for
-                points tells them by None alone.
+                points tells them by None alone. It is always the diameter of the star
+                in the scene, however small. An optic that draws a disk point by point
+                may draw a small one as a single point. It says up to which diameter, as
+                a fixed number, so that the cost is known before anything is compiled.
+                It refuses a larger star, and a derivative in the diameter.
             nodes_nm: Wavelengths in nm, shape (Q,). They may be traced.
             grid: Points on which to sample the image, in arcsec.
             wavefront: What the exposure adds to the wavefront of the optic, or None.
@@ -294,6 +299,28 @@ class AbstractOptics(eqx.Module):
         raise NotImplementedError(
             f"{type(self).__name__} cannot take its mask out, which the light of "
             "errors that nobody names is counted from"
+        )
+
+    def passed_share(self, stop: Placement) -> Array:
+        """Return the share of the light on the pupil that passes the stops, mask out.
+
+        A count rate that was measured on a standard star holds this share: the star
+        stood beside the mask, and its light went through the pupil stop. Its light came
+        from the same mirror as that of every other star, so the share is that of the
+        mirror as it is now, with whatever a fit has done to it. The stop is moved from
+        one visit to the next, so its place at the measurement has to be given.
+
+        An optic may leave this out, and then refuses.
+
+        Args:
+            stop: Where the stop stood.
+
+        Returns:
+            The share, at the middle of the band.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot say what its stop passes. Give the share of "
+            "the light at the calibration as a number"
         )
 
     @abstractmethod
