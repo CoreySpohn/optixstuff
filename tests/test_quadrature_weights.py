@@ -460,7 +460,6 @@ def test_digest_is_the_full_identity_of_the_rule(monkeypatch):
     digests = {base.digest, *(rule.digest for rule in edited.values())}
     assert len(digests) == 4 and all(len(d) == 64 for d in digests)
     assert {rule.layout_digest for rule in edited.values()} == {base.layout_digest}
-    assert len(base.key) == 16 and base.key == base.digest[:16]
     expected = hashlib.sha256(repr((((480.0, 520.0),), pieces)).encode())
     assert len(base.layout_digest) == 64
     assert Digest(base.layout_digest) and base.layout_digest == expected.hexdigest()
@@ -479,7 +478,7 @@ def test_digest_is_the_full_identity_of_the_rule(monkeypatch):
             )
         ),
     )
-    assert rule.key == moved.key and rule.digest != moved.digest
+    assert rule.digest[:16] == moved.digest[:16] and rule.digest != moved.digest
     with pytest.raises(ValueError, match="share a layout"):
         Resolution.build((rule, moved))
 

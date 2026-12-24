@@ -187,9 +187,8 @@ by the integral.
 For registered grids, `source.relation_to(target)` locates the first target
 center on the source array. In this example its index is (1.5, 1.5), so
 `start_xy` is (1, 1) and `phase_xy` is (0.5, 0.5). Each target pixel advances
-four source samples. Use `source.is_refinement_of(target, margin=0)` to
-check the whole footprint and `same_registration` to compare grids at the
-same sampling. A positive `shift_xy_px=(dx, dy)` in `footprint_overlap`
+four source samples. Use `same_registration` to compare grids at the same
+sampling. A positive `shift_xy_px=(dx, dy)` in `footprint_overlap`
 moves content toward larger columns and rows on the nominal target.
 
 `can_reconstruct((fx, fy))` admits a frequency box up to 0.5 cycles per
@@ -419,7 +418,7 @@ the optical axis at `(center_x, center_y)`.
 
 ### The identity of a rule
 
-`Quadrature.digest` is the 64-hex SHA-256 identity of the bands, nodes, weights and piece layout, and every exact comparison uses it. A hand-built rule and a built rule with equal numbers differ, and so do two layouts with equal numbers. `Quadrature.key` is its first 16 characters, for messages only. `layout_digest` stays a static layout index that can be read under trace, so equal layouts with different digests are the normal state after a node edit.
+`Quadrature.digest` is the 64-hex SHA-256 identity of the bands, nodes, weights and piece layout, and every exact comparison uses it. A hand-built rule and a built rule with equal numbers differ, and so do two layouts with equal numbers. `layout_digest` stays a static layout index that can be read under trace, so equal layouts with different digests are the normal state after a node edit.
 
 ### Measures and conservative integration
 

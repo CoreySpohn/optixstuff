@@ -469,26 +469,6 @@ class PixelGrid:
             )
         )
 
-    def is_refinement_of(self, coarse: "PixelGrid", *, margin: int) -> bool:
-        """Check a symmetric, cell-preserving refinement on the host.
-
-        Args:
-            coarse: Grid before padding and subdivision.
-            margin: Nonnegative padding on each side in coarse pixels.
-
-        Returns:
-            Whether one integer factor reproduces both axes and their centers.
-        """
-        margin = index(margin)
-        if margin < 0:
-            raise ValueError("margin must be nonnegative")
-        factor, rest = divmod(self.shape[0], coarse.shape[0] + 2 * margin)
-        return (
-            rest == 0
-            and factor >= 1
-            and self.same_registration(coarse.refined(factor, margin))
-        )
-
     def relation_to(self, coarse: "PixelGrid") -> GridRelation:
         """Locate the coarse centers in this fine grid on the host.
 
@@ -1278,16 +1258,16 @@ def _require_axis_aligned(name, source_grid, target_grid, mapping):
             )
 
 
-def _check_shift(shift_xy_px, *, name="shift_xy_px"):
+def _check_shift(shift_xy_px):
     """Keep host displacements in float64 and traced ones in working precision."""
     if shift_xy_px is None:
         return None
     traced = holds_tracer(shift_xy_px)
     shift = jnp.asarray(shift_xy_px) if traced else np.asarray(shift_xy_px)
     if shift.shape != (2,):
-        raise ValueError(f"{name} must have shape (2,)")
+        raise ValueError("shift_xy_px must have shape (2,)")
     if shift.dtype.kind not in "iuf" or (not traced and not np.all(np.isfinite(shift))):
-        raise ValueError(f"{name} must be a pair of finite real numbers")
+        raise ValueError("shift_xy_px must be a pair of finite real numbers")
     if traced:
         return shift.astype(jnp.result_type(shift, 1.0))
     return np.asarray(shift, dtype=np.float64)
@@ -2009,7 +1989,6 @@ def footprint_overlap(
     *,
     dtype=None,
     shift_xy_px=None,
-    center_shift=None,
 ) -> CellOverlap:
     """Compute pixel overlaps for grids in a common frame.
 
@@ -2040,7 +2019,6 @@ def footprint_overlap(
         dtype: Dtype for the stored weights. Defaults to construction precision.
         shift_xy_px: Optional (dx, dy) displacement in target pixels, concrete
             or traced. Positive x moves content toward larger columns.
-        center_shift: Legacy (dy, dx) spelling of shift_xy_px=(dx, dy).
 
     Returns:
         The reusable overlap operator.
@@ -2052,12 +2030,7 @@ def footprint_overlap(
     dtype = float_dtype() if dtype is None else dtype
     nominal = cells
     traced_shift = None
-    if center_shift is not None and shift_xy_px is not None:
-        raise ValueError("supply only shift_xy_px or center_shift")
-    if center_shift is not None:
-        shift = _check_shift(center_shift, name="center_shift")[::-1]
-    else:
-        shift = _check_shift(shift_xy_px)
+    shift = _check_shift(shift_xy_px)
     if shift is not None:
         if is_traced(shift):
             traced_shift = shift

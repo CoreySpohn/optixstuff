@@ -217,13 +217,10 @@ def test_collected_flux_is_conserved(precision):
     image = Image(jnp.asarray(data), fine, (), Measure.integral(), "photon")
     still = integrate_footprints(image, footprint_overlap(fine, grid))
     np.testing.assert_array_equal(still.data, [[0, 0, 0], [7, 0, 0]])
-    for overlap in (
-        footprint_overlap(fine, grid, shift_xy_px=(2, -1)),
-        footprint_overlap(fine, grid, center_shift=(-1, 2)),
-    ):
-        moved = integrate_footprints(image, overlap)
-        assert moved.grid == grid
-        np.testing.assert_array_equal(moved.data, [[0, 0, 7], [0, 0, 0]])
+    overlap = footprint_overlap(fine, grid, shift_xy_px=(2, -1))
+    moved = integrate_footprints(image, overlap)
+    assert moved.grid == grid
+    np.testing.assert_array_equal(moved.data, [[0, 0, 7], [0, 0, 0]])
     # Test-only old shifted cell integral, evaluated along each fine axis.
     weights = []
     for size, shift in ((4, -0.25), (6, 0.5)):
@@ -237,8 +234,6 @@ def test_collected_flux_is_conserved(precision):
     np.testing.assert_array_equal(
         integrate_footprints(image, shifted).data, wy @ data @ wx.T
     )
-    with pytest.raises(ValueError, match="only"):
-        footprint_overlap(fine, grid, center_shift=(0, 0), shift_xy_px=(0, 0))
 
 
 @vv.case("detector-readout", "code-verification")

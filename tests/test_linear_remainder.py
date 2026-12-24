@@ -11,16 +11,11 @@ import pytest
 from conftest import record_from_basis
 from hwoutils.numerics import roundoff
 from hwoutils.precision import complex_of
+from hwoutils.status import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 from hwoutils.testing import ulps
 from scipy.stats import beta
 
-from optixstuff import (
-    NO_LINEAR_BOUND,
-    NONFINITE,
-    OUT_OF_LINEAR_RANGE,
-    LinearRemainder,
-    l2_norm,
-)
+from optixstuff import LinearRemainder, l2_norm
 from optixstuff.linear_remainder import peak_row_norm
 
 

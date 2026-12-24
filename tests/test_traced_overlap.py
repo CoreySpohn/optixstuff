@@ -43,9 +43,11 @@ def test_traced_weights_match_host(source, target, shift, precision):
         shift: Target-center displacement in (dy, dx) order.
         precision: Floating-point dtype.
     """
-    traced = jax.jit(lambda s: footprint_overlap(source, target, center_shift=s).axes)
+    traced = jax.jit(
+        lambda s: footprint_overlap(source, target, shift_xy_px=s[::-1]).axes
+    )
     actual = traced(jnp.asarray(shift, dtype=precision))
-    expected = footprint_overlap(source, target, center_shift=shift).axes
+    expected = footprint_overlap(source, target, shift_xy_px=shift[::-1]).axes
     for weights, reference in zip(actual, expected, strict=True):
         assert weights.dtype == precision
         np.testing.assert_allclose(
@@ -89,7 +91,7 @@ def test_integrated_pixel_shift_gradient():
     shift = np.array([0.1875, -0.125])
 
     def flux(s):
-        overlap = footprint_overlap(source, target, center_shift=s)
+        overlap = footprint_overlap(source, target, shift_xy_px=s[::-1])
         return integrate_footprints(image, overlap).data.sum()
 
     value, grad = jax.jit(jax.value_and_grad(flux))(jnp.asarray(shift))
@@ -129,7 +131,7 @@ def test_zero_shift_preserves_aligned_block_integrals(precision):
 
     @jax.jit
     def traced(s):
-        overlap = footprint_overlap(source, target, center_shift=s)
+        overlap = footprint_overlap(source, target, shift_xy_px=s[::-1])
         return integrate_footprints(image, overlap).data
 
     np.testing.assert_allclose(
@@ -146,7 +148,7 @@ def test_traced_shift_rejects_rotation():
     c = 2**-0.5
     target = PixelGrid((1, 1), 0, 0, ((c, -c), (c, c)), "pixel")
     with pytest.raises(ValueError, match="axis-aligned"):
-        jax.jit(lambda s: footprint_overlap(source, target, center_shift=s))(
+        jax.jit(lambda s: footprint_overlap(source, target, shift_xy_px=s[::-1]))(
             jnp.zeros(2)
         )
 
@@ -155,7 +157,7 @@ def test_traced_shift_rejects_grid_sequence():
     """A sequence of two target grids requires a concrete shift."""
     grid = PixelGrid.regular((3, 3), 1, "pixel")
     with pytest.raises(ValueError, match="sequence"):
-        jax.jit(lambda s: footprint_overlap(grid, (grid, grid), center_shift=s))(
+        jax.jit(lambda s: footprint_overlap(grid, (grid, grid), shift_xy_px=s[::-1]))(
             jnp.zeros(2)
         )
 
@@ -168,8 +170,8 @@ def test_invalid_concrete_shift(shift):
         shift: Malformed target-center displacement.
     """
     grid = PixelGrid.regular((3, 3), 1, "pixel")
-    with pytest.raises(ValueError, match="center_shift"):
-        footprint_overlap(grid, grid, center_shift=shift)
+    with pytest.raises(ValueError, match="shift_xy_px"):
+        footprint_overlap(grid, grid, shift_xy_px=shift[::-1])
 
 
 def test_concrete_shift_moves_every_grid():
@@ -179,7 +181,7 @@ def test_concrete_shift_moves_every_grid():
     image = Image(pixels, source, (), Measure.integral(), "ph")
     a = PixelGrid.regular((1, 2), 1, "pixel", center=(0, 1))
     b = PixelGrid.regular((2, 1), 0.5, "pixel", center=(1, 0))
-    cells = footprint_overlap(source, (a, b), center_shift=(0.25, -0.5))
+    cells = footprint_overlap(source, (a, b), shift_xy_px=(-0.5, 0.25))
     moved_a = PixelGrid.regular(a.shape, 1, "pixel", center=(-0.5, 1.25))
     moved_b = PixelGrid.regular(b.shape, 0.5, "pixel", center=(0.5, 0.25))
     expected = np.concatenate(
@@ -203,7 +205,7 @@ def test_edge_kink_uses_midpoint_gradient():
     image = Image(jnp.array([[2.0, 3.0, 9.0]]), source, (), Measure.integral(), "ph")
 
     def flux(dx):
-        overlap = footprint_overlap(source, target, center_shift=(0.0, dx))
+        overlap = footprint_overlap(source, target, shift_xy_px=(dx, 0.0))
         return integrate_footprints(image, overlap).data[0, 0]
 
     step = 0.125
@@ -223,7 +225,7 @@ def test_traced_shift_keeps_flat_output_for_one_grid_sequence():
 
     @jax.jit
     def collect(s):
-        overlap = footprint_overlap(source, [target], center_shift=s)
+        overlap = footprint_overlap(source, [target], shift_xy_px=s[::-1])
         return integrate_footprints(image, overlap)
 
     assert collect(jnp.zeros(2)).shape == (4,)
@@ -241,9 +243,11 @@ def test_traced_weights_stay_accurate_on_a_large_grid(precision):
     source = PixelGrid.regular((512, 512), 1, "pixel")
     target = PixelGrid.regular((128, 128), 4, "pixel")
     shift = (0.3, -0.45)
-    traced = jax.jit(lambda s: footprint_overlap(source, target, center_shift=s).axes)
+    traced = jax.jit(
+        lambda s: footprint_overlap(source, target, shift_xy_px=s[::-1]).axes
+    )
     actual = traced(jnp.asarray(shift, dtype=precision))
-    expected = footprint_overlap(source, target, center_shift=shift).axes
+    expected = footprint_overlap(source, target, shift_xy_px=shift[::-1]).axes
     for weights, reference in zip(actual, expected, strict=True):
         np.testing.assert_allclose(
             weights, reference, rtol=0, atol=ulps(2, precision.type(512))
@@ -259,9 +263,9 @@ def test_shift_rejects_non_real_dtype(bad):
     """
     grid = PixelGrid.regular((3, 3), 1, "pixel")
     with pytest.raises(ValueError, match="real numbers"):
-        footprint_overlap(grid, grid, center_shift=bad)
+        footprint_overlap(grid, grid, shift_xy_px=bad)
     with pytest.raises(ValueError, match="real numbers"):
-        jax.jit(lambda s: footprint_overlap(grid, grid, center_shift=s))(bad)
+        jax.jit(lambda s: footprint_overlap(grid, grid, shift_xy_px=s[::-1]))(bad)
 
 
 @pytest.mark.parametrize("scale", [0.125, 0.1, 0.7])
@@ -284,7 +288,7 @@ def test_zero_shift_on_aligned_blocks_gives_the_midpoint_gradient(scale):
     image = Image(jnp.asarray(pixels), source, (), Measure.integral(), "ph")
 
     def flux(dx):
-        overlap = footprint_overlap(source, target, center_shift=(0.0, dx))
+        overlap = footprint_overlap(source, target, shift_xy_px=(dx, 0.0))
         return integrate_footprints(image, overlap).data[0, 0]
 
     grad = jax.grad(flux)(0.0)
@@ -297,12 +301,12 @@ def test_collected_image_keeps_the_nominal_grid_eagerly_and_traced():
     target = PixelGrid.regular((1, 1), 1, "pixel")
     image = Image(jnp.ones(source.shape), source, (), Measure.integral(), "ph")
     eager = integrate_footprints(
-        image, footprint_overlap(source, target, center_shift=(0.0, 1.0))
+        image, footprint_overlap(source, target, shift_xy_px=(1.0, 0.0))
     )
     assert eager.grid == target
     traced = jax.jit(
         lambda s: integrate_footprints(
-            image, footprint_overlap(source, target, center_shift=s)
+            image, footprint_overlap(source, target, shift_xy_px=s[::-1])
         )
     )(jnp.array([0.0, 1.0]))
     assert traced.grid == target
@@ -318,13 +322,15 @@ def test_traced_weights_follow_the_requested_dtype(precision):
     target = PixelGrid.regular((3, 3), 0.75, "pixel")
     shift = jnp.array([0.2, -0.1], dtype=precision)
     traced = jax.jit(
-        lambda s: footprint_overlap(source, target, dtype=np.float32, center_shift=s)
+        lambda s: footprint_overlap(
+            source, target, dtype=np.float32, shift_xy_px=s[::-1]
+        )
     )
     assert traced(shift).axes[0].dtype == np.float32
     with pytest.raises(PrecisionError):
         jax.jit(
             lambda s: footprint_overlap(
-                source, target, dtype=np.float16, center_shift=s
+                source, target, dtype=np.float16, shift_xy_px=s[::-1]
             )
         )(shift)
 
@@ -333,8 +339,8 @@ def test_traced_shift_accepts_a_roundoff_identity_between_rotated_grids():
     """Two identical rotated grids relate by an identity, up to rounding."""
     c = 0.8
     grid = PixelGrid((6, 6), 2.5, 2.5, ((0.6, c), (-c, 0.6)), "pixel")
-    weights = jax.jit(lambda s: footprint_overlap(grid, grid, center_shift=s).axes)(
-        jnp.zeros(2)
-    )
+    weights = jax.jit(
+        lambda s: footprint_overlap(grid, grid, shift_xy_px=s[::-1]).axes
+    )(jnp.zeros(2))
     for axis in weights:
         np.testing.assert_allclose(axis, np.eye(6), atol=float(ulps(4, 1.0)))

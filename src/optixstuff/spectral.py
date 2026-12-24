@@ -1086,11 +1086,6 @@ class Quadrature(eqx.Module):
         return state.hexdigest()
 
     @property
-    def key(self) -> str:
-        """First 16 hex characters of ``digest``, for messages and reprs only."""
-        return self.digest[:16]
-
-    @property
     def layout_digest(self) -> str | None:
         """Full 64-hex SHA-256 identity of the bands and pieces, or None.
 

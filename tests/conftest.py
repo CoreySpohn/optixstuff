@@ -86,7 +86,7 @@ def record_from_basis(
     scale = jnp.asarray(scale, dtype=dtype)
     return ox.LinearRemainder(
         command_law=command_law,
-        is_exact=(bounded and command_law == "affine") if exact is None else exact,
+        exact=(bounded and command_law == "affine") if exact is None else exact,
         bounded=bounded,
         pure_phase=pure_phase,
         path_gain=jnp.asarray(path_gain, dtype=dtype),

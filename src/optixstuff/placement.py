@@ -8,7 +8,6 @@ sample grid: a renderer reads the boundary through ``Outline.boundary``.
 from __future__ import annotations
 
 import math
-from types import MappingProxyType
 from typing import NamedTuple
 
 import equinox as eqx
@@ -55,19 +54,6 @@ COORDINATES = (
     "log_magnification",
     "shear_xx",
     "shear_xy",
-)
-
-# The ``Placement`` leaf that holds each coordinate, so a list of coordinate
-# names maps to the leaf paths a fit may free.
-COORDINATE_LEAVES = MappingProxyType(
-    {
-        "shift_x": "shift_m",
-        "shift_y": "shift_m",
-        "clock": "clock_rad",
-        "log_magnification": "log_magnification",
-        "shear_xx": "shear",
-        "shear_xy": "shear",
-    }
 )
 
 
