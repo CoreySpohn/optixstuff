@@ -648,7 +648,9 @@ def test_reduction_refuses_a_piece_that_is_too_narrow_or_has_equal_nodes():
         _reduce(coincident, knots)
 
 
-def test_reduction_cache_separates_rules_with_equal_pieces_and_other_weights():
+def test_reduction_cache_separates_rules_with_equal_pieces_and_other_weights(
+    precision,
+):
     """Fails if a rule with the pieces of another but other weights reuses its operator.
 
     Two quadratures with equal pieces and weights that differ by 1e-3 on one
@@ -683,6 +685,11 @@ def test_reduction_cache_separates_rules_with_equal_pieces_and_other_weights():
             np.testing.assert_array_equal(
                 reduction.blocks, truth[name].astype(reduction.blocks.dtype)
             )
+    # The knots do not name an interpolation: steps after lines are still steps.
+    steps = lambda v, w: v[jnp.searchsorted(knots, w, side="right") - 1]  # noqa: E731
+    reduction = Reduction.build(base, knots, degree=1, interpolant=steps)
+    exact = _build_arrays(base, knots, 1, steps)[2]["blocks"]
+    np.testing.assert_array_equal(reduction.blocks, exact.astype(precision))
 
 
 def test_resolution_refuses_a_quadrature_with_the_layout_and_other_weights(phoenix):

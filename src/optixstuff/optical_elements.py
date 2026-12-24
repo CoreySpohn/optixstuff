@@ -5,7 +5,7 @@ from typing import final
 
 import equinox as eqx
 import numpy as np
-from hwoutils.leaves import as_float_leaf
+from hwoutils.leaves import as_float_leaf, require_range
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
@@ -44,6 +44,10 @@ class ConstantThroughput(AbstractOpticalElement):
     """
 
     throughput: Array = eqx.field(converter=as_float_leaf)
+
+    def __check_init__(self):
+        """Refuse what is no share, such as a percentage."""
+        require_range("throughput", self.throughput, 0.0, 1.0)
 
     def get_throughput(self, wavelength_nm: ArrayLike) -> ArrayLike:
         """Return constant throughput, ignoring wavelength.

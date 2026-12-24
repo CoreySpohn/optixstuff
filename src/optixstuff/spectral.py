@@ -338,7 +338,7 @@ class Band:
     @property
     def geometric_center_nm(self) -> float:
         """Geometric band center sqrt(low_nm * high_nm) [nm]."""
-        return math.sqrt(self.low_nm * self.high_nm)
+        return math.sqrt(self.low_nm) * math.sqrt(self.high_nm)
 
     @property
     def width_nm(self) -> float:
@@ -1039,13 +1039,11 @@ class Quadrature(eqx.Module):
                 "Quadrature.row requires concrete nodes and weights on the host"
             )
         count = self.real_counts[band_index]
-        band = self.bands[band_index]
-        pieces = None if self.pieces is None else (self.pieces[band_index],)
         return SpectralRow(
-            band,
+            self.bands[band_index],
             tuple(np.asarray(self.nodes_nm)[band_index, :count]),
             tuple(np.asarray(self.weights_nm)[band_index, :count]),
-            _layout_digest((band,), pieces),
+            self.band(band_index).layout_digest,
         )
 
     def weights(self) -> jax.Array:
@@ -1077,7 +1075,7 @@ class Quadrature(eqx.Module):
                 "Quadrature.digest is host-only: build the rule on the host, "
                 "outside jit, and read its digest there"
             )
-        state = hashlib.sha256()
+        state = hashlib.sha256(repr(self.nodes_nm.shape).encode())
         for band in self.bands:
             state.update(np.array([band.low_nm, band.high_nm]).tobytes())
         state.update(np.asarray(self.nodes_nm, dtype=float).tobytes())
@@ -1150,6 +1148,8 @@ class Quadrature(eqx.Module):
             self.nodes_nm[i][None],
             self.weights_nm[i][None],
             None if self.pieces is None else (self.pieces[i],),
+            self.factor_nm,
+            self.factor_degree,
         )
 
 
@@ -1380,8 +1380,10 @@ class Reduction(eqx.Module):
             degree: Polynomial degree of the source between knots.
             interpolant: The source's interpolation ``f(values, wavelength_nm)``,
                 linear in values of shape (T,); None for the fine kind.
-            knot_digest: Digest of the knots; ``digest_knots(knots_nm,
-                f"degree {degree}")`` when None.
+            knot_digest: Digest of the knots and the name of the interpolation, under
+                which the operator is kept for the next call; ``digest_knots(knots_nm,
+                f"degree {degree}")`` when None, which names no ``interpolant``, so
+                with one it is built anew each time.
 
         Returns:
             The Reduction for this quadrature and knot grid.
@@ -1398,6 +1400,7 @@ class Reduction(eqx.Module):
             raise ValueError("degree must be a nonnegative integer")
         grid = _as_grid(knots_nm)
         knots = grid.values
+        known = knot_digest is not None or interpolant is None
         if knot_digest is None:
             knot_digest = digest_knots(grid, f"degree {degree}")
         all_nodes = np.asarray(quadrature.nodes_nm, dtype=float)
@@ -1445,12 +1448,13 @@ class Reduction(eqx.Module):
             interpolant is not None,
             quadrature.nodes_nm.dtype.name,
         )
-        cached = _RULE_CACHE.get(key)
+        cached = _RULE_CACHE.get(key) if known else None
         if cached is None:
             cached = _build_arrays(quadrature, grid, degree, interpolant)
-            if len(_RULE_CACHE) >= _RULE_CACHE_SIZE:
-                _RULE_CACHE.pop(next(iter(_RULE_CACHE)))
-            _RULE_CACHE[key] = cached
+            if known:
+                if len(_RULE_CACHE) >= _RULE_CACHE_SIZE:
+                    _RULE_CACHE.pop(next(iter(_RULE_CACHE)))
+                _RULE_CACHE[key] = cached
         kind, slots, arrays = cached
         # Leaves follow the configured precision, like the quadrature's own.
         return cls(
@@ -1474,12 +1478,13 @@ class Reduction(eqx.Module):
                 ``factor_nm`` of the quadrature. Its values may be traced.
 
         Returns:
-            An operator of the fine kind. A node that gets nothing gives zero.
+            An operator of the fine kind. A node that gets nothing gives zero, and one
+            whose factor is not a number gives none.
         """
         blocks = self.blocks * factor(self.fine_nm)[:, None, :]
         whole = blocks.sum(axis=-1, keepdims=True)
-        lit = jnp.abs(whole) > _DARK * jnp.max(jnp.abs(whole))
-        blocks = jnp.where(lit, blocks / jnp.where(lit, whole, 1.0), 0.0)
+        dark = jnp.abs(whole) <= _DARK * jnp.max(jnp.abs(whole))
+        blocks = jnp.where(dark, 0.0, blocks / jnp.where(dark, 1.0, whole))
         return eqx.tree_at(lambda rule: rule.blocks, self, blocks)
 
     @property

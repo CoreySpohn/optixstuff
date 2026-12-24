@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.leaves import HostGrid
 from hwoutils.provenance import Digest
 from hwoutils.testing import ulps
 from numpy.polynomial.legendre import leggauss
@@ -463,6 +464,12 @@ def test_digest_is_the_full_identity_of_the_rule(monkeypatch):
     expected = hashlib.sha256(repr((((480.0, 520.0),), pieces)).encode())
     assert len(base.layout_digest) == 64
     assert Digest(base.layout_digest) and base.layout_digest == expected.hexdigest()
+    # The breaks of a factor belong to the layout, of one band and of a row as well.
+    curved = Quadrature(bands, nodes, weights, pieces, HostGrid([490.0]), 1)
+    assert curved.layout_digest != base.layout_digest
+    assert curved.band(0).layout_digest == curved.layout_digest
+    assert curved.row(0).layout_digest == curved.layout_digest
+    assert base.row(0).layout_digest == base.layout_digest
 
     rule = Quadrature.build(bands, order=3)
     moved = replace(rule, nodes_nm=rule.nodes_nm.at[0, 0].add(0.001))
@@ -567,3 +574,15 @@ def test_a_sole_zero_width_band_is_refused_by_build_but_not_monochromatic():
     with pytest.raises(ValueError, match=r"Quadrature\.monochromatic"):
         Quadrature.build((Band(550.0, 550.0),), order=3)
     assert float(Quadrature.monochromatic(550.0).weights_nm.sum()) == 1.0
+
+
+def test_geometric_center_extreme_units():
+    """The product underflows before its square root."""
+    np.testing.assert_allclose(Band(1e-200, 1e-190).geometric_center_nm, 1e-195, atol=0)
+
+
+def test_digest_delimits_band_edges():
+    """These two partitions yield identical unframed bytes."""
+    a = Quadrature((Band(1.0, 2.0), Band(3.0, 4.0)), [[3.5], [3.6]], [[1.0], [1.0]])
+    b = Quadrature((Band(1.0, 2.0),), [[3.0, 4.0, 3.5]], [[3.6, 1.0, 1.0]])
+    assert a.digest != b.digest
