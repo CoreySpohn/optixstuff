@@ -19,10 +19,10 @@ class AbstractSurface(eqx.Module):
 class AbstractStampedOpdSurface(AbstractSurface):
     """A surface that is an optical path difference on a pupil grid, stamped.
 
-    The keyed observation forward reads such a surface: ``opd()`` on ``grid``
+    A reader takes ``opd()`` on ``grid``
     evaluated at the optics' pupil coordinates, with the digest of the pupil
     weight the wavefront basis was made on, so that a same-shaped surface made
-    on a different pupil is refused at assembly (``surface_stamp``).
+    on a different pupil is refused at assembly.
 
     Attributes:
         grid: Pupil grid of the surface, in meters; its coordinates are the
@@ -41,32 +41,3 @@ class AbstractStampedOpdSurface(AbstractSurface):
         Returns:
             Array of shape ``grid.shape``.
         """
-
-
-def surface_stamp(what: str, surface: object) -> str:
-    """Return the weight digest of a surface the keyed forward can read.
-
-    Args:
-        what: Name of the holder, for the messages.
-        surface: The surface to check.
-
-    Returns:
-        The surface's ``weight_digest``.
-
-    Raises:
-        TypeError: If the surface is not an ``AbstractStampedOpdSurface``.
-        ValueError: If its grid is not in meters or its digest is empty.
-    """
-    if not isinstance(surface, AbstractStampedOpdSurface):
-        raise TypeError(
-            f"{what} holds a {type(surface).__name__}, which is not an "
-            "AbstractStampedOpdSurface: the keyed forward reads opd() on a "
-            "pupil grid in meters and a weight_digest"
-        )
-    if surface.grid.unit != "meter":
-        raise ValueError(
-            f"{what}: the pupil grid is in {surface.grid.unit!r}, not meters"
-        )
-    if not surface.weight_digest:
-        raise ValueError(f"{what}: the surface carries no weight stamp")
-    return surface.weight_digest
