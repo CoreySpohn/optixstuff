@@ -1,7 +1,6 @@
 """Relative field error bounds for first-order command models."""
 
 from collections.abc import Callable
-from math import sqrt
 from typing import Literal, final
 
 import equinox as eqx
@@ -9,47 +8,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_float_leaf, as_leaf, is_traced, require_range
-from hwoutils.numerics import roundoff
+from hwoutils.numerics import roundoff, safe_norm
 from hwoutils.status import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 from jax.typing import ArrayLike
 from jaxtyping import Array
 from scipy.stats import beta
-
-
-def _sqrt_at_zero(squared):
-    """Take a square root with a zero derivative at zero."""
-    zero = squared == 0
-    return jnp.where(zero, 0, jnp.sqrt(jnp.where(zero, 1, squared)))
-
-
-@eqx.filter_jit
-def l2_norm(values: ArrayLike, axis: int | tuple[int, ...] | None = None) -> Array:
-    """Euclidean norm that keeps range when the sum of squares would not.
-
-    Where the peak magnitude along the reduced axes could overflow or underflow
-    once squared, the values are scaled by the power of two nearest that peak
-    first and the norm is scaled back, both exactly. The derivative at a zero
-    vector is zero, not NaN.
-
-    Args:
-        values: Floating or complex values; an integer array is not accepted.
-        axis: Axis or axes to reduce; None reduces all of them.
-
-    Returns:
-        The norm along ``axis``, real, in the dtype of ``abs(values)``.
-    """
-    magnitude = jnp.abs(values)
-    peak = jnp.max(magnitude, axis=axis, keepdims=True, initial=0)
-    limits = jnp.finfo(magnitude.dtype)
-    min_peak = sqrt(limits.tiny)
-    max_peak = sqrt(float(limits.max) / max(magnitude.size, 1))
-    rescale = (peak < min_peak) | (peak >= max_peak)
-    usable = rescale & (peak > 0) & jnp.isfinite(peak)
-    # Dividing by a peak near the largest float multiplies by a subnormal
-    # reciprocal, which the CPU flushes to zero; a power of two is exact.
-    exponent = jnp.where(usable, jnp.frexp(peak)[1], 0)
-    squared = jnp.sum(jnp.ldexp(magnitude, -exponent) ** 2, axis=axis)
-    return jnp.ldexp(_sqrt_at_zero(squared), jnp.squeeze(exponent, axis=axis))
 
 
 @jax.jit
@@ -76,7 +39,7 @@ def peak_row_norm(
 
     def norms(i):
         maps = basis[:, i].reshape(count, *(1 for _ in more), *rest)
-        return l2_norm(size * maps, axis=0)
+        return safe_norm(size * maps, axis=0)
 
     # One row of the grid at a time, because all scaled modes would be a second basis.
     norm = jnp.moveaxis(jax.lax.map(norms, jnp.arange(rows)), 0, len(more))
@@ -166,7 +129,7 @@ class LinearRemainder(eqx.Module):
         Returns:
             The scaled norm for each proposal.
         """
-        return l2_norm(_command(eps, self.scale.size) / self.scale, axis=-1)
+        return safe_norm(_command(eps, self.scale.size) / self.scale)
 
     def bound(self, eps: ArrayLike) -> Array:
         """Bound the relative field error in the worst direction.
@@ -268,7 +231,7 @@ class LinearRemainder(eqx.Module):
         if not pure_phase:
             pointwise *= jnp.exp(jnp.maximum(z.real, 0))
         grid_axes = tuple(range(-magnitude.ndim, 0))
-        relative = l2_norm(normalized_field * pointwise, axis=grid_axes)
+        relative = safe_norm(normalized_field * pointwise, axis=grid_axes)
         relative = relative / jnp.linalg.norm(normalized_field)
         return jnp.where(path_gain == 0, 0, relative)
 
@@ -336,7 +299,7 @@ class LinearRemainder(eqx.Module):
             return (normal / jnp.linalg.norm(normal, axis=-1, keepdims=True)) * scale
 
         def residual(eps):
-            return l2_norm(sqrt_weight * (exact(eps) - linear(eps)))
+            return safe_norm(sqrt_weight * (exact(eps) - linear(eps)), axis=None)
 
         directions = sample_directions(jax.random.key(seed))
         proposals = directions[:, None, :] * radii[None, :, None]
@@ -354,7 +317,7 @@ class LinearRemainder(eqx.Module):
         # A fallback zero radius is used when no measured radius passes.
         if jnp.any(passing) and jnp.any(finite_holdout & (holdout_residuals < floor)):
             raise ValueError("holdout residual is below the precision floor")
-        probe_radii = l2_norm(proposals, axis=-1)
+        probe_radii = safe_norm(proposals)
         finite = jnp.all(jnp.isfinite(errors)) & jnp.all(jnp.isfinite(probe_radii))
         if jnp.all(finite_holdout) and finite:
             k = int(jnp.count_nonzero(holdout_errors > tolerance))

@@ -15,7 +15,7 @@ from hwoutils.status import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 from hwoutils.testing import ulps
 from scipy.stats import beta
 
-from optixstuff import LinearRemainder, l2_norm
+from optixstuff import LinearRemainder
 from optixstuff.linear_remainder import peak_row_norm
 
 
@@ -540,22 +540,3 @@ def test_status_and_bound_transformations(precision):
     derivative = jax.grad(record.bound)(eps[0])
     assert jnp.all(jnp.isfinite(derivative))
     _assert_ulps(derivative, jnp.array([0.25, 1.0], dtype=precision), 8)
-
-
-@vv.case("speckle-contract", "code-verification")
-def test_l2_norm_keeps_range_at_extreme_magnitudes(precision):
-    """Fails if the public norm squares before rescaling, overflowing or underflowing.
-
-    Rows (3, 4) scaled by the largest and smallest normal powers of two that keep
-    the norm representable have the exact norm 5 times the scale. The large row
-    has a peak whose reciprocal is subnormal, so dividing by the peak flushes
-    to zero. Two rounding operations allowed.
-
-    Args:
-        precision: Floating-point dtype.
-    """
-    info = np.finfo(precision)
-    scales = np.array([2.0 ** (info.maxexp - 3), 2.0**info.minexp], dtype=precision)
-    values = jnp.asarray(scales[:, None] * np.array([3.0, 4.0], dtype=precision))
-    _assert_ulps(l2_norm(values, axis=-1), jnp.asarray(5 * scales), 2)
-    _assert_ulps(l2_norm(values[0]), jnp.asarray(5 * scales[0]), 2)
