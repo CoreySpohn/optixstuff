@@ -145,11 +145,18 @@ def test_no_question_to_an_optic_gets_the_answer_of_the_base_class():
 
     These may stay as the base class has them: they refuse, or build on the others.
     """
-    refuse = {"pupil_axes_m", "pupil_response", "without_mask"}
+    refuse = {"without_mask"}
     build = {"accept_lattice", "mark_source", "varies_with_wavelength"}
     asked = {name for name in vars(AbstractOptics) if not name.startswith("_")}
     own = set(vars(DeliveredStar)) | set(DeliveredStar.__annotations__)
     assert asked - own == refuse | build
+
+
+def test_an_error_without_a_name_is_refused_with_what_would_hold_it(star):
+    """Fails if a caller is told that a pupil is missing, and not what to deliver."""
+    for ask in (star.pupil_axes_m, star.pupil_response):
+        with pytest.raises(NotImplementedError, match="delivered as more modes"):
+            ask()
 
 
 def test_what_the_delivery_does_not_hold_is_no_number(star):

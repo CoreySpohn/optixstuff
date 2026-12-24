@@ -91,6 +91,16 @@ class Ripples(eqx.Module):
         turn_y = jnp.exp(2j * jnp.pi * axis[len(axis) // 2 :, None] * y_m)
         return cls(answer.reshape(-1, *answer.shape[2:]), turn_x, turn_y)
 
+    @classmethod
+    def none(cls, samples: int, points: int) -> "Ripples":
+        """Return no ripple at all, for optics of which every error has a name.
+
+        No pupil is asked for. It is one ripple that changes nothing, so the powers that
+        go with it have the shape ``(0, 1, 1)``.
+        """
+        one = jnp.ones((1, 1))
+        return cls(jnp.zeros((samples, points, 1, 1)), one, one)
+
     def row(self, turn_y) -> Array:
         """Return the change of the field for a cosine and a sine of error one.
 

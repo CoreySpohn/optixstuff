@@ -323,6 +323,31 @@ class DeliveredStar(AbstractOptics):
         """Return one lambda/D in arcsec, as ``rest`` has it."""
         return self.rest.lod_arcsec(wavelength_nm)
 
+    @property
+    def clock_rad(self) -> float:
+        """Zero: the samples are upright, and slanted points are read less well."""
+        return 0.0
+
+    def pupil_axes_m(self):
+        """Refuse, as :meth:`pupil_response` does."""
+        self.pupil_response()
+
+    def pupil_response(self, *_, **__):
+        """Refuse: a delivery answers the modes that it names, and no others.
+
+        An error that nobody names is a ripple of any kind across the pupil. To hold it
+        a delivery needs the response of such ripples, as modes with names: sines and
+        cosines, or the segments of a mirror. Their sizes and memories then go into the
+        drift of the telescope, with an infinite memory for an error that stays.
+        """
+        raise NotImplementedError(
+            f"this star was delivered with its answer to the modes {self.names}, and "
+            "not to an error anywhere on the pupil, so no unknown error without a name "
+            "reaches its image. Have the response of such errors delivered as more "
+            "modes, and put their sizes into Telescope.drift, with tau_s=inf for one "
+            "that stays. Or take an optic that propagates the field"
+        )
+
     def lattice(self, grid: PixelGrid) -> Lattice:
         """Return the points on which ``rest`` takes extended light."""
         return self.rest.lattice(grid)
