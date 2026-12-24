@@ -3,7 +3,6 @@
  "files": {
   "tests/test_aperture_source_weights.py": 320,
   "tests/test_collect_contract.py": 68,
-  "tests/test_disperser.py": 88,
   "tests/test_exposure.py": 189,
   "tests/test_focal_response.py": 668,
   "tests/test_footprints.py": 97,
@@ -33,7 +32,6 @@
  "lowered_kb": {
   "tests/test_aperture_source_weights.py": 872,
   "tests/test_collect_contract.py": 165,
-  "tests/test_disperser.py": 230,
   "tests/test_exposure.py": 476,
   "tests/test_focal_response.py": 1756,
   "tests/test_footprints.py": 229,

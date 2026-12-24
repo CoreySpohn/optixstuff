@@ -2,7 +2,6 @@
 
 from optixstuff._version import __version__
 from optixstuff.apertures import ApertureWeights, Circular
-from optixstuff.disperser import LensletDisperser
 from optixstuff.exposure import FramePlan, Pointing, frames_for_time
 from optixstuff.focal_response import FocalResponse
 from optixstuff.grids import (
@@ -63,7 +62,6 @@ __all__ = [
     "FramePlan",
     "GridRelation",
     "Image",
-    "LensletDisperser",
     "LinearRemainder",
     "Measure",
     "Outline",

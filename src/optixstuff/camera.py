@@ -11,7 +11,8 @@ Every camera keeps to these conventions:
 - **An arcsec on the detector is a unit of length and no place on the sky.** The camera
   says how long it is there, and the pixel scale of the detector follows from that.
 - The transmission of mirrors, prisms and lenses belongs to the gain of the instrument.
-  A camera loses only light that misses its entrance or its detector.
+  A camera loses light that misses its entrance or its detector, and what one entrance
+  passes less than another, such as a lenslet of an uneven array.
 - **It sees intensity and not field.** Behind a lenslet a spot is an image of the pupil,
   and its shape depends on the phase of the light in the lenslet. A spot of one shape is
   right to a few percent of its light where a lenslet is bright, and wrong where it
