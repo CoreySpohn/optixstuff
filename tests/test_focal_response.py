@@ -266,7 +266,7 @@ def test_rescale_preserves_bound_meaning():
         changed.remainder.exceedance_upper == 1
         and changed.remainder.suggested_radius == 0
     )
-    assert changed.tolerance is None
+    assert changed.tolerance is None and response.rescaled().tolerance is None
     dim = changed.rescaled(input_energy=[4.0])
     assert dim.remainder.path_gain == record.path_gain
     step = jnp.array([0.25])

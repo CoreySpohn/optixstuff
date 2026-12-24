@@ -17,6 +17,8 @@ def test_an_rms_is_the_power_under_the_spectrum():
         assert power[f < 0.199].max() == power[f > 3.001].max() == 0
     at = np.searchsorted(f, [0.5, 1.0])
     np.testing.assert_allclose(path[at[0]] / path[at[1]], 2**2.5, rtol=0.01)
+    ends = np.asarray(error.cycles_per_m, dtype=np.float32)
+    assert np.all(np.diff(ends) > 0), "the ends are still there in 32 bits"
 
 
 @pytest.mark.parametrize("share", [0.01, 0.6, 1.0])
@@ -41,6 +43,7 @@ def test_the_light_that_changes_is_found_from_two_images(share):
     # Rounding of the draws may ask for a little more than all of the light.
     found = changing_light(change * 0.999, light, lag_s, tau_s)
     np.testing.assert_allclose(found, share * light, rtol=0.03)
+    assert changing_light(0.0, 0.0, lag_s, tau_s) == 0, "a pixel without light"
 
 
 def test_what_cannot_be_is_refused():

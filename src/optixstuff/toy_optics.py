@@ -14,7 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import arcsec2rad, two_pi
 from hwoutils.conversions import arcsec_to_lambda_d, lambda_d_to_arcsec
-from hwoutils.leaves import is_concrete
+from hwoutils.leaves import is_concrete, require_range
 from jaxtyping import Array
 
 from optixstuff.camera import AbstractCamera, mark_spots, require_on_detector
@@ -83,6 +83,7 @@ class ToyCoronagraph(AbstractOptics):
             raise ValueError("order must be at least 16")
         if self.wavefront_nm.shape != (len(self.MODES),):
             raise ValueError(f"wavefront_nm needs one number for each of {self.MODES}")
+        require_range("period_arcsec", self.period_arcsec, 0, open_low=True)
         if is_concrete(self.period_arcsec, self.stop):
             shift = self._lod_arcsec(self.band.high_nm) / float(self.period_arcsec)
             if not 0 < float(self.stop) <= 1 - 2 * shift:

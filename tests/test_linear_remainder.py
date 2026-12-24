@@ -192,6 +192,11 @@ def test_large_path_gain_keeps_a_small_phase_bound(precision):
         gain, field, field[None], eps, pure_phase=True
     )
     _assert_ulps(pointwise, expected, 8)
+    general = _record(field, field[None], field, path_gain=gain, pure_phase=False)
+    _assert_ulps(general.bound(eps), expected, 8)
+    _assert_ulps(
+        LinearRemainder.pointwise_bound(gain, field, field[None], eps), expected, 8
+    )
     assert record.status(eps, expected / 2) == OUT_OF_LINEAR_RANGE
     assert record.status(eps, expected * 2) == 0
     # A bound that overflows is never accepted, even at an infinite tolerance.

@@ -118,3 +118,4 @@ def test_an_error_that_is_not_there_has_a_slope():
     slope = jax.grad(total)(1.0)
     found = (total(1 + 1e-5) - total(1 - 1e-5)) / 2e-5
     np.testing.assert_allclose(slope, found, rtol=1e-6)
+    assert np.isnan(total(jnp.nan)), "a power that is not a number is not zero"

@@ -146,6 +146,8 @@ class LinearRemainder(eqx.Module):
             raise ValueError("only an affine command path can be exact")
         if self.scale.ndim != 1 or self.wavelength_domain_nm.shape != (2,):
             raise ValueError("require scale (M,) and wavelength_domain_nm (low, high)")
+        if self.bounded:
+            require_range("path_gain", self.path_gain, 0.0)
         require_range("scale", self.scale, 0, open_low=True)
         require_range(
             "wavelength_domain_nm", self.wavelength_domain_nm, 0, open_low=True
@@ -183,10 +185,9 @@ class LinearRemainder(eqx.Module):
             return jnp.where(finite, jnp.asarray(fill, self.scale.dtype), jnp.inf)
 
         max_z = self.row_gain * self.norm(jnp.where(finite[..., None], eps, 0))
-        if self.pure_phase:
-            bound = (jnp.sqrt(self.path_gain / 2) * max_z) ** 2
-        else:
-            bound = (self.path_gain / 2) * max_z**2 * jnp.exp(max_z)
+        bound = (jnp.sqrt(self.path_gain / 2) * max_z) ** 2
+        if not self.pure_phase:
+            bound *= jnp.exp(max_z)
         zero_gain = (self.path_gain == 0) | (self.row_gain == 0)
         bound = jnp.where(zero_gain, 0, bound)
         return jnp.where(finite & ~jnp.isnan(bound), bound, jnp.inf)
@@ -262,17 +263,14 @@ class LinearRemainder(eqx.Module):
         z = jnp.where(magnitude == 0, 0, z)
         path_gain = jnp.asarray(path_gain)
         half_gain = path_gain / 2
-        if pure_phase:
-            # Fold the gain in before squaring so a small phase keeps its bound.
-            pointwise = jnp.abs(jnp.sqrt(half_gain) * z) ** 2
-            gain = 1
-        else:
-            pointwise = jnp.abs(z) ** 2 * jnp.exp(jnp.maximum(z.real, 0))
-            gain = half_gain
+        # Fold the gain in before squaring so a small phase keeps its bound.
+        pointwise = jnp.abs(jnp.sqrt(half_gain) * z) ** 2
+        if not pure_phase:
+            pointwise *= jnp.exp(jnp.maximum(z.real, 0))
         grid_axes = tuple(range(-magnitude.ndim, 0))
         relative = l2_norm(normalized_field * pointwise, axis=grid_axes)
         relative = relative / jnp.linalg.norm(normalized_field)
-        return jnp.where(path_gain == 0, 0, gain * relative)
+        return jnp.where(path_gain == 0, 0, relative)
 
     def probe(
         self,

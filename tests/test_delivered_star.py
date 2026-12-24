@@ -18,6 +18,7 @@ from hwoutils.status import (
     is_unknown,
 )
 
+from optixstuff import delivered_star
 from optixstuff.delivered_star import DeliveredStar, star_from_series, star_of
 from optixstuff.focal_response import FocalResponse
 from optixstuff.grids import Frame, PixelGrid
@@ -399,6 +400,27 @@ def test_images_do_not_say_what_a_mirror_does():
             star_from_series(STILL, **parts, **wrong)
 
 
+def test_a_series_that_may_leave_out_nothing_keeps_all_modes(monkeypatch):
+    """Fails if rounding of the running sum leaves one mode of 300.
+
+    Ten strong modes and many whose power is lost when it is added to theirs.
+    """
+    power = np.r_[np.full(290, 4e-16), np.ones(10)]
+    monkeypatch.setattr(delivered_star, "eigh", lambda _: (power, np.eye(300)))
+    images = np.random.default_rng(0).uniform(1.0, 2.0, (300, 1, 8, 8))
+    star, _ = star_from_series(
+        STILL,
+        grid=PixelGrid.focal(8, 0.25, FRAME),
+        wavelengths_nm=[530.0],
+        times_s=np.arange(300.0),
+        held="linear",
+        diameter_arcsec=0.0,
+        images=images,
+        left_out=1e-17,
+    )
+    assert len(star.names) == 300
+
+
 def test_a_delivery_that_does_not_fit_is_refused():
     """Fails if arrays of another shape, scale of the pupil or pitch are taken."""
     good = deliver(nms=[530.0])
@@ -414,6 +436,7 @@ def test_a_delivery_that_does_not_fit_is_refused():
         (dict(field=hole), "nobody worked out"),
         (dict(reach_nm=jnp.full(3, jnp.inf)), "reach_nm must be finite"),
         (dict(names=("tip", "tip", "astigmatism")), "repeat"),
+        (dict(wavelengths_nm=[jnp.nan]), "wavelengths_nm must be finite"),
         (dict(known=np.zeros(FOCAL.shape)), "at least one known sample"),
         (dict(known=np.ones((9, 9))), "a mask of the shape"),
         (dict(known=np.eye(48)), r"\(L, C, P\) = \(1, 'C', 48\)"),
@@ -517,3 +540,12 @@ def test_the_star_of_a_response_follows_its_law(law):
     narrow = star_of(replace(response, names=None), STILL, 1.0)
     assert narrow.names == ("mode 0", "mode 1", "mode 2")
     assert narrow.band == Band(float(nms[0]), float(nms[-1]))
+
+
+def test_undefined_correlation_does_not_hide_a_match():
+    """Only the second orientation has a defined correlation."""
+    result = delivered_star.StarComparison(
+        ("flat", "good"), jnp.array([jnp.nan, 1.0]), jnp.array([0.0, 2.0])
+    )
+    assert result.best == ("good",)
+    assert "2 times the light" in str(result)

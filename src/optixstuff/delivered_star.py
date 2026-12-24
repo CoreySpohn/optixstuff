@@ -94,7 +94,11 @@ class StarComparison(eqx.Module):
     @property
     def best(self) -> tuple[str, ...]:
         """The orientations that fit best, more than one where nobody can tell them."""
-        enough = np.asarray(self.likeness) >= float(self.likeness.max()) - _AS_LIKE
+        enough = (
+            np.asarray(self.likeness)
+            >= np.max(np.where(np.isfinite(self.likeness), self.likeness, -np.inf))
+            - _AS_LIKE
+        )
         return tuple(np.array(self.orientations)[enough].tolist())
 
     def __str__(self) -> str:
@@ -102,7 +106,9 @@ class StarComparison(eqx.Module):
         rows = zip(self.orientations, self.likeness, self.ratio, strict=True)
         lines = [f"{'delivery':36s} likeness  light over that of the table"]
         lines += [f"{name:36s} {like:8.3f}  {ratio:.3g}" for name, like, ratio in rows]
-        first = int(np.argmax(np.asarray(self.likeness)))
+        if not self.best:
+            return "\n".join([*lines, "No defined correlation."])
+        first = int(np.nanargmax(np.asarray(self.likeness)))
         verdict = f"It fits best {' or '.join(self.best)}"
         if len(self.best) > 1:
             verdict += ", and this starlight cannot tell which"
@@ -289,6 +295,7 @@ class DeliveredStar(AbstractOptics):
                 f"light for one of {size:g} m"
             )
         knots = self.wavelengths_nm
+        require_range("wavelengths_nm", knots, 0.0, open_low=True)
         if is_concrete(knots) and np.any(np.diff(knots) <= 0):
             raise ValueError("wavelengths_nm have to grow")
         require_range("reach_nm", self.reach_nm, 0.0)
@@ -780,6 +787,7 @@ def star_from_series(
     if not np.sum(power) > (8 * np.finfo(float).eps) ** 2 * light:
         raise ValueError("all samples of the series are the same: it has no history")
     missing = 1 - np.cumsum(power) / np.sum(power)
+    missing[-1] = 0.0  # all modes leave out nothing, and rounding may not say so
     count = 1 + int(np.argmax(missing <= max(left_out, 4 * np.finfo(float).eps)))
     nm = np.sqrt(len(samples)) * turn[:, :count]
     response = jnp.tensordot(nm.T, away, 1) / len(samples)

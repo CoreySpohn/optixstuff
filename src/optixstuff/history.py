@@ -126,10 +126,14 @@ class WavefrontHistory(eqx.Module):
             raise ValueError("the times of a history have to grow")
 
     def covers(self, start_s: ArrayLike, stop_s: ArrayLike) -> Array:
-        """Say whether the table holds all of a window, up to rounding."""
+        """Say whether the table holds all of a window, up to rounding.
+
+        It holds none of a window that ends before it starts.
+        """
         first, last = self.times_s[0] + self.shift_s, self.times_s[-1] + self.shift_s
         room = roundoff(jnp.maximum(jnp.abs(first), jnp.abs(last)), n_ops=4)
-        return (start_s >= first - room) & (stop_s <= last + room)
+        inside = (start_s >= first - room) & (stop_s <= last + room)
+        return inside & (start_s <= stop_s)
 
     def require_covers(self, start_s: ArrayLike, stop_s: ArrayLike, what: str) -> None:
         """Refuse a window that the table does not hold, where the times are known.
@@ -162,7 +166,7 @@ class WavefrontHistory(eqx.Module):
             falls = rows.at[:-1].set(gaps * (part - part**2 / 2))
             return falls.at[1:].add(gaps * part**2 / 2)
 
-        time_s = start_s - self.shift_s
+        time_s = jnp.clip(start_s - self.shift_s, times[0], times[-1])
         k = jnp.clip(
             jnp.searchsorted(times, time_s, side="right") - 1, 0, gaps.size - 1
         )
@@ -170,10 +174,11 @@ class WavefrontHistory(eqx.Module):
         now = rows.at[k].set(1.0 - way)
         if self.held == "linear":
             now = now.at[k + 1].set(way)
-        length_s = stop_s - start_s
+        part = until(stop_s) - until(start_s)
+        # Normalize only the overlap with the table, including endpoint roundoff.
+        length_s = jnp.sum(part)
         some = length_s > 0
-        mean = (until(stop_s) - until(start_s)) / jnp.where(some, length_s, 1.0)
-        return jnp.where(some, mean, now)
+        return jnp.where(some, part / jnp.where(some, length_s, 1.0), now)
 
     def over(self, start_s: ArrayLike, stop_s: ArrayLike) -> Wavefront:
         """Return the wavefront of a window of time, as an optic takes it.
