@@ -195,6 +195,17 @@ class AbstractOptics(eqx.Module):
         return float(lambda_d_to_arcsec(1.0, wavelength_nm, diameter))
 
     @property
+    def clock_rad(self) -> float:
+        """Turn of the axes on which the optic draws its light, from +x toward +y.
+
+        Whoever picks points for a field lays them along these axes, because an optic
+        that carries a pupil to the image along two axes takes no others. A fixed
+        number, and 0 for an optic that is drawn on the axes of the detector, as this
+        one is.
+        """
+        return 0.0
+
+    @property
     def varies_with_wavelength(self) -> bool:
         """Whether the image of a source changes with the wavelength.
 
@@ -235,7 +246,8 @@ class AbstractOptics(eqx.Module):
         """Return the places in meters of the columns and rows of the entrance pupil.
 
         All optics of a telescope draw its pupil the same way up. An optic without
-        :meth:`pupil_response` leaves this out too.
+        :meth:`pupil_response` leaves this out too. Only errors that nobody names need
+        it (:class:`~optixstuff.wavefront_error.WavefrontError`).
         """
         raise NotImplementedError(f"{type(self).__name__} has no pupil")
 
