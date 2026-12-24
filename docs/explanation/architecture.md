@@ -55,7 +55,7 @@ One screen maps who owns what and which call takes which:
 |---|---|---|---|
 | `AbstractPupil` (`SimplePupil`, `SegmentedPupil`) | collecting area, diameters, optional `pupil_id` | you | `Telescope` |
 | `Telescope` | one pupil, the shared mirror-coating train | you | `Observatory` |
-| `Instrument` | one named configuration: its train, coronagraph, detector, disperser, speckle field, flux scale, warm emission | you | `Observatory` |
+| `Instrument` | one named configuration: its train, coronagraph, detector, disperser, flux scale, warm emission | you | `Observatory` |
 | `Observatory` | one telescope, the tuple of configurations, the optional observer (the telescope's trajectory) | you | `Observatory.select(name)` |
 | `SelectedInstrument` | two references, a telescope and one configuration; no leaf of its own | `observatory.select(name)` | rate, image and exposure-time calls |
 
@@ -273,7 +273,6 @@ from optixstuff import (
     AbstractDetector,
     AbstractDisperser,
     AbstractOpticalElement,
-    AbstractSpeckleField,
 )
 
 
@@ -283,15 +282,12 @@ class Instrument(eqx.Module):
     coronagraph: AbstractCoronagraph | None = None
     detector: AbstractDetector
     disperser: AbstractDisperser | None = None
-    speckle: AbstractSpeckleField | None = None
     flux_scale: Array = 1.0  # dimensionless flux calibration
     # every field after name is keyword-only
 ```
 
-The disperser and speckle slots are optional: a disperser marks an IFS
-configuration and a speckle field adds time-varying leakage on top of the
-coronagraph's deterministic floor. A configuration with no coronagraph is a
-curve-only configuration.
+The disperser slot is optional: a disperser marks an IFS configuration. A
+configuration with no coronagraph is a curve-only configuration.
 
 Callers do not read a configuration directly. `observatory.select(name)`
 returns a `SelectedInstrument`, a view that holds exactly two references (the
@@ -309,7 +305,7 @@ there are. The view answers the quantities the readers use.
   rate
 - `detector.quantum_efficiency(wavelength_nm)`: detector QE at that wavelength
 - `spectral_breaks_nm()`: union of the telescope, element, coronagraph,
-  detector, disperser and speckle breaks for host quadrature construction
+  detector and disperser breaks for host quadrature construction
 - `coronagraph`: the configuration's coronagraph bound to the telescope with
   `for_telescope`, which refuses a product whose lambda/D frame has another
   diameter than the pupil or whose declared `pupil_id` differs from the
@@ -637,30 +633,17 @@ of the two rounded observing-band edges. For a band-averaged product whose
 original edges satisfy the merge rule, no positive-width tile fits. A point
 observation is allowed, as is an explicit wide-band override.
 
-### Speckle excess
+### Starlight that answers a wavefront
 
-`AbstractSpeckleField` owns a native `lod` `grid` with its `Frame`, a static
-`epoch` and an `epoch_d` clock origin. It remains the interface for nonlinear implementations,
-including replayed intensity cubes. `LinearSpeckleField` supplies the common
-law for coefficient-driven fields; subclasses implement
-`coefficients(*, elapsed_s)` and never read `epoch_d`. A field runs on its own
-clock: every method takes `elapsed_s`, seconds since the field's clock origin.
-`epoch_d` places that origin in days from the field's own `epoch`, and
-`field.elapsed_s(time_d)` is the one conversion from a time stated on that
-epoch; a caller passes `exposure.on_epoch(field.epoch).time_d`. Hardware never
-reads a scene epoch. Wavelengths
-are nm and exposure durations are seconds.
-
-A `FocalResponse` stores the linear family's nominal amplitude density
-`e_nom` and sensitivity density `G` with shapes `(L, ny, nx)` and
-`(L, n_modes, ny, nx)`. Each of the L planes has a wavelength in
+A `FocalResponse` stores the star's nominal amplitude density behind a path,
+`e_nom`, and its sensitivity density `G` with shapes `(L, ny, nx)` and
+`(L, n_modes, ny, nx)`, and the `names` of the modes. Each of the L planes has a wavelength in
 `wavelengths_nm` and an unocculted `input_energy`. A single plane keeps
 the leading axis. For a real floating command vector, `response.increment(eps)`
 returns the change in amplitude density. The checked read
 `response.field(eps, wavelength_nm=...)` adds the nominal density and
 reports a status per plane. Omitting the wavelength selects all planes.
-`response.per_pixel()` supplies the amplitudes for the stable excess law
-`[2 Re(conj(e_nom) G eps) + |G eps|^2] / input_energy`.
+`response.per_pixel()` supplies the amplitudes per pixel of the grid.
 
 State `wavelength_law="opd"` for optical path differences, whose phase
 sensitivity scales by `reference_wavelength_nm / wavelength_nm`. State
@@ -668,54 +651,31 @@ sensitivity scales by `reference_wavelength_nm / wavelength_nm`. State
 response tabulated at wavelength nodes, where the consumer reads each
 sensitivity as given. For one mode with zero nominal field and a 500 nm
 reference, the halo at 1000 nm is 0.25 times the 500 nm halo for `"opd"`
-and equal to it for `"amplitude"`. Passing `wavelength_law="opd"`
-reproduces the old behavior.
+and equal to it for `"amplitude"`.
 
-`realize(wavelength_nm=..., elapsed_s=...)` returns a `SpeckleRealization`
-holding an `Image` on `self.grid`, with `Measure.integral()`,
-`stellar_flux_fraction`, `band_limited`, and `zero` metadata, and an int32
-status word per wavelength and time. A table interpolates complex
-amplitudes and energy before forming intensities. Its `exact_node` flag
-distinguishes an original node from an interpolated sample. Only
-a stored node is certified. For any law a plane is valid only where the
+A table interpolates complex amplitudes and energy before forming intensities.
+Its `exact_node` flag distinguishes an original node from an interpolated sample.
+Only a stored node is certified. For any law a plane is valid only where the
 record covers its wavelength and bounds the
 field error of its displacement within the tolerance. A response with no record
 has no bound and reports `NO_LINEAR_BOUND`; a displacement or wavelength past a
 bound reports `OUT_OF_LINEAR_RANGE`; a nonfinite input or pixel
 reports `NONFINITE`. A change of energy or uniform pitch through
 `response.rescaled` rescales the bound, clears the measured probes and
-uses a fresh tolerance (zero by default). Wavelength and time arrays form
-an outer product. Wavelength axes
-lead time axes, followed by `(y, x)`. A `(W, Q)` wavelength array has axes
-`("band", "quadrature")`. Native coordinates describe lambda/D at each node:
-its angular basis is `grid.basis * grid.frame.lod_to_arcsec(node_nm)`.
+uses a fresh tolerance (zero by default). Native coordinates describe
+lambda/D at each node: its angular basis is `grid.basis * grid.frame.lod_to_arcsec(node_nm)`.
 Convert each node grid with `grid.to_arcsec(node_nm)` before resampling to a
 fixed detector. The same Frame conversion applies to native coronagraph
 products, whose stored reference grid remains explicit.
 
-`broadened(quadrature=..., elapsed_s=...)` integrates all realized nodes at fixed
-native lambda/D coordinates, dividing the nm weights by their per-band sum.
-The output retains flux-fraction units and the band axis. It cannot replace
-node-level resampling and spectral weighting for a fixed angular detector.
-`realize_average(..., start_elapsed_s=..., exposure_s=..., n_sub=8)` averages
-realized Images with the midpoint rule, retaining metadata. Both combine the
-status words they read by bitwise or.
+A camera reads the star of a response through an optic: `star_of(response, rest,
+reach_nm)` of `optixstuff.delivered_star` puts it in front of `rest`, the optic for
+all other light. What the wavefront did is a `WavefrontHistory`, a table of the
+named modes against time, on the telescope. The optic reads the field on the pixels
+and squares it there, and the light of a window follows from the mean and the
+scatter of the modes in it.
 
-A speckle field is a product too, and its grid usually covers less of the
-detector than the static coronagraph products. `Rates.supported` is the strict
-flag: True where every product the render reads covers the pixel, the speckle
-field included. `Rates.static_supported` is the same flag without the speckle
-field, so `static_supported & ~supported` marks the pixels that lack only the
-drift model; None means the record does not distinguish the two, and a reader
-falls back to `supported`. Terminal statistics read `supported` alone. A
-renderer may offer, on request, to keep the static light where only the field
-is missing; such a record carries both flags beside its values, and the excess
-it holds there is the field's stored samples, zero-filled, under the field's
-own reconstruction. For reconstructions of finite reach (nearest, linear and
-cubic) that excess is exactly zero beyond the field's footprint grown by the
-margin `coverage` uses; `cubic_spline` and `band_limited` fields carry no such
-bound. A field whose array is wider than its data (values on a list of pixels,
-zero elsewhere) says so through `data_mask()`, and
+Where the samples are values on a list of pixels and nothing elsewhere,
 `coverage(..., valid=mask, reconstruction=..., measure=...)` then refuses every
 pixel whose read reaches a cell without data. A mask is accepted only for
 reconstructions of finite reach.

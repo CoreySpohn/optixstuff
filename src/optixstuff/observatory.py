@@ -21,7 +21,6 @@ from optixstuff.instrument import Instrument, WarmEmission, train_throughput
 from optixstuff.optical_elements import AbstractOpticalElement, check_element_names
 from optixstuff.pupil import AbstractPupil, check_pupil_matches_frame
 from optixstuff.rates import Rates, _in_frame
-from optixstuff.speckle import AbstractSpeckleField
 from optixstuff.spectral import Band
 from optixstuff.status import (
     merge_status,
@@ -350,11 +349,6 @@ class SelectedInstrument(eqx.Module):
         return self.instrument.disperser
 
     @property
-    def speckle(self) -> AbstractSpeckleField | None:
-        """The speckle field of the configuration, or None."""
-        return self.instrument.speckle
-
-    @property
     def attenuating_elements(self) -> tuple[AbstractOpticalElement, ...]:
         """The configuration's own train of attenuating elements."""
         return self.instrument.attenuating_elements
@@ -558,9 +552,9 @@ class SelectedInstrument(eqx.Module):
 
         Args:
             attribute: ``""`` for the configuration, or one of ``"detector"``,
-                ``"coronagraph"``, ``"disperser"``, ``"speckle"``,
-                ``"warm_emission"``, ``"flux_scale"``, ``"attenuating_elements"``
-                (the configuration's own train), ``"pupil"`` or ``"telescope"``.
+                ``"coronagraph"``, ``"disperser"``, ``"warm_emission"``,
+                ``"flux_scale"``, ``"attenuating_elements"`` (the configuration's own
+                train), ``"pupil"`` or ``"telescope"``.
 
         Returns:
             The path, for example ``instruments[imager].detector``.
@@ -635,7 +629,6 @@ _CONFIGURATION_ATTRIBUTES = (
     "detector",
     "coronagraph",
     "disperser",
-    "speckle",
     "warm_emission",
     "flux_scale",
     "attenuating_elements",

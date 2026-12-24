@@ -20,7 +20,6 @@ from optixstuff.optical_elements import (
     check_element_names,
     check_name,
 )
-from optixstuff.speckle import AbstractSpeckleField
 from optixstuff.spectral import spectral_breaks
 from optixstuff.zero_point import ZeroPoint
 
@@ -102,8 +101,8 @@ class Instrument(eqx.Module):
 
     A configuration holds what one observing mode adds to the telescope: its
     own train of attenuating elements (filters, relay optics), a coronagraph,
-    a detector and the optional disperser, speckle field and warm emission. It
-    does not know the pupil; the :class:`~optixstuff.Observatory` pairs it with
+    a detector and the optional disperser and warm emission. It does not know
+    the pupil; the :class:`~optixstuff.Observatory` pairs it with
     the telescope, and the hooks that read it take the view as ``selected=``. Read a
     configuration through ``observatory.select(name)``, which returns the
     :class:`~optixstuff.SelectedInstrument` view with every read in one place.
@@ -117,9 +116,6 @@ class Instrument(eqx.Module):
             curve-only configuration.
         detector: Focal-plane detector model.
         disperser: Optional IFS disperser descriptor; None for imaging mode.
-        speckle: Optional time-varying speckle field (the stochastic
-            wavefront-error residual on top of the deterministic
-            coronagraph leakage floor); None for a perfect-wavefront path.
         flux_scale: Dimensionless factor on every photon rate the configuration
             collects from the sky, default one: the absolute flux calibration.
             It acts in :meth:`effective_area_m2`, the one place the collecting
@@ -140,7 +136,6 @@ class Instrument(eqx.Module):
     coronagraph: AbstractCoronagraph | None = eqx.field(default=None, kw_only=True)
     detector: AbstractDetector = eqx.field(kw_only=True)
     disperser: AbstractDisperser | None = eqx.field(default=None, kw_only=True)
-    speckle: AbstractSpeckleField | None = eqx.field(default=None, kw_only=True)
     flux_scale: Array = eqx.field(default=1.0, converter=as_float_leaf, kw_only=True)
     warm_emission: WarmEmission | None = eqx.field(default=None, kw_only=True)
     zero_points: tuple[ZeroPoint, ...] = eqx.field(
@@ -189,15 +184,15 @@ class Instrument(eqx.Module):
 
         Args:
             selected: The view returned by ``Observatory.select``; the train,
-                detector, coronagraph, disperser and speckle field are read
-                from it, never from ``self``.
+                detector, coronagraph and disperser are read from it, never from
+                ``self``.
 
         Returns:
             Sorted union of the break wavelengths in nm of the optical train,
-            detector, coronagraph, disperser and speckle field.
+            detector, coronagraph and disperser.
         """
         _require_view(selected)
-        optional = (selected.coronagraph, selected.disperser, selected.speckle)
+        optional = (selected.coronagraph, selected.disperser)
         return spectral_breaks(
             *selected.attenuating_elements,
             selected.detector,
@@ -329,8 +324,6 @@ class Instrument(eqx.Module):
             lines.append("  attenuating_elements: ()")
         lines.append(indent("coronagraph: " + repr(self.coronagraph)))
         lines.append(indent("detector: " + repr(self.detector)))
-        if self.speckle is not None:
-            lines.append(indent("speckle: " + repr(self.speckle)))
         if self.warm_emission is not None:
             lines.append(indent("warm_emission: " + repr(self.warm_emission)))
         if not is_traced(self.flux_scale) and bool(jnp.any(self.flux_scale != 1.0)):

@@ -18,7 +18,8 @@ from hwoutils.status import (
     is_unknown,
 )
 
-from optixstuff.delivered_star import DeliveredStar, star_from_series
+from optixstuff.delivered_star import DeliveredStar, star_from_series, star_of
+from optixstuff.focal_response import FocalResponse
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.light import BandRule, Pose, Wavefront
 from optixstuff.optics import AbstractOptics
@@ -463,3 +464,49 @@ def test_a_series_of_a_dark_hole_plays_back(held):
     # What is unknown goes on from the last sample. A step to zero rings in a detector.
     edge = np.asarray(part.data)[0][~known]
     assert edge.min() > 1e-3 * np.asarray(part.data)[0][known].mean()
+
+
+def respond(nms, law, energy):
+    """Return the linear response of the live optic, per root of a pixel's photons."""
+    star = deliver(nms=nms)
+    root = jnp.sqrt(jnp.asarray(energy))[:, None, None]
+    return FocalResponse(
+        star.field[:, 0] * root,
+        jnp.moveaxis(star.response[:, :, 0], 0, 1) * root[:, None],
+        FOCAL,
+        energy,
+        wavelengths_nm=nms,
+        wavelength_law=law,
+        names=MODES,
+    )
+
+
+@pytest.mark.parametrize("law", ["opd", "amplitude", None])
+def test_the_star_of_a_response_follows_its_law(law):
+    """Fails if the energy, an axis, a name or the law of the wavelengths is lost.
+
+    The truth is the response's own field, squared by hand. A law holds over all of the
+    band, which both ends of it and a wavelength between them show. With an error of the
+    path the two terms of the light fall apart there: the still field keeps its share
+    per lambda/D, and the change of it falls as 1/nm. A table is read at its planes.
+    """
+    nms, energy = (NMS, [3.0, 5.0, 7.0]) if law is None else ([530.0], [3.0])
+    response = respond(nms, law, energy)
+    star = star_of(response, STILL, 1.0, band=None if law is None else BAND)
+    moved = Wavefront(MODES[::-1], [0.5, -0.9, 0.7])
+    eps = moved.match(MODES).mean_nm
+    for nm in NMS if law is None else (500.0, 517.0, 560.0):
+        field, _ = response.field(eps, wavelength_nm=nm)
+        entered = 3.0 if law else energy[list(NMS).index(nm)]
+        lod_arcsec = FRAME.lod_to_arcsec(nm)
+        true = np.abs(field[0]) ** 2 / entered / lod_arcsec**2
+        grid = FOCAL.to_arcsec(nm)
+        seen = star.columns(AXIS, 0.0, jnp.array([nm]), grid, moved)
+        known = seen.status[0] == 0
+        assert known.mean() > 0.8
+        np.testing.assert_allclose(
+            seen.data[0][known], true[known], atol=1e-10 * true.max()
+        )
+    narrow = star_of(replace(response, names=None), STILL, 1.0)
+    assert narrow.names == ("mode 0", "mode 1", "mode 2")
+    assert narrow.band == Band(float(nms[0]), float(nms[-1]))
