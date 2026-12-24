@@ -12,6 +12,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from hwoutils.leaves import require_range
+from hwoutils.numerics import safe_sqrt
 from hwoutils.precision import promoted_dtype
 from jax.typing import ArrayLike
 
@@ -75,7 +76,7 @@ def _circle_square_jvp(primals, tangents):
 
     def chord(x, y):
         square = radius**2 - x**2
-        half = jnp.where(square > 0, jnp.sqrt(jnp.where(square > 0, square, 1)), 0)
+        half = safe_sqrt(jnp.maximum(square, 0))
         return jnp.maximum(0, jnp.minimum(y + 0.5, half) - jnp.maximum(y - 0.5, -half))
 
     area = _circle_square_weights(*primals)

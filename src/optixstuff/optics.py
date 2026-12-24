@@ -28,7 +28,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.conversions import lambda_d_to_arcsec
-from hwoutils.leaves import is_concrete
+from hwoutils.leaves import as_float64, is_concrete
 from jaxtyping import Array, ArrayLike
 
 from optixstuff.grids import PixelGrid
@@ -40,7 +40,6 @@ from optixstuff.light import (
     Lattice,
     Pose,
     Wavefront,
-    _as_float64,
 )
 from optixstuff.placement import Placement
 
@@ -78,7 +77,7 @@ class Support(eqx.Module):
         if not isinstance(basis, str) or not basis.strip():
             raise ValueError("basis must say how the radius was chosen")
         self.basis = basis
-        value = _as_float64(radius_arcsec)
+        value = as_float64(radius_arcsec)
         if value.shape != ():
             raise ValueError("radius_arcsec must be one number")
         if is_concrete(value) and not 0 <= float(value) < np.inf:
@@ -235,17 +234,15 @@ class AbstractOptics(eqx.Module):
     def open_area_m2(self) -> float | None:
         """Return the open area of the pupil that light enters, in m^2.
 
-        It is the light in ``entrance`` over that of its brightest sample, times the
-        size of a sample of a grid that is ``diameter_m`` wide. None for an optic that
-        has no such pupil, and where the pupil is traced.
+        It is :attr:`open_share` of a disk that is ``diameter_m`` wide. None for an
+        optic that has no such pupil, and where the pupil is traced.
         """
-        entrance = getattr(self, "entrance", None)
-        diameter = self.diameter_m
-        if entrance is None or diameter is None or not is_concrete(entrance.data):
+        if getattr(self, "entrance", None) is None or self.diameter_m is None:
             return None
-        power = np.abs(np.asarray(entrance.data)) ** 2
-        cell_m2 = (diameter * entrance.grid.step) ** 2
-        return float(power.sum() / power.max() * cell_m2)
+        share = self.open_share
+        if not is_concrete(share):
+            return None
+        return float(share) * np.pi / 4 * self.diameter_m**2
 
     def pupil_axes_m(self) -> tuple[np.ndarray, np.ndarray]:
         """Return the places in meters of the columns and rows of the entrance pupil.
@@ -428,7 +425,7 @@ class AbstractOptics(eqx.Module):
             A density per square arcsec without named axes.
         """
         points = self.accept_lattice(grid, lattice).grid
-        light, nodes_nm = _as_float64(light), _as_float64(nodes_nm)
+        light, nodes_nm = as_float64(light), as_float64(nodes_nm)
         if light.shape != (nodes_nm.size, *points.shape):
             raise ValueError(
                 f"light must have shape {(nodes_nm.size, *points.shape)}: one value "
@@ -490,7 +487,7 @@ class AbstractOptics(eqx.Module):
         """
         lattice = self.lattice(grid)
         points = lattice.grid
-        each = _as_float64(light)[:, None, None] * points.cell_area("sr")
+        each = as_float64(light)[:, None, None] * points.cell_area("sr")
         each = jnp.broadcast_to(each, (each.shape[0], *points.shape))
         return self.apply(each, nodes_nm, grid, wavefront, pose, lattice)
 
@@ -538,12 +535,12 @@ class AbstractOptics(eqx.Module):
             Words of shape ``grid.shape``. They are zero for a source that is placed.
             Otherwise the light is left out everywhere, and unknown inside the support.
         """
-        center = _as_float64(offset_arcsec)
+        center = as_float64(offset_arcsec)
         if pose is not None:
             center = center + pose.shift_arcsec
         radius = self.support.radius_arcsec
         if diameter_arcsec is not None:
-            radius = radius + _as_float64(diameter_arcsec) / 2
+            radius = radius + as_float64(diameter_arcsec) / 2
         x, y = grid.coordinates()
         far = jnp.hypot(x - center[0], y - center[1]) > radius
         # Nobody knows how far away a position is that is not finite.

@@ -22,6 +22,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_complex_leaf, as_float_leaf, optional
+from hwoutils.numerics import safe_sqrt
 from jaxtyping import Array
 
 from optixstuff.grids import PixelGrid
@@ -343,7 +344,7 @@ class Starlight(eqx.Module):
             return total + each, None
 
         shape = len(self.path_nm2), 2, 2, 2, samples * points, others * far
-        rows = self._rows(*map(_root, kinds))
+        rows = self._rows(*(safe_sqrt(jnp.maximum(kind, 0)) for kind in kinds))
         sums, _ = jax.lax.scan(
             jax.checkpoint(add),
             jnp.zeros(shape),
@@ -369,12 +370,3 @@ class Starlight(eqx.Module):
 
         pairs = jax.lax.map(of_error, sums)
         return tuple(jnp.moveaxis(pair, 0, 1) for pair in pairs)
-
-
-def _root(power):
-    """Return a square root whose slope at zero is zero, and not infinite.
-
-    A power that is not a number gives none, and not zero.
-    """
-    some = ~(power <= 0)
-    return jnp.where(some, jnp.sqrt(jnp.where(some, power, 1.0)), 0.0)

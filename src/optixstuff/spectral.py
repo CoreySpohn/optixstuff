@@ -294,7 +294,7 @@ def _as_grid(grid) -> Knots | ProductEdges:
     than the wavelength tolerance, which ``Knots`` refuses. A plain
     ``HostGrid`` is validated as ``Knots`` like any array.
     """
-    return grid if isinstance(grid, Knots | ProductEdges) else Knots(grid)
+    return grid if isinstance(grid, ProductEdges) else as_knots(grid)
 
 
 def as_knots(knots_nm) -> Knots:

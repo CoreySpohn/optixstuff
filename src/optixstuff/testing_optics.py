@@ -12,6 +12,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.leaves import as_float64
 from jaxtyping import Array, ArrayLike
 
 from optixstuff.grids import PixelGrid
@@ -21,7 +22,6 @@ from optixstuff.light import (
     Lattice,
     Pose,
     Wavefront,
-    _as_float64,
     is_unknown,
 )
 from optixstuff.optics import AbstractOptics
@@ -172,8 +172,8 @@ def check_optics(
         AssertionError: If the optic breaks the contract. The message says how.
         ValueError: If the positions cannot tell a right optic from a wrong one.
     """
-    offset, edge, beyond = map(_as_float64, (offset_arcsec, edge_arcsec, beyond_arcsec))
-    nodes = _as_float64(rule.nodes_nm)
+    offset, edge, beyond = map(as_float64, (offset_arcsec, edge_arcsec, beyond_arcsec))
+    nodes = as_float64(rule.nodes_nm)
     case = _Case(optics, grid, nodes, offset, wavefront, pose, rtol)
     for name, at in (("the source", offset), ("the edge", edge)):
         image = case.image(at)
@@ -389,7 +389,7 @@ def _check_wavefront(case, tilt, average_rtol) -> None:
         "a mode that is not named does not stay where it is",
     )
     if tilt is not None:
-        name, shift = tilt[0], _as_float64(tilt[1])
+        name, shift = tilt[0], as_float64(tilt[1])
         still = jnp.zeros(len(given.names))
         size_nm = 0.2 / case.image(case.offset).cutoff / jnp.hypot(*shift)
         tilted = still.at[given.names.index(name)].set(size_nm)
