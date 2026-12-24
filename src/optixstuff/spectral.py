@@ -367,6 +367,20 @@ class Band:
         edges[0], edges[-1] = self.low_nm, self.high_nm
         return tuple(Band(lo, hi) for lo, hi in pairwise(edges))
 
+    def mean_rule(self, count: int) -> tuple[np.ndarray, np.ndarray]:
+        """Return the rule of an even average over the band.
+
+        Args:
+            count: Gauss-Legendre nodes. A band without width has one node.
+
+        Returns:
+            The nodes in nm, and weights that add to one.
+        """
+        if not self.width_nm:
+            return np.array([self.center_nm]), np.ones(1)
+        nodes, weights = gauss_legendre_cells((self.low_nm, self.high_nm), count)
+        return nodes, weights / weights.sum()
+
 
 def trapezoid_weights(x):
     """Integration weights along the last axis of an increasing grid x.
