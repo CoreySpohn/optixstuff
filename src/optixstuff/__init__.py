@@ -3,23 +3,8 @@
 from optixstuff._emccd import EMCCDDetector
 from optixstuff._offset import align_offset
 from optixstuff._version import __version__
-from optixstuff.apertures import (
-    DEFAULT_APERTURE_RULE,
-    ApertureWeights,
-    Circular,
-    HalfMaximum,
-)
+from optixstuff.apertures import ApertureWeights, Circular
 from optixstuff.calculator import ExposureTime, PostProcessing, exposure_time, snr
-from optixstuff.coronagraph import (
-    AbstractCoronagraph,
-    AbstractImagingCoronagraph,
-    AbstractSceneCoronagraph,
-    AbstractTableCoronagraph,
-    MultiBandCoronagraph,
-    ProductGrids,
-    SceneRender,
-    SourcePSFs,
-)
 from optixstuff.data import (
     ELECTRON_COUNT_QUANTITIES,
     ExposureData,
@@ -87,11 +72,6 @@ from optixstuff.optical_elements import (
     ConstantThroughput,
     TransmissiveElement,
 )
-from optixstuff.performance import (
-    PerformanceCurves,
-    SampledProfile,
-    performance_curves,
-)
 from optixstuff.placement import (
     Arc,
     Outline,
@@ -104,12 +84,7 @@ from optixstuff.psflet_pack import (
     load_psflet_pack,
     save_psflet_pack,
 )
-from optixstuff.pupil import (
-    AbstractPupil,
-    SegmentedPupil,
-    SimplePupil,
-    check_pupil_matches_frame,
-)
+from optixstuff.pupil import AbstractPupil, SegmentedPupil, SimplePupil
 from optixstuff.rates import (
     PreparedRates,
     Rates,
@@ -163,22 +138,17 @@ from optixstuff.zero_point import (
 
 # Keep the PSFlet origin constant next to the pack class.
 __all__ = [  # noqa: RUF022
-    "DEFAULT_APERTURE_RULE",
     "PLANE_QUANTITIES",
-    "AbstractCoronagraph",
     "AbstractDetector",
     "AbstractFrameDetector",
     "AbstractGaussianDetector",
     "AbstractPoissonDetector",
     "AbstractDisperser",
-    "AbstractImagingCoronagraph",
     "AbstractOpticalElement",
     "AbstractPupil",
-    "AbstractSceneCoronagraph",
     "AbstractInformation",
     "AbstractStampedOpdSurface",
     "AbstractSurface",
-    "AbstractTableCoronagraph",
     "AbstractUniformElement",
     "ApertureWeights",
     "Band",
@@ -198,7 +168,6 @@ __all__ = [  # noqa: RUF022
     "FramePlan",
     "GaussianDetector",
     "HEAD_ACCURACY",
-    "HalfMaximum",
     "INFEASIBLE_RATE",
     "IdealDetector",
     "GridRelation",
@@ -208,7 +177,6 @@ __all__ = [  # noqa: RUF022
     "LINEAR_BITS",
     "LinearRemainder",
     "Measure",
-    "MultiBandCoronagraph",
     "NONFINITE",
     "NO_LINEAR_BOUND",
     "OUT_OF_CALIBRATION_DOMAIN",
@@ -216,7 +184,6 @@ __all__ = [  # noqa: RUF022
     "Observation",
     "Observatory",
     "Outline",
-    "PerformanceCurves",
     "PixelGrid",
     "SkyMapping",
     "SkyOrientation",
@@ -227,7 +194,6 @@ __all__ = [  # noqa: RUF022
     "Pointing",
     "PoissonDetector",
     "PostProcessing",
-    "ProductGrids",
     "PsfletPack",
     "TEMPLATE_ORIGIN",
     "ProductKey",
@@ -239,13 +205,10 @@ __all__ = [  # noqa: RUF022
     "ReferenceAperture",
     "ReferenceWeights",
     "Resolution",
-    "SampledProfile",
-    "SceneRender",
     "Segment",
     "SegmentedPupil",
     "SelectedInstrument",
     "SimplePupil",
-    "SourcePSFs",
     "SpectralResponse",
     "SpectralRow",
     "SpectralSampling",
@@ -266,7 +229,6 @@ __all__ = [  # noqa: RUF022
     "coadded_draw",
     "coadded_moments",
     "check_pupil_forms",
-    "check_pupil_matches_frame",
     "check_zero_point",
     "exposure_time",
     "frames_for_time",
@@ -279,7 +241,6 @@ __all__ = [  # noqa: RUF022
     "moment_rate",
     "offset_mean",
     "per_pixel_rate",
-    "performance_curves",
     "quadrature_facts",
     "reference_weights_jy",
     "require_band_limit",

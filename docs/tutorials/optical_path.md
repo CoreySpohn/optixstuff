@@ -169,7 +169,7 @@ print(f"QE at 550 nm: {float(detector.quantum_efficiency(550.0)):.2f}")
 The pieces now exist. Three containers group them by who shares what. A
 {class}`optixstuff.Telescope` holds the pupil and the elements every observing mode shares,
 for example mirror coatings. An {class}`optixstuff.Instrument` is one named configuration:
-its own elements, its detector, and, in a full system, its coronagraph. An
+its own elements and its detector. An
 {class}`optixstuff.Observatory` holds one telescope and its instruments.
 
 ```{mermaid}

@@ -12,11 +12,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from conftest import (
-    GaussianTableCoronagraph,
-    make_instrument,
-    table_coronagraph,
-)
+from conftest import make_instrument
 from hwoutils.epoch import Epoch
 from hwoutils.leaves import check_tree
 from hwoutils.precision import PrecisionError
@@ -422,17 +418,6 @@ class _Table:
         self.knot_digest, self.spectral_degree = digest, degree
 
 
-def _declared(pupil_id, **kwargs):
-    """Table coronagraph that declares ``pupil_id``."""
-
-    class Declared(GaussianTableCoronagraph):
-        @property
-        def pupil_id(self):
-            return pupil_id
-
-    return Declared(**kwargs)
-
-
 class _View(ox.SelectedInstrument):
     """A real view whose breaks and field radius are set by the test."""
 
@@ -446,39 +431,8 @@ class _View(ox.SelectedInstrument):
         return self.lod
 
 
-_SAME = object()
-_NO_CORONAGRAPH = object()
-
-
-def _view(
-    pupil="p1",
-    child_pupils=None,
-    breaks=(540.0,),
-    lod=9.0,
-    coronagraph=_SAME,
-    diameter=6.0,
-    area=28.0,
-):
-    """A selected view with declared pupil identifiers (None for unknown).
-
-    A declared coronagraph identifier must match a declared telescope one, so
-    the product defaults to the telescope's. ``coronagraph=_NO_CORONAGRAPH``
-    gives a view with no coronagraph; ``diameter`` sets the pupil and the
-    product frame together.
-    """
-    if coronagraph is _NO_CORONAGRAPH:
-        product = None
-    elif child_pupils is None:
-        product = _declared(
-            pupil if coronagraph is _SAME else coronagraph, diameter_m=diameter
-        )
-    else:
-        product = ox.MultiBandCoronagraph(
-            [
-                _declared(c, bandpass=ox.Band(450.0 + 100.0 * i, 550.0 + 100.0 * i))
-                for i, c in enumerate(child_pupils)
-            ]
-        )
+def _view(pupil="p1", breaks=(540.0,), lod=9.0, diameter=6.0, area=28.0):
+    """A selected view with a declared pupil identifier (None for unknown)."""
     observatory = ox.Observatory(
         ox.Telescope(
             ox.SimplePupil(
@@ -490,7 +444,6 @@ def _view(
         (
             ox.Instrument(
                 "eac1",
-                coronagraph=product,
                 detector=ox.Detector(pixel_scale_arcsec=0.01, shape=(8, 8), qe=0.9),
             ),
         ),
@@ -516,49 +469,20 @@ def _built(view=None, scene=None, **kwargs):
     return ox.SpectralSampling(rule, built_at=stamps), rule
 
 
-_SINGLE = (
-    "coronagraph.children",
-    "coronagraph.pupil_id",
-    "instrument",
-    "telescope.pupil_id",
-)
+def test_hardware_facts_name_the_configuration_and_the_pupil():
+    """Fails if a label is missing, or a wrong object is read as an unknown.
 
-
-def test_hardware_facts_use_owner_path_labels_for_single_and_multiband_views():
-    """Fails if a label keeps the flat spelling, a child is dropped, or a wrong
-    object is read as an unknown.
-
-    Exact. A single product writes exactly ``instrument``, ``telescope.pupil_id``,
-    ``coronagraph.children`` (``int:0``) and ``coronagraph.pupil_id``; a two-child
-    product writes ``int:2`` and one ``coronagraph.child{i}.pupil_id`` per child;
-    an undeclared coronagraph identifier is a ``tuple:`` digest of its frame and an
-    undeclared telescope pupil is a ``tree:`` digest of its static definition; no
-    label holds ``_pupil_id``. The
-    instrument, the observatory and None are not views and raise ``TypeError``.
+    Exact. A pupil that declares no identifier is a ``tree:`` digest of its static
+    definition. The instrument, the observatory and None are not views and raise
+    ``TypeError``.
     """
-    single = dict(ox.hardware_facts(_view()))
-    assert single == {
-        "coronagraph.children": "int:0",
-        "coronagraph.pupil_id": "str:p1",
+    assert dict(ox.hardware_facts(_view())) == {
         "instrument": "str:eac1",
         "telescope.pupil_id": "str:p1",
     }
-    multi = dict(ox.hardware_facts(_view(pupil=None, child_pupils=("a", None))))
-    assert multi == {
-        "coronagraph.child0.pupil_id": "str:a",
-        "coronagraph.child1.pupil_id": multi["coronagraph.child1.pupil_id"],
-        "coronagraph.children": "int:2",
-        "instrument": "str:eac1",
-        "telescope.pupil_id": multi["telescope.pupil_id"],
-    }
-    assert multi["coronagraph.child1.pupil_id"].startswith("tuple:(")
-    digest = multi["telescope.pupil_id"]
-    assert digest.startswith("tree:") and "unknown" not in multi.values()
-    assert dict(ox.hardware_facts(_view(pupil=None)))["telescope.pupil_id"] == digest
-    assert dict(ox.hardware_facts(_view(pupil="p1")))["telescope.pupil_id"] == "str:p1"
-    for facts in (single, multi):
-        assert not any("_pupil_id" in label for label in facts)
-    observatory = make_instrument(table_coronagraph())
+    digest = dict(ox.hardware_facts(_view(pupil=None)))["telescope.pupil_id"]
+    assert digest.startswith("tree:")
+    observatory = make_instrument()
     for wrong in (observatory, observatory.instruments[0], None, SimpleNamespace()):
         with pytest.raises(TypeError, match=r"Observatory\.select\(name\)"):
             ox.require_selected(wrong)
@@ -592,7 +516,6 @@ def test_undeclared_telescope_pupil_digests_its_geometry_and_not_its_area():
     assert seen == [read(28.0)] and seen[0].startswith("tree:")
     assert read(28.0) == read(27.0) == read(jnp.float32(28.1))
     assert read(28.0) != read(28.0, diameter=7.0)
-    bare = _view(pupil=None, coronagraph=_NO_CORONAGRAPH)
     segmented = ox.SegmentedPupil(
         segment_point_to_point_m=1.5,
         segment_gap_m=0.006,
@@ -604,7 +527,7 @@ def test_undeclared_telescope_pupil_digests_its_geometry_and_not_its_area():
         n_rings=3,
     )
     digests = [
-        dict(ox.hardware_facts(_View(ox.Telescope(p), bare.instrument)))[
+        dict(ox.hardware_facts(_View(ox.Telescope(p), view.instrument)))[
             "telescope.pupil_id"
         ]
         for p in (segmented, other)
@@ -625,29 +548,6 @@ def test_an_eager_sweep_over_collecting_area_passes_check_event():
         )
     with pytest.raises(StampMismatchError, match=r"telescope\.pupil_id"):
         sampling.check_event(event(), selected=_view(pupil=None, diameter=7.0))
-
-
-def test_an_undeclared_coronagraph_pupil_is_digested_and_none_is_absent():
-    """Fails if two unlike undeclared coronagraphs verify equal, one without an id
-    is left unverified, or a view with no coronagraph is not ``absent``.
-
-    Truth: a coronagraph that exists has a pupil even when it declares no id, so
-    it is digested from its frame; only a view with no coronagraph is absent,
-    and that is a known value that differs from a present one.
-    """
-    wide = _view(pupil="p1", coronagraph=None, diameter=6.0)
-    other = _view(pupil="p1", coronagraph=None, diameter=7.0)
-    sampling, _ = _built(wide)
-    assert sampling.check_event(event(), selected=wide) == ()
-    with pytest.raises(StampMismatchError, match=r"coronagraph\.pupil_id"):
-        sampling.check_event(event(), selected=other)
-    bare = _view(pupil="p1", coronagraph=_NO_CORONAGRAPH)
-    assert dict(ox.hardware_facts(bare))["coronagraph.pupil_id"] == "absent"
-    absent, _ = _built(bare)
-    assert absent.check_event(event(), selected=bare) == ()
-    for left, right in ((absent, wide), (sampling, bare)):
-        with pytest.raises(StampMismatchError, match=r"coronagraph\.pupil_id"):
-            left.check_event(event(), selected=right)
 
 
 def test_quadrature_facts_stamp_full_digests_and_build_facts_stamps_the_layout():
@@ -716,7 +616,8 @@ def test_check_event_compares_ordered_bands_and_the_configuration():
     assert hand.check_event(event(), selected=_view(), scene=_scene("k")) == tuple(
         sorted(
             (
-                *_SINGLE,
+                "instrument",
+                "telescope.pupil_id",
                 "layout",
                 "breaks_nm",
                 "field_lod",
@@ -854,8 +755,6 @@ def test_check_event_recomputes_the_hardware_and_scene_facts():
     assert sampling.check_event(event(), selected=view) == ("scene_layout",)
     assert sampling.check_event(event(), scene=scene) == (
         "breaks_nm",
-        "coronagraph.children",
-        "coronagraph.pupil_id",
         "field_lod",
         "telescope.pupil_id",
     )
@@ -868,9 +767,6 @@ def test_check_event_recomputes_the_hardware_and_scene_facts():
             sampling.check_event(event(), selected=changed, scene=scene)
     with pytest.raises(StampMismatchError, match="scene_layout"):
         sampling.check_event(event(), selected=view, scene=_scene("k1", "other"))
-    declared, _ = _built(_view(pupil=None, coronagraph="c1"))
-    with pytest.raises(StampMismatchError, match=r"coronagraph\.pupil_id"):
-        declared.check_event(event(), selected=_view(pupil=None, coronagraph="c2"))
     unknown_pupil = _view(pupil=None)
     assert "telescope.pupil_id" in sampling.check_event(
         event(), selected=unknown_pupil, scene=scene
@@ -879,20 +775,16 @@ def test_check_event_recomputes_the_hardware_and_scene_facts():
     assert "telescope.pupil_id" in blind.check_event(
         event(), selected=view, scene=scene
     )
-    for wrong in (make_instrument(table_coronagraph()), SimpleNamespace()):
+    for wrong in (make_instrument(), SimpleNamespace()):
         with pytest.raises(TypeError, match=r"Observatory\.select\(name\)"):
             sampling.check_event(event(), selected=wrong)
 
 
-def test_check_event_stamps_an_explicit_field_override_and_reads_a_multiband_view():
-    """Fails if an explicit override is compared to the derived radius, or a
-    multiband coronagraph shares one identifier or one child count.
+def test_check_event_stamps_an_explicit_field_override():
+    """Fails if an explicit override is compared to the derived radius.
 
-    Exact. An explicit ``field_lod`` is stamped with its source and is not
-    compared to the view and is not reported as unverified; each child of a multiband
-    coronagraph is stamped under its own label and compared; a two-child
-    sampling checked against a single-product view raises on
-    ``coronagraph.children`` rather than returning unverified.
+    Exact. An explicit ``field_lod`` is stamped with its source; it is neither
+    compared to the view nor reported as unverified.
     """
     view = _view(lod=9.0)
     sampling, rule = _built(view, field_lod=(2.5, 3.5))
@@ -901,23 +793,6 @@ def test_check_event_stamps_an_explicit_field_override_and_reads_a_multiband_vie
     derived = dict(build_facts(rule, instrument="eac1", selected=view))["field_lod"]
     assert recorded["field_lod"] != derived
     assert sampling.check_event(event(), selected=_view(lod=1.0)) == ()
-    multi = _view(pupil=None, child_pupils=("a", "b"))
-    sampling, _ = _built(multi)
-    assert dict(sampling.built_at).keys() >= {
-        "coronagraph.child0.pupil_id",
-        "coronagraph.child1.pupil_id",
-        "coronagraph.children",
-    }
-    assert sampling.check_event(event(), selected=multi) == ()
-    with pytest.raises(StampMismatchError, match=r"child1\.pupil_id"):
-        sampling.check_event(
-            event(), selected=_view(pupil=None, child_pupils=("a", "z"))
-        )
-    with pytest.raises(StampMismatchError, match=r"coronagraph\.children"):
-        sampling.check_event(event(), selected=view)
-    single, _ = _built(view)
-    with pytest.raises(StampMismatchError, match=r"coronagraph\.children"):
-        single.check_event(event(), selected=multi)
 
 
 def test_check_event_accepts_a_sampling_built_from_the_selected_view():
@@ -928,7 +803,7 @@ def test_check_event_accepts_a_sampling_built_from_the_selected_view():
     breaks and field radius verified, and a view of another telescope pupil
     raises, exact.
     """
-    observatory = make_instrument(table_coronagraph())
+    observatory = make_instrument()
     exposure = event(instrument="imager")
     selected = observatory.select(exposure.instrument)
     rule = ox.Quadrature.build(exposure.bands, selected)
@@ -964,20 +839,6 @@ def test_sampling_nodes_are_live_leaves():
     assert len(jax.tree.leaves(sampling)) == 2
 
 
-def test_a_view_with_no_coronagraph_against_a_declared_one_raises_in_check_event():
-    """Fails if an absent coronagraph passes beside a declared id, in either order.
-
-    Truth: ``absent`` is a known value, so a coronagraph swapped in or out is a
-    known mismatch, not an unverified label.
-    """
-    bare = _view(pupil="p1", coronagraph=_NO_CORONAGRAPH)
-    declared = _view(pupil="p1")
-    for built, current in ((bare, declared), (declared, bare)):
-        sampling, _ = _built(built)
-        with pytest.raises(StampMismatchError, match=r"coronagraph\.pupil_id"):
-            sampling.check_event(event(), selected=current)
-
-
 _FORMS = {
     "declared": "str:decl",
     "other_declared": "str:other",
@@ -1008,13 +869,13 @@ def test_check_pupil_forms_leaves_only_declared_against_digest_unverified(
     Truth: a declared id against a digest cannot be verified; every other pair,
     absent included, is a known value that matches only an equal one.
     """
-    a = (("coronagraph.pupil_id", _FORMS[left]),)
-    b = (("coronagraph.pupil_id", _FORMS[right]),)
+    a = (("telescope.pupil_id", _FORMS[left]),)
+    b = (("telescope.pupil_id", _FORMS[right]),)
     if outcome == "raises":
-        with pytest.raises(StampMismatchError, match=r"coronagraph\.pupil_id"):
+        with pytest.raises(StampMismatchError, match=r"telescope\.pupil_id"):
             ox.check_pupil_forms(a, b, what="test")
     else:
-        expected = () if outcome == "agrees" else ("coronagraph.pupil_id",)
+        expected = () if outcome == "agrees" else ("telescope.pupil_id",)
         assert ox.check_pupil_forms(a, b, what="test") == expected
 
 

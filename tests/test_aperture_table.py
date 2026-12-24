@@ -9,7 +9,7 @@ from hwoutils.testing import ulps
 from jax.test_util import check_grads
 
 from optixstuff.aperture_table import ApertureTable, IdealCircle
-from optixstuff.apertures import Circular, HalfMaximum
+from optixstuff.apertures import Circular
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.light import PIXEL_UNKNOWN, SOURCE_LEFT_OUT, SOURCE_UNKNOWN
 from optixstuff.status import INFEASIBLE_RATE, NONFINITE
@@ -219,8 +219,7 @@ def test_a_value_that_is_no_sum_leaves_the_slopes_finite(bad, word):
         (dict(source=np.ones((2, 8, 6))), "throughput has shape"),
         (dict(source=np.ones((2, 6, 8, 3))), "throughput has shape"),
         (dict(nodes=[0.0, 550.0]), "nodes_nm"),
-        (dict(aperture=HalfMaximum()), "Circular or an IdealCircle"),
-        (dict(aperture=Circular(0.7, "peak")), "centered"),
+        (dict(aperture=0.7), "Circular or an IdealCircle"),
         (dict(status=np.zeros((6, 8), bool)), "integer"),
     ],
 )

@@ -12,7 +12,6 @@ from hwoutils.planck import planck_photon_radiance
 from jaxtyping import Array
 
 from optixstuff._repr import indent
-from optixstuff.coronagraph import AbstractCoronagraph
 from optixstuff.detector import AbstractDetector
 from optixstuff.disperser import AbstractDisperser
 from optixstuff.optical_elements import (
@@ -100,8 +99,8 @@ class Instrument(eqx.Module):
     """One named hardware configuration behind a shared telescope.
 
     A configuration holds what one observing mode adds to the telescope: its
-    own train of attenuating elements (filters, relay optics), a coronagraph,
-    a detector and the optional disperser and warm emission. It does not know
+    own train of attenuating elements (filters, relay optics), a detector and
+    the optional disperser and warm emission. It does not know
     the pupil; the :class:`~optixstuff.Observatory` pairs it with
     the telescope, and the hooks that read it take the view as ``selected=``. Read a
     configuration through ``observatory.select(name)``, which returns the
@@ -112,8 +111,6 @@ class Instrument(eqx.Module):
             underscore followed by letters, digits, underscores and hyphens.
         attenuating_elements: Ordered tuple of throughput elements of this
             configuration (filters, relay optics), after the telescope's own.
-        coronagraph: Coronagraph slot (the image capability), or None for a
-            curve-only configuration.
         detector: Focal-plane detector model.
         disperser: Optional IFS disperser descriptor; None for imaging mode.
         flux_scale: Dimensionless factor on every photon rate the configuration
@@ -133,7 +130,6 @@ class Instrument(eqx.Module):
     attenuating_elements: tuple[AbstractOpticalElement, ...] = eqx.field(
         default=(), converter=tuple, kw_only=True
     )
-    coronagraph: AbstractCoronagraph | None = eqx.field(default=None, kw_only=True)
     detector: AbstractDetector = eqx.field(kw_only=True)
     disperser: AbstractDisperser | None = eqx.field(default=None, kw_only=True)
     flux_scale: Array = eqx.field(default=1.0, converter=as_float_leaf, kw_only=True)
@@ -145,9 +141,7 @@ class Instrument(eqx.Module):
     def __check_init__(self):
         """Validate the name, the element names, the flux scale and calibrations.
 
-        The frame check against the pupil belongs to the observatory, which
-        knows the pupil. The flux scale must be finite and positive when
-        concrete.
+        The flux scale must be finite and positive when concrete.
         """
         check_name(self.name, "instrument configuration")
         check_element_names(self.attenuating_elements)
@@ -163,20 +157,6 @@ class Instrument(eqx.Module):
                 )
             bands.add(record.band)
 
-    def check_bands(self, bands, *, selected, allow_wide_bands=False) -> None:
-        """Check the observing bands against the installed coronagraph product.
-
-        Args:
-            bands: Concrete observing bands.
-            selected: The view returned by ``Observatory.select``; every
-                component is read from it, never from ``self``.
-            allow_wide_bands: Accept the product's blur for wider observing bands.
-        """
-        _require_view(selected)
-        coronagraph = selected.coronagraph
-        if coronagraph is not None:
-            coronagraph.check_bands(bands, allow_wide_bands=allow_wide_bands)
-
     def spectral_breaks_nm(self, *, selected) -> np.ndarray:
         """Combine the breaks of this configuration's train and detector yield.
 
@@ -184,19 +164,16 @@ class Instrument(eqx.Module):
 
         Args:
             selected: The view returned by ``Observatory.select``; the train,
-                detector, coronagraph and disperser are read from it, never from
-                ``self``.
+                detector and disperser are read from it, never from ``self``.
 
         Returns:
             Sorted union of the break wavelengths in nm of the optical train,
-            detector, coronagraph and disperser.
+            detector and disperser.
         """
         _require_view(selected)
-        optional = (selected.coronagraph, selected.disperser)
+        disperser = () if selected.disperser is None else (selected.disperser,)
         return spectral_breaks(
-            *selected.attenuating_elements,
-            selected.detector,
-            *(model for model in optional if model is not None),
+            *selected.attenuating_elements, selected.detector, *disperser
         )
 
     def spectral_field_lod(self, band, *, selected) -> float:
@@ -218,8 +195,7 @@ class Instrument(eqx.Module):
         Args:
             band: The wavelength band whose center sets the lambda/D scale.
             selected: The view returned by ``Observatory.select``; the
-                detector, the coronagraph bound to the telescope and the pupil
-                are read from it, never from ``self``.
+                detector and the pupil are read from it, never from ``self``.
 
         Returns:
             The detector half-diagonal in lambda/D at the band center.
@@ -228,11 +204,7 @@ class Instrument(eqx.Module):
         detector = selected.detector
         ny, nx = detector.shape
         half_diagonal_arcsec = 0.5 * math.hypot(ny, nx) * detector.pixel_scale_arcsec
-        coronagraph = selected.coronagraph
-        if coronagraph is None:
-            frame = selected.pupil.frame(band.center_nm)
-        else:
-            frame = coronagraph.frame
+        frame = selected.pupil.frame(band.center_nm)
         return half_diagonal_arcsec / float(frame.lod_to_arcsec(band.center_nm))
 
     def throughput(self, wavelength_nm: float) -> float:
@@ -322,7 +294,6 @@ class Instrument(eqx.Module):
                 lines.append(indent(f"[{i}] {el!r}", prefix="    "))
         else:
             lines.append("  attenuating_elements: ()")
-        lines.append(indent("coronagraph: " + repr(self.coronagraph)))
         lines.append(indent("detector: " + repr(self.detector)))
         if self.warm_emission is not None:
             lines.append(indent("warm_emission: " + repr(self.warm_emission)))

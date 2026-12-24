@@ -147,8 +147,6 @@ class ApertureTable(eqx.Module):
             raise ValueError("offsets_arcsec must be fixed and at least 4 by 4")
         if not isinstance(self.aperture, Circular | IdealCircle):
             raise TypeError("aperture must be a Circular or an IdealCircle")
-        if getattr(self.aperture, "centre", "source") != "source":
-            raise ValueError("the aperture must be centered on the place")
 
     @property
     def nodes_nm(self) -> np.ndarray:

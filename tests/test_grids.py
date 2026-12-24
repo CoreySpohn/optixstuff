@@ -1424,7 +1424,7 @@ def test_padded_refinement_keeps_every_native_footprint_on_a_sheared_crop():
             native.refined(*bad)
 
 
-@vv.case("coronagraph-table-contract", "code-verification")
+@vv.case("pixel-grids", "code-verification")
 def test_relation_to_recovers_refined_grid():
     """Fails if a native center is read half a cell early on even refinements.
 
@@ -1452,7 +1452,7 @@ def test_relation_to_recovers_refined_grid():
     assert not shifted.is_refinement_of(coarse, margin=3)
 
 
-@vv.case("coronagraph-table-contract", "code-verification")
+@vv.case("pixel-grids", "code-verification")
 def test_grid_relation():
     """Fails on an axis swap, lost reflection or out-of-bounds final center."""
     fine = PixelGrid((9, 8), 3.25, 5.5, ((-1, 0.5), (0, 1)), "pixel")
@@ -1475,7 +1475,7 @@ def test_grid_relation():
         fine.is_refinement_of(coarse, margin=-1)
 
 
-@vv.case("coronagraph-table-contract", "code-verification")
+@vv.case("pixel-grids", "code-verification")
 def test_registration_tolerance_at_zero_centre(frame):
     """Fails if pixel slack scales to zero or basis slack has a unit floor."""
     grid = PixelGrid.regular((3, 6), 1e-12, "arcsec", center=(0, 2))

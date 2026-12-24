@@ -545,64 +545,34 @@ weights once on the host and reuse them with traced image values. To
 collect several grids, pass a sequence of target grids. The result has a
 final cell axis in grid order, with each grid flattened in row-major order.
 
-### Reconstructions and the pixel read
+### Reconstructions
 
 An `Image` names the reconstruction that fills the space between its sample
-centers. The table lists each name, its sampling margin in source cells, whether its reach is finite, and how `on_grid` reads a
-density image that declares it.
+centers. The table lists each name, its sampling margin in source cells, and whether
+its reach is finite.
 
-| Name | Kernel | Margin | Finite reach | `on_grid` read of a density |
-|---|---|---|---|---|
-| `nearest` | value of the cell | 0 | yes | integral of the reconstruction over each pixel |
-| `linear` | tent | 0.5 | yes | integral of the reconstruction over each pixel |
-| `cubic` | Keys cubic convolution, a = -1/2 | 2 | yes | integral of the reconstruction over each pixel |
-| `cubic_spline` | not-a-knot cubic B-spline | 2 | no | integral of the reconstruction over each pixel |
-| `band_limited` | zero-padded Fourier interpolant | 2 | no | integral of the reconstruction over each pixel, by the box integral of `resample` |
+| Name | Kernel | Margin | Finite reach |
+|---|---|---|---|
+| `nearest` | value of the cell | 0 | yes |
+| `linear` | tent | 0.5 | yes |
+| `cubic` | Keys cubic convolution, a = -1/2 | 2 | yes |
+| `cubic_spline` | not-a-knot cubic B-spline | 2 | no |
+| `band_limited` | zero-padded Fourier interpolant | 2 | no |
 
-The last column is for densities. An intensive map, such as a transmission, is
-not integrated: `on_grid` samples its declared reconstruction at the pixel
-centers with `resample`, for every name. Against the pixel mean, the center
-sample of a coronagraph sky transmission differs by at most about 0.5 percent in
-an aperture of radius 0.7 lambda/D on the public packages tested, and by much
-more in single pixels on a steep occulter edge or a hard field stop.
+`resample` samples the reconstruction of a density, or of an intensive map such as a
+transmission, at the centers of the target pixels. A detector pixel measures the
+integral of the density over its area, and one sample at the center is not that
+integral. Read the density on pixels fine enough for its cutoff and add them up, as a
+camera does.
 
-Samples beyond the table are zero. The `nearest`, `linear` and `cubic` reads
-integrate the zero-extended kernel sum and are not clipped to the table, so a
-grid that covers the table collects the table sum, and pixels within the
-kernel's reach beyond the table receive light: at the native pitch a linear
-read puts up to 1/8 of an edge sample in the next pixel out. `coverage`
-supports none of those pixels. The `cubic_spline` and `band_limited` reads are
+Samples beyond the table are zero. The `cubic_spline` and `band_limited` reads are
 restricted to the table footprint.
 
 For a kernel of finite reach the margin is exact: a pixel whose footprint lies
 that far inside the table never reads the zero beyond it. The cubic spline and
 the band-limited interpolant have no finite reach, so for them the margin marks
 the support boundary and is not an accuracy bound. `coverage` returns these
-margins from the pixel corners. For the read of a density pass the density
-measure to `coverage`: the integral measure of the `on_grid` output gives the
-deposit rule for `nearest`, `linear` and `cubic`, which is never too small and
-may be one ring too wide.
-
-#### The pixel read of a density
-
-A table that holds the intensity at each cell center, times the cell area, is a
-set of point samples. A detector pixel measures the integral of the intensity
-over its footprint, and the stored sample is not that integral, not even on the
-native pitch. `on_grid` therefore reads every density as the integral of its
-declared reconstruction over each target pixel, in one form at every pitch, and
-returns a cell integral in the area the density is per (grid units squared of
-the native grid, or steradians). For `nearest`, `linear`, `cubic` and
-`cubic_spline` the read is two matrix products per image, one per axis, each
-built from the closed-form antiderivative of the kernel (with the prefilter
-folded in for the spline). It needs axis-aligned grids and raises
-`NotImplementedError` for a rotated or sheared target, including a target whose
-traced orientation angle differs from the source's. `resample` keeps its own
-contract for the same image: it samples the reconstruction at the target centers,
-on rotated grids too, and returns a density.
-
-The read of a `linear` density smooths it: at the native pitch a pixel collects
-1/8, 3/4 and 1/8 of three neighboring samples along each axis. A product that is
-band-limited at its table pitch is read more accurately as `cubic_spline`.
+margins from the pixel corners.
 
 #### The cubic spline
 
@@ -610,37 +580,16 @@ The spline interpolates the samples, with coefficients that are a linear map of
 the table alone: the not-a-knot end condition makes the third derivative
 continuous at the second and the second-to-last sample. It reproduces cubic
 polynomials over the whole footprint. It suits products that are band-limited
-at the table pitch, including tables cut off inside a bright field, such as a
-coronagraph stellar map. On a pupil-limited speckle field with power up to the
-band edge, read between 3 and 26 lambda/D from a table at 0.25 lambda/D, the
-read is wrong by about 0.05 percent of the pixel value at the median and 0.3
-percent at the 95th percentile, over pixel pitches from 0.125 to 0.75 lambda/D.
-With float32 tables the read moves by less than 1e-6 of the pixel value, both when the
-matrices are built on the host in float64 and cast, and when a traced pixel
-scale (a wavelength node) builds them with JAX in float32.
+at the table pitch, including tables cut off inside a bright field, such as the
+image of a star behind a coronagraph.
 
 Its limits:
 
 - Every coefficient depends on every sample, with a weight that falls by about
-  0.268 per cell, so pixels near the table edge depend on the end condition. On
-  a public stellar map tabulated at 0.25 lambda/D, replacing the not-a-knot
-  condition by a mirror or a zero closure changes a pixel by at most the
-  amounts below (over pitches from 0.125 to 0.5 lambda/D; the largest values
-  are at 0.125), and the sum over the supported pixels by up to 1.5e-4.
-
-  | Distance from the table edge | Largest change |
-  |---|---|
-  | 2 to 3 cells | 13 percent |
-  | 3 to 4 cells | 6.2 percent |
-  | 4 to 6 cells | 4.6 percent |
-  | 6 to 8 cells | 0.55 percent |
-  | 8 to 12 cells | 0.09 percent |
-
+  0.268 per cell, so pixels near the table edge depend on the end condition.
 - A hard edge rings. Across a step the spline overshoots by up to 8 percent of
   the step and, beyond 2 cells, is less accurate than the Keys cubic, which is
   exact there. A product with a hard edge or a zero-filled data mask declares
-  `linear` or `cubic`, never `cubic_spline`: zero-filling a stellar map beyond a
-  straight mask edge moves the spline read by 2.7 percent 2 to 3 cells from the
-  mask and by 0.8 percent 3 to 4 cells from it, where the Keys read is unchanged.
+  `linear` or `cubic`, never `cubic_spline`.
 - Like any cubic it can undershoot below zero next to a steep wall. A consumer
   that needs a positive value applies its own floor.

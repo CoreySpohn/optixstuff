@@ -22,7 +22,7 @@ flowchart TB
     corono["<b>coronagraphoto</b><br/>2D image simulation"]
 
     physopt -- PSF tables --> provider
-    provider -- AbstractCoronagraph --> optix
+    provider -- AbstractOptics --> optix
     optix --> jaxedith
     optix --> corono
 ```
@@ -49,8 +49,8 @@ pip install optixstuff
 - Wavefront propagation belongs to [dLux](https://github.com/LouisDesdoigts/dLux) and
   [HCIPy](https://github.com/ehpor/hcipy), or to
   [physicaloptix](https://physicaloptix.readthedocs.io/en/latest/).
-- Image providers implement {class}`~optixstuff.AbstractCoronagraph`; optixstuff owns the contract
-  and the scalar performance models, not the PSF interpolation.
+- Image providers implement {class}`~optixstuff.optics.AbstractOptics`; optixstuff owns the
+  contract, not the PSF interpolation.
 - Stars, planets, disks and zodiacal light live in
   [skyscapes](https://skyscapes.readthedocs.io/en/latest/).
 - Images and count rates come from coronagraphoto, and exposure-time variants and conventions from

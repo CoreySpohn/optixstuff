@@ -40,7 +40,7 @@ styles = ep.style.SourceStyles(
 ## The role of optixstuff
 
 `optixstuff` provides **composable hardware objects** (pupil,
-throughput elements, coronagraph backend, detector) and three containers
+throughput elements, detector) and three containers
 that bundle them: a `Telescope` (the pupil and the throughput every mode
 shares), named `Instrument` configurations (what one observing mode adds
 to the telescope) and an `Observatory` that holds one telescope and its
@@ -55,7 +55,7 @@ One screen maps who owns what and which call takes which:
 |---|---|---|---|
 | `AbstractPupil` (`SimplePupil`, `SegmentedPupil`) | collecting area, diameters, optional `pupil_id` | you | `Telescope` |
 | `Telescope` | one pupil, the shared mirror-coating train | you | `Observatory` |
-| `Instrument` | one named configuration: its train, coronagraph, detector, disperser, flux scale, warm emission | you | `Observatory` |
+| `Instrument` | one named configuration: its train, detector, disperser, flux scale, warm emission | you | `Observatory` |
 | `Observatory` | one telescope, the tuple of configurations, the optional observer (the telescope's trajectory) | you | `Observatory.select(name)` |
 | `SelectedInstrument` | two references, a telescope and one configuration; no leaf of its own | `observatory.select(name)` | rate, image and exposure-time calls |
 
@@ -87,9 +87,6 @@ flowchart TB
     ST[TransmissiveElement]
     AP[AbstractPupil]
     SP[SimplePupil]
-    AC[AbstractCoronagraph]
-    IMG[AbstractImagingCoronagraph]
-    SCENE[AbstractSceneCoronagraph]
     AD[AbstractDetector]
     ID[IdealDetector]
     D[Detector]
@@ -101,8 +98,6 @@ flowchart TB
     AUE --> CT
     AUE --> ST
     AP --> SP
-    AC --> IMG
-    IMG --> SCENE
     AD --> ID
     AD --> D
 
@@ -112,12 +107,11 @@ flowchart TB
     OP -.-> OBS
     CT -.-> OP
     ST -.-> OP
-    AC -.-> OP
     ID -.-> OP
     D -.-> OP
 ```
 
-Five families of abstract base + concrete implementations, composed
+Four families of abstract base + concrete implementations, composed
 into a `Telescope` and named `Instrument` configurations, held by one
 `Observatory`:
 
@@ -125,7 +119,6 @@ into a `Telescope` and named `Instrument` configurations, held by one
 |---|---|---|
 | Pupil geometry | `AbstractPupil` | `SimplePupil`, `SegmentedPupil` |
 | Throughput-affecting element | `AbstractOpticalElement` | `ConstantThroughput`, `TransmissiveElement` |
-| Coronagraph backend | `AbstractCoronagraph` | `AbstractTableCoronagraph` providers, `MultiBandCoronagraph` |
 | Detector | `AbstractDetector` | `IdealDetector`, `Detector` |
 | Composition containers | (none) | `Telescope`, `Instrument`, `Observatory` |
 
@@ -269,7 +262,6 @@ This sketch lists the fields in a readable order and is not the class definition
 import equinox as eqx
 from jaxtyping import Array
 from optixstuff import (
-    AbstractCoronagraph,
     AbstractDetector,
     AbstractDisperser,
     AbstractOpticalElement,
@@ -279,15 +271,13 @@ from optixstuff import (
 class Instrument(eqx.Module):
     name: str  # unique in the observatory, a valid model-path key
     attenuating_elements: tuple[AbstractOpticalElement, ...] = ()
-    coronagraph: AbstractCoronagraph | None = None
     detector: AbstractDetector
     disperser: AbstractDisperser | None = None
     flux_scale: Array = 1.0  # dimensionless flux calibration
     # every field after name is keyword-only
 ```
 
-The disperser slot is optional: a disperser marks an IFS configuration. A
-configuration with no coronagraph is a curve-only configuration.
+The disperser slot is optional: a disperser marks an IFS configuration.
 
 Callers do not read a configuration directly. `observatory.select(name)`
 returns a `SelectedInstrument`, a view that holds exactly two references (the
@@ -304,13 +294,8 @@ there are. The view answers the quantities the readers use.
   the dimensionless absolute flux calibration, one by default, linear in every
   rate
 - `detector.quantum_efficiency(wavelength_nm)`: detector QE at that wavelength
-- `spectral_breaks_nm()`: union of the telescope, element, coronagraph,
-  detector and disperser breaks for host quadrature construction
-- `coronagraph`: the configuration's coronagraph bound to the telescope with
-  `for_telescope`, which refuses a product whose lambda/D frame has another
-  diameter than the pupil or whose declared `pupil_id` differs from the
-  pupil's; two unknown identifiers are not a match (`pupil_match` reports
-  `"unverified"`)
+- `spectral_breaks_nm()`: union of the telescope, element, detector and
+  disperser breaks for host quadrature construction
 - `owner_path(attribute)`: where the accessor reads, relative to the
   observatory, such as `instruments[imager].detector`, for fit footprints
 
@@ -318,8 +303,7 @@ The detector, and every other component of a configuration, is read through the
 view in library code, so a later change to where a component lives touches no
 consumer.
 
-Edit an observatory with `eqx.tree_at`, then select. A raw assignment is not
-revalidated until the next `select`, which repeats the pupil checks. Let's give the telescope a
+Edit an observatory with `eqx.tree_at`, then select. Let's give the telescope a
 larger collecting area and compare the two configurations before and after.
 
 ```{code-cell} ipython3
@@ -369,7 +353,7 @@ table's span. A renderer checks a concrete event time against that span and
 refuses one outside it; a traced time cannot be checked, so the caller checks
 it on the host before the trace.
 
-Two configurations built from one detector (or coronagraph) object hold
+Two configurations built from one detector object hold
 independent copies of its leaves: changing the detector of one leaves the other
 unchanged. The container does not own simulation logic; it just holds hardware.
 Simulators (coronagraphoto, jaxEDITH) consume the view, query its throughput and
@@ -568,70 +552,11 @@ plt.show()
 print(f"circumscribed {segmented.circumscribed_diameter_m:.2f} m, inscribed {segmented.inscribed_diameter_m:.2f} m")
 ```
 
-Select the model for a wavelength with `coronagraph_at(wavelength_nm)`. An imaging model's
-`at_wavelength(wavelength_nm)` returns its `source_grid`, `stellar_grid` and
-`sky_grid`. Source offsets and stellar diameters use their respective native
-frames. The target grid defines the output units, frame and pixel centers.
-
-`source_psfs` returns an image and a validity flag for each source.
-`stellar_map` returns the finite-star image, and `uniform_sky_map` describes
-extended illumination.
-A scene-capable band provides `render_scene(scene, wavelength_nm, grid=target)`.
-The result includes a validity flag covering every illuminated position.
-
-| Product | Image measure | Image quantity |
-|---|---|---|
-| PSFs and stellar maps on a requested grid | `Measure.integral()` | `stellar_flux_fraction` |
-| Uniform-sky map | `Measure.intensive()` | `transmission` |
-| Extended scene | `Measure.integral()` | Input scene quantity |
-
-Transmission is dimensionless. A native PSF table retains the sampling declared
-by its producer. A requested grid receives the fraction of unocculted source
-flux collected by each pixel.
-
-`PerformanceCurves` is the coronagraph characterization: a record of profiles
-on one lambda/D axis for one aperture rule, built by `performance_curves`.
-No simulation reads it from the coronagraph slot; a provider that stores records
-hands them out as data, and `record.evaluate(name, separation_lod)` is the one
-read; the leakage fields and `raw_contrast` also take `stellar_diameter_lod` (see
-below). `leakage_density_lod2` is already per square lambda/D; no pixel-area
-correction belongs in consumers. Post-processing may divide that density, or raw
-contrast, by `ppf`; `optixstuff.PostProcessing.speckle_residual_fraction` owns the
-residual. No noise floor is a coronagraph property.
-For table images, `stellar_map(..., grid=None)` and `source_psfs(..., grid=None)`
-return native samples and product metadata. An explicit grid requests pixel
-integration, including at native pitch.
-The record's contrast identity holds at measured knots; `PerformanceCurves`
-interpolates the five fields in their declared spaces independently between knots.
-The leakage fields and `raw_contrast` carry one profile per stellar diameter of
-the product (`stellar_diameters_lod`, in the record's lambda/D, shape `(K, S)`),
-so a star's size is part of the read: `evaluate` interpolates the log profile
-between diameters with a cubic spline on the measured diameter axis. Range
-checks, knot matches, and interval selection use float32 coordinate resolution. The measured diameters must remain distinct on that grid.
-A query matching a knot uses that row and its separation slope. Between knots
-the polynomial uses the query at working precision.
-
-The shipped product tabulates 12 stellar diameters, from 0 and 0.001 to
-1.0 lambda/D, doubling the diameter between positive knots. In the diameter
-benchmark, the curves route agreed with the image route to 0.14 percent at
-0.045, 0.5 percent at 0.09, 3.8 percent at 0.18, 10 percent at 0.36 and
-19 percent at 0.71 lambda/D, for separations of 2.9 to 11 lambda/D. The maps
-supply values at the knots, so the larger between-knot residuals limit the
-comparison. A Sun at 10 pc is 0.032 lambda/D at 1 micron. A diameter beyond
-the last knot raises. At the tabulated diameters the record agrees with the
-ring mean of that plane to 0.14 percent up to 0.126 lambda/D and 0.6 percent
-from 0.25 lambda/D. A record prepared from one stellar image holds one profile
-and serves only a star of that diameter.
-
-`bandpass` is a `optixstuff.spectral.Band` or `None` for unknown coverage;
-each child of a multiband model must declare its interval. The first child
-covering the requested wavelength supplies the model, including at a shared
-edge. Dispatch rounds both coordinates to the float32 wavelength grid before
-applying the wavelength merge rule (strictly less than four spacings, with a
-1e-9 nm floor). For a single-wavelength product, band dispatch uses the mean
-of the two rounded observing-band edges. For a band-averaged product whose
-original edges satisfy the merge rule, no positive-width tile fits. A point
-observation is allowed, as is an explicit wide-band override.
+An optic turns the light of a scene into an image. Its contract is
+`optixstuff.optics.AbstractOptics`: one linear map from light on the sky to a density
+per square arcsecond in the focal plane, sampled on the `grid` that the optic states.
+A table of delivered images (`TableOptics` of yippy) and a live propagation
+(physicaloptix) keep the same contract, so a camera does not know which one it holds.
 
 ### Starlight that answers a wavefront
 
@@ -665,8 +590,7 @@ reports `NONFINITE`. A change of energy or uniform pitch through
 uses a fresh tolerance (zero by default). Native coordinates describe
 lambda/D at each node: its angular basis is `grid.basis * grid.frame.lod_to_arcsec(node_nm)`.
 Convert each node grid with `grid.to_arcsec(node_nm)` before resampling to a
-fixed detector. The same Frame conversion applies to native coronagraph
-products, whose stored reference grid remains explicit.
+fixed detector.
 
 A camera reads the star of a response through an optic: `star_of(response, rest,
 reach_nm)` of `optixstuff.delivered_star` puts it in front of `rest`, the optic for

@@ -8,12 +8,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from conftest import GaussianTableCoronagraph, make_instrument, make_telescope
 from hwoutils import model_paths
 from hwoutils.constants import c, h, k_B
 from hwoutils.epoch import Epoch
 from hwoutils.leaves import as_float_leaf
-from hwoutils.provenance import StampMismatchError
 from hwoutils.testing import ulps
 from orbix.observatory import GeocentricObserver
 
@@ -50,23 +48,6 @@ def _two_filters():
             _config("blue", (ox.ConstantThroughput(0.25),), flux_scale=2.0),
         ),
     )
-
-
-def _with_pupil_id(pupil_id, bound=False, **kwargs):
-    """Table coronagraph that declares ``pupil_id``, optionally returning a copy."""
-
-    class Declared(GaussianTableCoronagraph):
-        @property
-        def pupil_id(self):
-            return pupil_id
-
-        if bound:
-
-            def for_telescope(self, telescope):
-                super().for_telescope(telescope)
-                return jax.tree.map(lambda leaf: leaf, self)
-
-    return Declared(**kwargs)
 
 
 @vv.case("observatory", "code-verification")
@@ -252,57 +233,10 @@ def test_t6_field_radius_follows_the_configuration_hook():
     assert built.pieces == Quadrature.build((wide,), field_lod=7.0).pieces
 
 
-class _Served(GaussianTableCoronagraph):
-    """The coronagraph a telescope is served: band averaged over 480 to 520 nm."""
-
-
-class _Raw(GaussianTableCoronagraph):
-    """A stored coronagraph that the telescope serves as a different object."""
-
-    def for_telescope(self, telescope):
-        super().for_telescope(telescope)
-        return _Served(bandpass=Band(480.0, 520.0), band_averaged=True)
-
-
-def test_hooks_take_the_view_and_read_every_component_from_it():
-    """Fails if a hook reads a component from ``self`` or is not handed the view.
-
-    Exact (identity and set membership). The stored coronagraph differs from
-    the one the view serves in its breaks and in its band-averaged verdict, so
-    a read from ``self`` returns the stored breaks and accepts a wide band. An
-    override receives the same view the caller holds.
-    """
-    seen = []
-
-    class Reader(ox.Instrument):
-        def spectral_field_lod(self, band, *, selected):
-            seen.append((self.coronagraph, selected))
-            return 7.0
-
-    detector = _detector()
-    stored = _Raw(bandpass=Band(450.0, 550.0), band_averaged=False)
-    observatory = ox.Observatory(
-        ox.Telescope(_pupil()),
-        (Reader("a", detector=detector, coronagraph=stored),),
-    )
-    view = observatory.select("a")
-    assert view.spectral_field_lod(Band(450.0, 550.0)) == 7.0
-    ((own, received),) = seen
-    assert own is stored and isinstance(received, ox.SelectedInstrument)
-    assert isinstance(received.coronagraph, _Served)
-    breaks = view.spectral_breaks_nm()
-    assert {480.0, 520.0} <= set(breaks.tolist())
-    assert not {450.0, 550.0} & set(breaks.tolist())
-    view.check_bands((Band(480.0, 520.0),))
-    with pytest.raises(ValueError, match="Observing band"):
-        view.check_bands((Band(400.0, 800.0),))
-    assert view.attenuating_elements == ()
-
-
 def test_hooks_refuse_a_bare_instrument_as_the_view():
     """Fails if a hook accepts anything but the view returned by ``select``.
 
-    Exact (a refusal): each of the five hooks raises the shared ``TypeError``
+    Exact (a refusal): each of the four hooks raises the shared ``TypeError``
     for an ``Instrument`` passed as ``selected``.
     """
     instrument = _config("a")
@@ -311,120 +245,10 @@ def test_hooks_refuse_a_bare_instrument_as_the_view():
         lambda: instrument.spectral_breaks_nm(selected=instrument),
         lambda: instrument.effective_area_m2(550.0, selected=instrument),
         lambda: instrument.thermal_photon_rate_per_sr(550.0, selected=instrument),
-        lambda: instrument.check_bands((Band(450.0, 550.0),), selected=instrument),
     )
     for call in calls:
         with pytest.raises(TypeError, match=r"Observatory\.select\(name\)"):
             call()
-
-
-@vv.case("observatory", "code-verification")
-def test_t7_curve_only_configuration():
-    """Fails if no coronagraph breaks construction, the field or the verdict.
-
-    Truth: with no coronagraph the field uses the circumscribed pupil diameter
-    (closed form, 2 ULP) and nothing verifies the prescription.
-    """
-    observatory = ox.Observatory(ox.Telescope(_pupil(8.0)), (_config("curves"),))
-    view = observatory.select("curves")
-    assert view.coronagraph is None
-    assert view.pupil_match == "unverified"
-    expected = 0.5 * np.hypot(64, 96) * 0.01 / (500.0 * 1e-9 / 8.0 * 180 / np.pi * 3600)
-    np.testing.assert_allclose(
-        view.spectral_field_lod(Band(450.0, 550.0)),
-        expected,
-        rtol=0,
-        atol=float(ulps(2, expected)),
-    )
-
-
-@vv.case("observatory", "code-verification")
-def test_t8_frame_mismatch_names_the_configuration():
-    """Fails if a coronagraph frame 1 percent off the pupil is accepted.
-
-    Contract test, exact. The diameter is a static host value, so the check is
-    never skipped: the same build under ``jit`` with a traced collecting area
-    raises at trace time as well.
-    """
-    coronagraph = GaussianTableCoronagraph(diameter_m=6.06)
-    with pytest.raises(ValueError, match="instrument 'imager' coronagraph"):
-        ox.Observatory(
-            ox.Telescope(_pupil(6.0)), (_config("imager", coronagraph=coronagraph),)
-        )
-
-    @jax.jit
-    def traced(area):
-        pupil = ox.SimplePupil(circumscribed_diameter_m=6.0, collecting_area_m2=area)
-        observatory = ox.Observatory(
-            ox.Telescope(pupil), (_config("imager", coronagraph=coronagraph),)
-        )
-        return observatory.select("imager").effective_area_m2(550.0)
-
-    with pytest.raises(ValueError, match="instrument 'imager' coronagraph"):
-        traced(jnp.asarray(AREA))
-
-
-@vv.case("observatory", "code-verification")
-def test_t9_multiband_children_are_all_bound():
-    """Fails if a multiband product binds only its reference child.
-
-    Contract, exact identity. All children matched returns ``self``. A second
-    child whose binding returns a distinct object lands in slot 1 and the first
-    child stays in slot 0. A child of the wrong diameter raises when the
-    product is bound directly.
-    """
-    telescope = make_telescope(6.0)
-    first = GaussianTableCoronagraph(bandpass=Band(450.0, 550.0))
-    plain = ox.MultiBandCoronagraph(
-        [first, GaussianTableCoronagraph(bandpass=Band(550.0, 650.0))]
-    )
-    assert plain.for_telescope(telescope) is plain
-    second = _with_pupil_id(None, bound=True, bandpass=Band(550.0, 650.0))
-    mixed = ox.MultiBandCoronagraph([first, second])
-    result = mixed.for_telescope(telescope)
-    assert result is not mixed
-    assert result.coronagraphs[0] is first
-    assert result.coronagraphs[1] is not second
-    assert result.reference_wavelength_nm == mixed.reference_wavelength_nm
-    wrong = ox.MultiBandCoronagraph(
-        [first, GaussianTableCoronagraph(diameter_m=6.06, bandpass=Band(550.0, 650.0))]
-    )
-    with pytest.raises(ValueError, match="frame"):
-        wrong.for_telescope(telescope)
-
-
-@vv.case("observatory", "code-verification")
-def test_t10_pupil_identity_outcomes():
-    """Fails if known, unknown or conflicting identifiers are mixed up.
-
-    The comparison table of the provenance stamps, exact: equal known is
-    matched, known different raises with both identifiers, either side unknown
-    or both unknown is unverified.
-    """
-
-    def verdict(coronagraph_id, pupil_id):
-        observatory = ox.Observatory(
-            ox.Telescope(_pupil(pupil_id=pupil_id)),
-            (_config("a", coronagraph=_with_pupil_id(coronagraph_id)),),
-        )
-        return observatory.select("a").pupil_match
-
-    assert verdict("v1", "v1") == "matched"
-    assert verdict(None, "v1") == "unverified"
-    assert verdict("v1", None) == "unverified"
-    assert verdict(None, None) == "unverified"
-    with pytest.raises(StampMismatchError, match=r"v1.*v2|v2.*v1"):
-        verdict("v1", "v2")
-    multi = ox.MultiBandCoronagraph(
-        [
-            _with_pupil_id("v1", bandpass=Band(450.0, 550.0)),
-            _with_pupil_id("v1", bandpass=Band(550.0, 650.0)),
-        ]
-    )
-    selected = ox.Observatory(
-        ox.Telescope(_pupil(pupil_id="v1")), (_config("a", coronagraph=multi),)
-    ).select("a")
-    assert selected.pupil_match == "matched"
 
 
 @vv.case("observatory", "code-verification")
@@ -510,7 +334,6 @@ def test_t12_the_view_owns_nothing():
         for attribute, owner in (
             ("", view.instrument),
             ("detector", view.detector),
-            ("coronagraph", None),
             ("disperser", None),
             ("warm_emission", None),
             ("flux_scale", view.flux_scale),
@@ -598,26 +421,6 @@ def test_t15_pupil_diameters_and_identifier():
 
 
 @vv.case("observatory", "code-verification")
-def test_t16_replacing_the_pupil_replaces_the_identity():
-    """Fails if the identity is stored away from the pupil it names.
-
-    Contract, exact. Two pupils of equal diameter and different identifiers:
-    swapping the pupil with ``eqx.tree_at`` turns a matched coronagraph into a
-    ``StampMismatchError`` at ``select``, with no second write.
-    """
-    coronagraph = _with_pupil_id("v1")
-    observatory = ox.Observatory(
-        ox.Telescope(_pupil(pupil_id="v1")), (_config("a", coronagraph=coronagraph),)
-    )
-    assert observatory.select("a").pupil_match == "matched"
-    swapped = eqx.tree_at(
-        lambda o: o.telescope.pupil, observatory, _pupil(pupil_id="v2")
-    )
-    with pytest.raises(StampMismatchError, match=r"instruments\[a\]\.coronagraph"):
-        swapped.select("a")
-
-
-@vv.case("observatory", "code-verification")
 def test_t17_geometry_reads_follow_the_resolved_detector():
     """Fails if a hook reads the configuration's inline detector.
 
@@ -696,13 +499,6 @@ def test_t19_thermal_dtype_is_the_same_with_and_without_emission():
         stored = telescope.pupil.collecting_area_m2
         assert zero.dtype == emitted.dtype == jnp.result_type(wavelength, stored, 1.0)
     assert isinstance(off.spectral_field_lod(Band(450.0, 550.0)), float)
-
-
-def test_make_instrument_fixture_builds_one_imager():
-    """Fails if the shared fixture stops building one configuration named imager."""
-    observatory = make_instrument(GaussianTableCoronagraph())
-    assert observatory.names == ("imager",)
-    assert observatory.select("imager").pupil_match == "unverified"
 
 
 def test_telescope_breaks_are_a_sorted_unique_float64_array():
@@ -844,8 +640,8 @@ def test_image_reads_equal_the_hand_listed_paths_of_an_imaging_view():
     """Fails if a part of the telescope or the configuration drops out of the reads.
 
     Exact set equality with the paths the consumers listed by hand: the detector,
-    pupil, both element trains, warm emission and flux scale. The
-    coronagraph and an absent disperser are not listed, and every path resolves.
+    pupil, both element trains, warm emission and flux scale. An absent disperser
+    is not listed, and every path resolves.
     """
     observatory = _two_filters()
     for name in observatory.names:
@@ -932,16 +728,6 @@ class _Surface(ox.AbstractSurface):
     values: jax.Array
 
 
-class _SurfaceUser(GaussianTableCoronagraph):
-    """A table coronagraph that declares it takes the telescope surface."""
-
-    consumes_telescope_surface = True
-
-
-def _surface_user():
-    return _SurfaceUser()
-
-
 def test_telescope_surface_defaults_to_none_is_keyword_only_and_is_read():
     """Fails if the surface leaks into the positional signature or drops from the reads.
 
@@ -957,30 +743,7 @@ def test_telescope_surface_defaults_to_none_is_keyword_only_and_is_read():
     surface = _Surface(jnp.ones(3))
     telescope = ox.Telescope(_pupil(), surface=surface)
     assert telescope.surface is surface
-    config = ox.Instrument(
-        "red", coronagraph=_surface_user(), detector=_detector(), flux_scale=1.0
-    )
-    view = ox.Observatory(telescope, (config,)).select("red")
+    view = ox.Observatory(telescope, (_config("red"),)).select("red")
     assert "telescope.surface" in view.image_reads()
     plain = ox.Observatory(ox.Telescope(_pupil()), (_config("red"),)).select("red")
     assert not any("surface" in path for path in plain.image_reads())
-
-
-def test_a_surface_nothing_consumes_is_refused_at_select():
-    """Fails if a surface is silently ignored by a coronagraph that cannot use it.
-
-    Exact: select raises ValueError naming the instrument and the coronagraph
-    class for a table coronagraph (flag False), and passes for one that sets
-    ``consumes_telescope_surface``; an unset surface refuses nothing.
-    """
-    telescope = ox.Telescope(_pupil(), surface=_Surface(jnp.ones(3)))
-    plain = ox.Instrument(
-        "red", coronagraph=_with_pupil_id(None), detector=_detector(), flux_scale=1.0
-    )
-    with pytest.raises(ValueError, match=r"'red'.*does not consume"):
-        ox.Observatory(telescope, (plain,)).select("red")
-    user = ox.Instrument(
-        "red", coronagraph=_surface_user(), detector=_detector(), flux_scale=1.0
-    )
-    assert ox.Observatory(telescope, (user,)).select("red").coronagraph is not None
-    ox.Observatory(ox.Telescope(_pupil()), (plain,)).select("red")

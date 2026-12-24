@@ -1,10 +1,6 @@
-"""Tests for ``__repr__`` methods and the Instrument pytree."""
+"""Tests for ``__repr__`` methods."""
 
 from __future__ import annotations
-
-import equinox as eqx
-import pytest
-from conftest import make_instrument, make_telescope, table_coronagraph
 
 import optixstuff as ox
 
@@ -52,7 +48,6 @@ class TestReprs:
                 ox.ConstantThroughput(throughput=0.9, name="m1"),
                 ox.ConstantThroughput(throughput=0.8, name="m2"),
             ),
-            coronagraph=table_coronagraph(),
             detector=simple_detector,
         )
         s = repr(path)
@@ -62,48 +57,13 @@ class TestReprs:
         assert any(line.startswith("  attenuating_elements:") for line in lines)
         assert any(line.startswith("    [0]") for line in lines)
         assert any(line.startswith("    [1]") for line in lines)
-        assert any(line.startswith("  coronagraph:") for line in lines)
         assert any(line.startswith("  detector:") for line in lines)
 
     def test_optical_path_empty_attenuating_chain(self, simple_pupil, simple_detector):
         path = ox.Instrument(
             "imager",
             attenuating_elements=(),
-            coronagraph=table_coronagraph(),
             detector=simple_detector,
         )
         s = repr(path)
         assert "attenuating_elements: ()" in s
-
-
-class TestInstrument:
-    """Verify the hardware record is a usable pytree."""
-
-    def test_path_is_a_pytree(self):
-        path = make_instrument(table_coronagraph())
-        # eqx.tree_at can walk it (sanity check that nothing is non-pytree).
-        leaves = eqx.filter(path, eqx.is_array)
-        assert leaves is not None
-
-    def test_pupil_must_match_the_coronagraph_frame(self):
-        coro = table_coronagraph()
-        with pytest.raises(ValueError, match="frame"):
-            ox.Observatory(
-                make_telescope(8.0),
-                (
-                    ox.Instrument(
-                        "imager",
-                        coronagraph=coro,
-                        detector=ox.IdealDetector(
-                            pixel_scale_arcsec=0.01, shape=(8, 8)
-                        ),
-                    ),
-                ),
-            )
-        assert make_instrument(coro).select("imager").coronagraph is coro
-
-    def test_public_check_names_the_source(self):
-        coro = table_coronagraph()
-        pupil = ox.SimplePupil(circumscribed_diameter_m=8.0, collecting_area_m2=28.0)
-        with pytest.raises(ValueError, match="differs from the curves"):
-            ox.check_pupil_matches_frame(pupil, coro.frame, source="curves")
