@@ -17,9 +17,14 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.constants import rad2arcsec
 from hwoutils.conversions import lambda_d_to_arcsec
-from hwoutils.leaves import as_float_leaf, is_concrete, optional, require_range
+from hwoutils.leaves import (
+    as_float_leaf,
+    is_concrete,
+    optional,
+    require_increasing,
+    require_range,
+)
 from jaxtyping import Array, ArrayLike
 from priorities import correlation
 
@@ -84,13 +89,11 @@ class WavefrontError(eqx.Module):
             raise ValueError("expected one memory, and one settling time or None")
         if settle is not None and is_concrete(settle) and not 0 < settle < jnp.inf:
             raise ValueError(f"settle_s must be above 0 and finite, got {settle}")
-        if is_concrete((self.tau_s, places)):
-            if not self.tau_s > 0:
-                raise ValueError(f"tau_s must be above 0, got {self.tau_s}")
-            if places is not None and (
-                not places.size or places[0] < 0 or not np.all(np.diff(places) > 0)
-            ):
-                raise ValueError("cycles_per_m must increase from 0 or above")
+        if is_concrete(self.tau_s) and not self.tau_s > 0:
+            raise ValueError(f"tau_s must be above 0, got {self.tau_s}")
+        if places is not None:
+            require_increasing("cycles_per_m", places)
+            require_range("cycles_per_m", places, 0.0)
 
     def at(self, cycles_per_m: Array) -> tuple[Array, Array]:
         """Return the power of path and of amplitude at some frequencies."""
@@ -248,8 +251,8 @@ def fit_contrast(
     )
     if curve.shape != (() if even else places.shape):
         raise ValueError("expected one contrast, or one for each separation")
-    if np.any(np.diff(places) <= 0) or places[0] <= 0:
-        raise ValueError("separation_arcsec must increase, from above 0")
+    require_increasing("separation_arcsec", places)
+    require_range("separation_arcsec", places, 0.0, open_low=True)
 
     # A steep curve needs frequencies closer than its own points.
     if not even:
@@ -283,7 +286,7 @@ def fit_contrast(
     star = clear.fields(jnp.zeros(2), None, nodes, dense)
     peak = jnp.max(jnp.sum(jnp.abs(star) ** 2, axis=(0, 1)))
 
-    knots = places / (wavelength_nm * 1e-9 * rad2arcsec)
+    knots = places / lambda_d_to_arcsec(1.0, wavelength_nm, 1.0)
     hats = spread_power(
         lambda f: jnp.stack([jnp.interp(f, knots, one) for one in np.eye(len(knots))]),
         axis,
