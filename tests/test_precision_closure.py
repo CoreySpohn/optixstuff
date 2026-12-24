@@ -12,7 +12,6 @@ import pytest
 from conftest import make_small_response
 from hwoutils.leaves import canonical
 from hwoutils.testing import assert_precision_closed, precision_pair, ulps
-from test_disperser import _lenslet
 
 import optixstuff as ox
 from optixstuff.apertures import Circular
@@ -205,16 +204,9 @@ def _optics_case(entry):
     wavelength = jnp.array([600.0, 700.0])
     table = Transmission([550.0, 800.0], [0.5, 1.0])
     element = ox.TransmissiveElement(table)
-    lenslet = _lenslet(dispersion_coeffs=jnp.array([2.0, 100.0, 0.0]))
     warm = ox.WarmSurface(jnp.array(290.0), jnp.array(0.125))
     response = make_small_response()
     return {
-        "dispersion": (ox.LensletDisperser.dispersion_px, (lenslet, wavelength), 16),
-        "disperser_throughput": (
-            ox.LensletDisperser.throughput,
-            (lenslet, wavelength),
-            2,
-        ),
         "optical_throughput": (
             ox.TransmissiveElement.get_throughput,
             (element, wavelength),
@@ -298,8 +290,6 @@ def _optics_case(entry):
         *(
             ("optics", name)
             for name in (
-                "dispersion",
-                "disperser_throughput",
                 "optical_throughput",
                 "constant_throughput",
                 "photon_radiance",

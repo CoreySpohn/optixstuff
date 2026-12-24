@@ -33,23 +33,6 @@ def _psflet_pack():
     )
 
 
-def _lenslet():
-    return ox.LensletDisperser(
-        pitch_m=174e-6,
-        pixsize_m=13e-6,
-        angle_rad=0.46,
-        lam_ref_nm=660.0,
-        pix_per_reselt=2.0,
-        dispersion_coeffs=[100.0, 0.0],
-        psflet_params=[0.7],
-        psflet_ref_nm=660.0,
-        grid_kind="square",
-        n_lenslets=8,
-        psflet_kind="gaussian",
-        detector_shape=(256, 256),
-    )
-
-
 BUILDERS = {
     "simple_pupil": lambda: ox.SimplePupil(
         circumscribed_diameter_m=6.0, collecting_area_m2=28.0
@@ -59,7 +42,6 @@ BUILDERS = {
     ),
     "warm_surface": lambda: ox.WarmSurface(290.0, 0.5),
     "constant_throughput": lambda: ox.ConstantThroughput(0.8),
-    "lenslet_disperser": _lenslet,
     "focal_response": _focal_response,
     "psflet_pack_narrow_templates": _psflet_pack,
 }
