@@ -243,7 +243,7 @@ def test_resample_converts_the_band_limit_cutoff(step, expected):
     out = resample(image, PixelGrid.regular((4, 6), step, "arcsec"))
     assert out.reconstruction == "band_limited"
     np.testing.assert_allclose(out.cutoff_cycles_per_sample, expected, rtol=1e-12)
-    # The native grid keeps its tag exactly (on_grid reads route here).
+    # The native grid keeps its tag exactly.
     assert resample(image, image.grid).cutoff_cycles_per_sample == (0.2, 0.24)
 
 
