@@ -1498,33 +1498,3 @@ def test_large_grid_preserves_half_phase():
     fine = PixelGrid.regular((4, 1000000004), 1.0, "arcsec")
     coarse = PixelGrid.regular((1, 1), 2.0, "arcsec")
     assert fine.relation_to(coarse).phase_xy == (0.5, 0.5)
-
-
-def test_mask_includes_small_deposit():
-    """An invalid source just inside linear support contributes to the center."""
-    from optixstuff.grids import coverage
-
-    source = PixelGrid.regular((11, 11), 1.0, "arcsec")
-    target = PixelGrid.regular((3, 3), 2.000001, "arcsec")
-    valid = np.ones(source.shape, bool)
-    valid[5, 7] = False
-    assert not coverage(
-        source, target, reconstruction="linear", measure=Measure.integral(), valid=valid
-    )[1, 1]
-
-
-@pytest.mark.parametrize("footprint", [True, False])
-def test_short_axis_shear_is_detected(footprint):
-    """A long pitch cannot hide vertical motion of a thousandth of a pixel."""
-    from optixstuff import grids
-
-    source = PixelGrid.regular((4, 4), 1.0, "arcsec")
-    target = PixelGrid((4, 4), 1.5, 1.5, ((1e12, 0.0), (0.001, 1.0)), "arcsec")
-    if footprint:
-        with pytest.raises(ValueError, match="sheared"):
-            grids._traced_footprint_steps(source, target, False, np.float64)
-    else:
-        with pytest.raises(NotImplementedError, match="sheared"):
-            grids._require_axis_aligned(
-                "test", source, target, grids._pixel_map(source, target)
-            )

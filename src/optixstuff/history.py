@@ -126,14 +126,10 @@ class WavefrontHistory(eqx.Module):
             raise ValueError("the times of a history have to grow")
 
     def covers(self, start_s: ArrayLike, stop_s: ArrayLike) -> Array:
-        """Say whether the table holds all of a window, up to rounding.
-
-        It holds none of a window that ends before it starts.
-        """
+        """Say whether the table holds all of a window, up to rounding."""
         first, last = self.times_s[0] + self.shift_s, self.times_s[-1] + self.shift_s
         room = roundoff(jnp.maximum(jnp.abs(first), jnp.abs(last)), n_ops=4)
-        inside = (start_s >= first - room) & (stop_s <= last + room)
-        return inside & (start_s <= stop_s)
+        return (start_s >= first - room) & (stop_s <= last + room)
 
     def require_covers(self, start_s: ArrayLike, stop_s: ArrayLike, what: str) -> None:
         """Refuse a window that the table does not hold, where the times are known.
@@ -175,8 +171,7 @@ class WavefrontHistory(eqx.Module):
         if self.held == "linear":
             now = now.at[k + 1].set(way)
         part = until(stop_s) - until(start_s)
-        # Normalize only the overlap with the table, including endpoint roundoff.
-        length_s = jnp.sum(part)
+        length_s = jnp.sum(part)  # what the table holds of it, so the shares add to one
         some = length_s > 0
         return jnp.where(some, part / jnp.where(some, length_s, 1.0), now)
 

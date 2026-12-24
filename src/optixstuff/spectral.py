@@ -338,7 +338,7 @@ class Band:
     @property
     def geometric_center_nm(self) -> float:
         """Geometric band center sqrt(low_nm * high_nm) [nm]."""
-        return math.sqrt(self.low_nm) * math.sqrt(self.high_nm)
+        return math.sqrt(self.low_nm * self.high_nm)
 
     @property
     def width_nm(self) -> float:
@@ -1075,7 +1075,7 @@ class Quadrature(eqx.Module):
                 "Quadrature.digest is host-only: build the rule on the host, "
                 "outside jit, and read its digest there"
             )
-        state = hashlib.sha256(repr(self.nodes_nm.shape).encode())
+        state = hashlib.sha256()
         for band in self.bands:
             state.update(np.array([band.low_nm, band.high_nm]).tobytes())
         state.update(np.asarray(self.nodes_nm, dtype=float).tobytes())

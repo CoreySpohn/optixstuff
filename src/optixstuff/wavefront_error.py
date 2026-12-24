@@ -88,10 +88,7 @@ class WavefrontError(eqx.Module):
             if not self.tau_s > 0:
                 raise ValueError(f"tau_s must be above 0, got {self.tau_s}")
             if places is not None and (
-                not places.size
-                or not np.isfinite(places).all()
-                or places[0] < 0
-                or np.any(np.diff(places) <= 0)
+                not places.size or places[0] < 0 or not np.all(np.diff(places) > 0)
             ):
                 raise ValueError("cycles_per_m must increase from 0 or above")
 

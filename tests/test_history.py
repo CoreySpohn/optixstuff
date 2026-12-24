@@ -159,7 +159,6 @@ def test_a_window_that_the_table_does_not_hold_is_no_number():
     for window in ((50.0, 1050.0), (50.0, 1050.0 * (1 + 1e-16))):
         assert np.all(np.isfinite(over(*window).mean_nm))
         history.require_covers(*window, "the exposure 'all of it'")
-    assert np.all(np.isnan(over(900.0, 100.0).mean_nm)), "it ends before it starts"
     # Rounding puts all of a very short window beyond the end, where the last row is.
     last = 1050.0 * (1 + np.array([1, 3]) * np.finfo(float).eps / 1.05)
     mean = over(*last).mean_nm

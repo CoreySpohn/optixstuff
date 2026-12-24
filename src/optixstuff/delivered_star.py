@@ -94,11 +94,8 @@ class StarComparison(eqx.Module):
     @property
     def best(self) -> tuple[str, ...]:
         """The orientations that fit best, more than one where nobody can tell them."""
-        enough = (
-            np.asarray(self.likeness)
-            >= np.max(np.where(np.isfinite(self.likeness), self.likeness, -np.inf))
-            - _AS_LIKE
-        )
+        likeness = np.asarray(self.likeness)  # no number where an image is flat
+        enough = likeness >= np.nanmax(likeness) - _AS_LIKE
         return tuple(np.array(self.orientations)[enough].tolist())
 
     def __str__(self) -> str:
@@ -106,8 +103,6 @@ class StarComparison(eqx.Module):
         rows = zip(self.orientations, self.likeness, self.ratio, strict=True)
         lines = [f"{'delivery':36s} likeness  light over that of the table"]
         lines += [f"{name:36s} {like:8.3f}  {ratio:.3g}" for name, like, ratio in rows]
-        if not self.best:
-            return "\n".join([*lines, "No defined correlation."])
         first = int(np.nanargmax(np.asarray(self.likeness)))
         verdict = f"It fits best {' or '.join(self.best)}"
         if len(self.best) > 1:

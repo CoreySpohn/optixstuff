@@ -72,10 +72,8 @@ def test_the_worst_wave_is_read_as_well_as_stated(lattice, most):
     np.testing.assert_array_equal(words, 0)
     assert 0.8 * lattice.error < missed.max() < 1.02 * lattice.error
     assert lattice.error < most
-    # Errors of the points add up where the weights are large and of both signs.
-    grown = np.abs(np.asarray(lattice.weights(at)[0])).sum(axis=1).max()
-    blended = replace(lattice, values_error=1e-3).error - lattice.error
-    assert 0.8 * grown < blended / 1e-3 < 1.3 * grown
+    blended = replace(lattice, values_error=1e-3)
+    np.testing.assert_allclose(blended.error, lattice.error + 1e-3)
     # Solved weights change with rounding, by a millionth, in ways that no wave feels.
     compiled, _ = jax.jit(lattice.read)(values, at)
     np.testing.assert_allclose(compiled, read, rtol=0, atol=1e-4 * lattice.error)

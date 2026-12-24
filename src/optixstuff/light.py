@@ -1135,23 +1135,21 @@ class Lattice(eqx.Module):
     def error(self) -> float:
         """Largest error of a read, as a share of what a clear pupil gives at most.
 
-        It is that of the worst wave in the worst place. On top comes ``values_error``
-        times the largest sum of the sizes of the weights of a place, as errors of the
-        points may all add. No optic that only takes light away has a larger one. It is
-        worked out from the weights, and nobody has to state it.
+        It is that of the worst wave in the worst place, and ``values_error`` on top. No
+        optic that only takes light away has a larger one. It is worked out from the
+        weights, and nobody has to state it. ``values_error`` counts once. What in the
+        values is no wave grows in the read, as the class says.
         """
-        kept = grown = 1.0
+        kept = 1.0
         for axis, count in enumerate(self.grid.shape[::-1]):
             # With a margin every step is like the next. Without one the rim is worst.
             steps = 1 if self.half else max(count - 1, 1)
             at = self._margin + (np.arange(32 * steps) + 0.5) / 32
             at = np.minimum(at, count - 1 - self._margin)
             turn = 2j * np.pi * np.linspace(0, self._cycles(axis), 65)[:, None]
-            weights = self._along(at, axis, np)
-            grown *= np.abs(weights).sum(axis=1).max()
-            read = np.exp(turn * np.arange(count)) @ weights.T
+            read = np.exp(turn * np.arange(count)) @ self._along(at, axis, np).T
             kept *= 1 + np.abs(read - np.exp(turn * at)).max()
-        return self.values_error * float(grown) + float(kept - 1)
+        return self.values_error + float(kept - 1)
 
     @property
     def room_arcsec(self) -> float:
