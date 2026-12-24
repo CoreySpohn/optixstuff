@@ -69,7 +69,7 @@ assert planet.status.max() == 0  # every sample is known
   `starlight.Starlight`, `star_field.StarField`, `wavefront_error.WavefrontError`
 - **What was commanded** - `FramePlan`, `Pointing`
 - **Parts** - `SegmentedPupil`, `SimplePupil`, `Outline`, `Placement`, `WarmSurface`,
-  `LensletDisperser`, `PsfletPack`
+  `PsfletPack`
 
 [Architecture](https://optixstuff.readthedocs.io/en/latest/explanation/architecture.html)
 says who makes and who reads each of them.

@@ -6,8 +6,7 @@ is the flux falling in a unit detector pixel whose center sits at offset
 ``(dy, dx) = (offsets[iy], offsets[ix])`` px from the PSFlet centroid. A renderer
 places it at the dispersion-model centroid plus the optional ``centroids``
 correction. A measured pack can use its wavelength-calibrated centroid even
-when the template has a nonzero first moment. ``LensletDisperser.psflet_pack_path``
-points at the pack file.
+when the template has a nonzero first moment.
 
 The npz format requires ``format_version`` as the scalar integer ``2``.
 
@@ -16,7 +15,7 @@ The npz format requires ``format_version`` as the scalar integer ``2``.
   dy (rows) and dx (columns) axes of each plane.
 - ``wavelengths_nm``: ``(n_lam,)`` ascending tabulation wavelengths.
 - ``field_xy``: ``(n_field, 2)`` field-anchor positions in lenslet-index
-  coordinates; each lenslet uses its nearest anchor's templates.
+  coordinates.
 - ``template_origin``: required string declaring the template origin.
   ``"centroid"`` is the only origin supported by format 2.
 - ``centroids`` (optional): ``(n_field, n_lam, 2)`` per-anchor ``(dx, dy)``
