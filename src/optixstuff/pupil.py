@@ -3,7 +3,6 @@
 import abc
 import math
 from math import sqrt
-from operator import index
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -364,119 +363,63 @@ class SegmentedPupil(AbstractPupil):
 
     @property
     def outline(self) -> Outline:
-        """The exact edge of the open area in meters, one loop for each segment.
+        """The edge of the open area in meters, one loop for each segment.
 
-        Draw the entrance of an optic from it. The modes of the segments have the same
-        edges, and another drawing of the pupil under them, such as ``sample``, leaves
-        a wrong path in the cells on an edge.
+        The edges that face another segment have the name ``"gap"`` and the others
+        ``"rim"``, so ``outline.shares(grid, None, {"gap": -1e-3})`` is the pupil with
+        gaps that are 1 mm darker on each side. Draw the entrance of an optic from it:
+        the modes of the segments have the same edges.
         """
-        return Outline.from_loops(self._loops(), unit="m", frame="pupil")
+        loops, names = zip(*self._loops(), strict=True)
+        return Outline.from_loops(loops, unit="m", frame="pupil", names=sum(names, ()))
 
     @property
     def segment_outlines(self) -> tuple[Outline, ...]:
         """The loops of ``outline`` one by one, in the order of the centers."""
         return tuple(
-            Outline.from_loops([loop], unit="m", frame="pupil")
-            for loop in self._loops()
+            Outline.from_loops([loop], unit="m", frame="pupil", names=names)
+            for loop, names in self._loops()
         )
 
     def _loops(self):
-        """The six edges of each segment, counterclockwise."""
+        """The six edges of each segment, counterclockwise, and their names."""
         a, h = self.segment_point_to_point_m / 2, self.segment_flat_to_flat_m / 2
         corners = np.array(
             [(a, 0), (a / 2, h), (-a / 2, h), (-a, 0), (-a / 2, -h), (a / 2, -h)]
         )
-        for center in self.segment_centers_m:
+        centers = self.segment_centers_m
+        across = (
+            (corners + np.roll(corners, -1, axis=0)) / (2 * h) * self.segment_pitch_m
+        )
+        for center in centers:
             points = [tuple(point) for point in center + corners]
-            yield [
-                Segment(*ends)
-                for ends in zip(points, points[1:] + points[:1], strict=True)
-            ]
+            away = np.hypot(*(center + across - centers[:, None]).T)
+            faces = (away < h).any(axis=1)
+            yield (
+                [
+                    Segment(*ends)
+                    for ends in zip(points, points[1:] + points[:1], strict=True)
+                ],
+                tuple("gap" if near else "rim" for near in faces),
+            )
 
-    def amplitude(self, grid):
-        """Return the binary entrance mask from sample(grid).
+    def amplitude(self, grid: PixelGrid) -> Array:
+        """Return the open share of each sample, exact at the edges of the segments.
 
         Args:
             grid: Pupil grid in meters or circumscribed diameters.
 
         Returns:
-            Union of the segments at the pixel centers. The modes of the segments
-            need the exact shares of ``outline`` instead.
-        """
-        return self.sample(grid)
-
-    def sample(
-        self, grid: PixelGrid, *, subpixels: int = 1, per_segment: bool = False
-    ) -> Array:
-        """Sample the open area of closed flat-top hexagons at subcell midpoints.
-
-        Geometry is static host float64 so a change in field precision cannot
-        move a segment edge. Shared points belong to the first axial segment.
-
-        Args:
-            grid: Pupil pixels in meters or circumscribed diameters.
-            subpixels: Positive number of midpoint samples along each axis.
-            per_segment: Return the disjoint contributions in segment order.
-
-        Returns:
-            Open fractions (Y, X) or (segment, Y, X) at the collecting area
-            precision. Points place an edge to a share of a cell only. The exact
-            edges, which the modes of the segments follow, are in ``outline``.
+            Array of shape ``grid.shape`` at the precision of the collecting area. The
+            shares of single segments are those of ``segment_outlines``.
 
         Raises:
-            ValueError: For non-pupil units or invalid sampling.
+            ValueError: If the grid has another unit.
         """
-        if grid.unit not in ("pupil_diameter", "meter"):
-            raise ValueError("sample requires a pupil_diameter or meter grid")
-        if isinstance(subpixels, bool) or index(subpixels) < 1:
-            raise ValueError("subpixels must be a positive integer")
-        scale = self.circumscribed_diameter_m if grid.unit == "pupil_diameter" else 1.0
-        radius = self.segment_point_to_point_m / 2
-        height = self.segment_flat_to_flat_m / 2
-        ny, nx = grid.shape
-        (a, b), (c, d) = grid.basis
-        # Bound each segment in pixel coordinates, including partially lit cells.
-        corners = (
-            np.array(
-                [
-                    [-radius, -height],
-                    [-radius, height],
-                    [radius, -height],
-                    [radius, height],
-                ]
-            )
-            / scale
+        shares = self.outline.shares(
+            grid, pupil_diameter_m=self.circumscribed_diameter_m
         )
-        x, y = grid.centered_axes()
-        windows = []
-        for cx, cy in self.segment_centers_m:
-            dx, dy = grid._basis_inverse(
-                cx / scale + corners[:, 0], cy / scale + corners[:, 1]
-            )
-            ix = np.flatnonzero((x >= dx.min() - 1) & (x <= dx.max() + 1))
-            iy = np.flatnonzero((y >= dy.min() - 1) & (y <= dy.max() + 1))
-            windows.append((cx, cy, iy, ix))
-
-        counts = np.zeros((self.n_segments if per_segment else 1, ny, nx))
-        offsets = (np.arange(subpixels) + 0.5) / subpixels - 0.5
-        # Keep one subpixel phase at a time, independent of the refinement.
-        for oy in offsets:
-            for ox in offsets:
-                occupied = np.zeros(grid.shape, dtype=bool)
-                for k, (cx, cy, iy, ix) in enumerate(windows):
-                    cols = x[None, ix] + ox
-                    rows = y[iy, None] + oy
-                    u = np.abs((a * cols + b * rows) * scale - cx)
-                    v = np.abs((c * cols + d * rows) * scale - cy)
-                    inside = (v <= height) & (sqrt(3) * u + v <= 2 * height)
-                    window = np.ix_(iy, ix)
-                    if per_segment:
-                        counts[k][window] += inside & ~occupied[window]
-                    occupied[window] |= inside
-                if not per_segment:
-                    counts[0] += occupied
-        coverage = counts if per_segment else counts[0]
-        return jnp.asarray(coverage / subpixels**2, dtype=self.collecting_area_m2.dtype)
+        return shares.astype(self.collecting_area_m2.dtype)
 
     def __repr__(self):
         """Summarize aperture extents, segment count and collecting area.
