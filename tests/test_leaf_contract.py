@@ -12,11 +12,11 @@ from optixstuff.psflet_pack import TEMPLATE_ORIGIN, PsfletPack
 def _focal_response():
     grid = PixelGrid.focal(2, 0.25, Frame(500.0, 1.0, "circumscribed"))
     return ox.FocalResponse(
-        jnp.ones((2, 2)) * (1 + 0j),
         jnp.ones((1, 2, 2)) * (1 + 0j),
+        jnp.ones((1, 1, 2, 2)) * (1 + 0j),
         grid,
-        12.0,
-        500.0,
+        [12.0],
+        wavelengths_nm=[500.0],
         wavelength_law="opd",
     )
 
