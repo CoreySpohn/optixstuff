@@ -397,9 +397,9 @@ class Outline(eqx.Module):
     def _roots(self, xp, a: int, b: int, d, dtype, edges):
         ca, cb = self._curve(a, d, edges), self._curve(b, d, edges)
         if ca[0] == "line" and cb[0] == "line":
-            # Miter point from the nominal vertex: p + d (n1 + n2) / (1 + n1 . n2).
-            n1, n2 = ca[1], cb[1]
-            miter = (n1 + n2) / (1 + float(n1 @ n2))
+            # Miter point from the nominal vertex: p + 2 d (n1 + n2) / |n1 + n2|^2.
+            both = ca[1] + cb[1]
+            miter = 2 * both / (both @ both)
             point = _c(xp, self.vertices.values[b], dtype) + d * _c(xp, miter, dtype)
             return point, point
         if ca[0] == "circle" and cb[0] == "circle":

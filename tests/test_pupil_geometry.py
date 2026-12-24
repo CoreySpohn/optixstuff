@@ -140,6 +140,12 @@ def test_a_traced_or_array_diameter_is_refused_and_the_area_batches():
             circumscribed_diameter_m=jnp.full(2, 7.2),
             collecting_area_m2=jnp.full(2, 30.0),
         )
+    with pytest.raises(ValueError, match="at most the circumscribed one"):
+        SimplePupil(
+            circumscribed_diameter_m=6.0,
+            inscribed_diameter_m=7.0,
+            collecting_area_m2=30.0,
+        )
     batched = SimplePupil(
         circumscribed_diameter_m=7.2, collecting_area_m2=jnp.asarray([30.0, 31.0])
     )

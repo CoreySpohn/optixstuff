@@ -1389,6 +1389,8 @@ def test_padded_refinement_keeps_every_native_footprint_on_a_sheared_crop():
     padded = PixelGrid((3 + 2 * m, 4 + 2 * m), 0.25 + m, 1.5 + m, basis, "arcsec")
     fine = native.refined(q, m)
     assert fine.shape == (q * 7, q * 8)
+    # Rounding would move this axis by one bit, and grids are compared by their bits.
+    assert replace(native, center_x=0.1).padded(0) == replace(native, center_x=0.1)
     np.testing.assert_allclose(fine.pixel_area, native.pixel_area / q**2, rtol=1e-15)
     tol = float(ulps(4, 8.0))
 
@@ -1489,3 +1491,40 @@ def test_registration_tolerance_at_zero_centre(frame):
         replace(grid, unit="meter"),
     ):
         assert not grid.same_registration(other)
+
+
+def test_large_grid_preserves_half_phase():
+    """Index magnitude cannot change the fractional offset."""
+    fine = PixelGrid.regular((4, 1000000004), 1.0, "arcsec")
+    coarse = PixelGrid.regular((1, 1), 2.0, "arcsec")
+    assert fine.relation_to(coarse).phase_xy == (0.5, 0.5)
+
+
+def test_mask_includes_small_deposit():
+    """An invalid source just inside linear support contributes to the center."""
+    from optixstuff.grids import coverage
+
+    source = PixelGrid.regular((11, 11), 1.0, "arcsec")
+    target = PixelGrid.regular((3, 3), 2.000001, "arcsec")
+    valid = np.ones(source.shape, bool)
+    valid[5, 7] = False
+    assert not coverage(
+        source, target, reconstruction="linear", measure=Measure.integral(), valid=valid
+    )[1, 1]
+
+
+@pytest.mark.parametrize("footprint", [True, False])
+def test_short_axis_shear_is_detected(footprint):
+    """A long pitch cannot hide vertical motion of a thousandth of a pixel."""
+    from optixstuff import grids
+
+    source = PixelGrid.regular((4, 4), 1.0, "arcsec")
+    target = PixelGrid((4, 4), 1.5, 1.5, ((1e12, 0.0), (0.001, 1.0)), "arcsec")
+    if footprint:
+        with pytest.raises(ValueError, match="sheared"):
+            grids._traced_footprint_steps(source, target, False, np.float64)
+    else:
+        with pytest.raises(NotImplementedError, match="sheared"):
+            grids._require_axis_aligned(
+                "test", source, target, grids._pixel_map(source, target)
+            )

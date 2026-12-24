@@ -508,7 +508,7 @@ class PixelGrid:
         ):
             first = fine_c - q * coarse_c
             nearest = round(first)
-            if math.isclose(first, nearest, rel_tol=_GRID_RTOL, abs_tol=_GRID_RTOL):
+            if abs(first - nearest) <= _GRID_RTOL:
                 first = float(nearest)
             last = first + q * (coarse.shape[1 - axis] - 1)
             if first < 0 or last > self.shape[1 - axis] - 1 + _GRID_RTOL:
@@ -534,7 +534,7 @@ class PixelGrid:
         Raises:
             ValueError: If ``margin`` is negative.
         """
-        return self.refined(1, margin)
+        return self.refined(1, margin) if margin else self
 
     def corners(self) -> np.ndarray:
         """Return the four outer (x, y) corners, starting at pixel (-0.5, -0.5).
@@ -1250,7 +1250,7 @@ def _require_axis_aligned(name, source_grid, target_grid, mapping):
         matrices = (source_grid.basis, target_grid.basis, mapping)
     for matrix in matrices:
         matrix = np.asarray(matrix)
-        tolerance = 32 * np.finfo(float).eps * np.max(np.abs(matrix))
+        tolerance = 32 * np.finfo(float).eps * np.abs(np.diag(matrix))
         if np.any(np.abs(matrix[[0, 1], [1, 0]]) > tolerance):
             raise NotImplementedError(
                 f"{name} reconstruction does not support rotated or sheared "
@@ -1528,12 +1528,12 @@ def coverage(
     if valid is None:
         return covered
     # Cells whose footprint [j - 1/2, j + 1/2] meets the grown bounding box,
-    # with the same slack as the corner test.
+    # including small overlaps that would disappear in the outer edge slack.
     xs, ys = xp.stack(xs), xp.stack(ys)
-    first_x = xp.floor(xs.min(axis=0) - margin_x + slack_x - 0.5) + 1
-    last_x = xp.ceil(xs.max(axis=0) + margin_x - slack_x + 0.5) - 1
-    first_y = xp.floor(ys.min(axis=0) - margin_y + slack_y - 0.5) + 1
-    last_y = xp.ceil(ys.max(axis=0) + margin_y - slack_y + 0.5) - 1
+    first_x = xp.floor(xs.min(axis=0) - margin_x - 0.5) + 1
+    last_x = xp.ceil(xs.max(axis=0) + margin_x + 0.5) - 1
+    first_y = xp.floor(ys.min(axis=0) - margin_y - 0.5) + 1
+    last_y = xp.ceil(ys.max(axis=0) + margin_y + 0.5) - 1
     mask_backend = jnp if traced or holds_tracer(valid) else np
     return covered & _all_valid(mask_backend, valid, first_x, last_x, first_y, last_y)
 
@@ -1659,8 +1659,9 @@ def resample(
             sampling points only, so it composes with any pointing already in
             the grids, and it does not turn with the grid orientation. Convert a
             displacement in arcsec or lambda/D with ``PixelGrid.shift_to_pixels``.
-            The linear and nearest reads are piecewise linear in the shift, so
-            their gradient has a kink at every whole-pixel shift.
+            The linear read is piecewise linear in the shift, so its gradient has a
+            kink at every whole-pixel shift. The nearest read of a density is
+            constant between jumps, and its gradient is zero.
 
     Returns:
         The Image on ``target_grid``.
@@ -1912,8 +1913,8 @@ def _traced_footprint_steps(source, target, traced_geometry, dtype):
         # A shift alone can also move between equally rotated or sheared bases.
         mapping = _pixel_map(source, target)
     diagonal = np.diag(mapping)
-    tolerance = 64 * np.finfo(np.float64).eps * np.abs(diagonal).max()
-    if abs(mapping[0, 1]) > tolerance or abs(mapping[1, 0]) > tolerance:
+    tolerance = 64 * np.finfo(np.float64).eps * np.abs(diagonal)
+    if abs(mapping[0, 1]) > tolerance[0] or abs(mapping[1, 0]) > tolerance[1]:
         raise ValueError(error)
     if not traced_geometry:
         return diagonal
