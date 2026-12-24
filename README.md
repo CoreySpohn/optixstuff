@@ -16,7 +16,7 @@ simulation suite.
 
 `optixstuff` is a **thin shared dependency** that defines the observatory's
 hardware as composable JAX modules: primary aperture, throughput-affecting
-elements, coronagraph backend, detector. Its job is to be the single source of
+elements, detector, and the contract of the optic between them. Its job is to be the single source of
 truth for the hardware configuration that downstream tools consume.
 
 [coronagraphoto](https://github.com/CoreySpohn/coronagraphoto)
@@ -25,8 +25,7 @@ truth for the hardware configuration that downstream tools consume.
 [jaxEDITH](https://github.com/CoreySpohn/jaxedith)
 (analytic aperture rates for exposure-time calculations) import the same
 `Observatory` class and the same detector / throughput / pupil types from
-optixstuff; jaxEDITH reads coronagraph performance as `PerformanceCurves`
-data, not from the coronagraph slot. Change a value here and every downstream
+optixstuff. Change a value here and every downstream
 tool picks it up on the next import. The S/N and exposure-time reduction of a
 `Rates` record, `optixstuff.snr` and `optixstuff.exposure_time` with
 `optixstuff.PostProcessing`, lives here because both producers end at it; [how an exposure time is
@@ -38,7 +37,7 @@ follows both.
 - **Not a wavefront tool.** Diffraction, E-field propagation, and PSFs-from-first-principles
   belong to [dLux](https://github.com/LouisDesdoigts/dLux) and [HCIPy](https://github.com/ehpor/hcipy).
 - **Not a PSF interpolator.** Image providers implement the shared
-  `AbstractCoronagraph` contract; optixstuff owns the contract and scalar models.
+  `optixstuff.optics.AbstractOptics` contract; optixstuff owns the contract.
 - **Not a scene model.** Stars, planets, disks, and zodi live in
   [skyscapes](https://github.com/CoreySpohn/skyscapes).
 - **Not a simulator.** Downstream tools (coronagraphoto, coronachrome, jaxEDITH)
@@ -51,7 +50,7 @@ Built on [JAX](https://github.com/google/jax) and
 [Equinox](https://github.com/patrick-kidger/equinox), `optixstuff` provides:
 
 - **Abstract interfaces** - `AbstractPupil`, `AbstractOpticalElement`,
-  `AbstractCoronagraph`, `AbstractDetector`, `AbstractDisperser`
+  `AbstractOptics`, `AbstractDetector`, `AbstractDisperser`
 - **Concrete implementations** - `SimplePupil`, `SegmentedPupil` (carries
   hex segment geometry for a diffraction backend), `ConstantThroughput`,
   `IdealDetector`, `Detector` (with optional wavelength-dependent QE),
@@ -60,36 +59,24 @@ Built on [JAX](https://github.com/google/jax) and
   `Observatory`; `observatory.select(name)` returns the `SelectedInstrument`
   view passed to all simulators
 
-Optical elements and coronagraphs accept fidelity axes - **wavelength**, **position**, and
+Optical elements accept fidelity axes - **wavelength**, **position**, and
 **time** - with defaults so that simple implementations can ignore unused axes while
 future high-fidelity models (wavelength-dependent coatings, position-dependent vignetting,
 time-dependent detector degradation) can use them without breaking the interface.
 
-### Pupil geometry and coronagraph grids
+### Pupil geometry and image grids
 
 Pupils expose `diameter("circumscribed")`, `diameter("inscribed")`, and
 `collecting_area_m2`. Build a lambda/D frame with `pupil.frame(500.0)`.
 `SimplePupil` takes both diameters and collecting area as keyword arguments;
 `SegmentedPupil` derives them from segment size, gap, and ring count. Either
 may name the calibrated prescription it stands for with `pupil_id`.
-`Observatory` raises `ValueError` when its pupil's diameter differs from the
-diameter of a coronagraph's lambda/D frame, so the tables and the collecting
-area describe one telescope, and a known `pupil_id` that differs from the
-coronagraph's raises as well. A yippy `Coronagraph` carries the matching
-pupil.
 
-Coronagraph images use `optixstuff.grids.Image` and an explicit target `PixelGrid`.
-Coordinates are `(x, y)`, arrays are `(..., y, x)`, and even-grid centres fall
-between pixels. For example, `model.off_axis_psf(500.0, 3.0, target)` returns
-per-pixel fractions of unocculted source flux. Use `.data` to obtain its array.
-Select the imaging model with `model = coro.coronagraph_at(500.0)`. Its
-`at_wavelength(500.0)` gives the source, stellar and uniform-sky grids.
-Scene models return an image and a validity flag from
-`render_scene(scene_image, 500.0, grid=target)`. The image is always finite; the
-flag is False only when lit flux lies outside the cells the model covers, and
-that flux contributes zero. `AbstractSceneCoronagraph.scene_grid` is the grid on
-which a scene (a disk, for example) is built so that it reaches every source the
-model can render.
+Images use `optixstuff.grids.Image` on a `PixelGrid`. Coordinates are `(x, y)`,
+arrays are `(..., y, x)`, and even-grid centers fall between pixels. Use `.data`
+to obtain the array of an image. What a coronagraph does with the light of a scene
+is an optic: a subclass of `optixstuff.optics.AbstractOptics`, such as the
+`TableOptics` of yippy, which reads a delivered package of images.
 
 A product ends where its data end. `resample` and `Image` never reflect or
 extrapolate: a target pixel that reaches past the source footprint reads zero.
@@ -99,8 +86,7 @@ in place of `margin` to exclude pixels whose value depends on the zero beyond th
 data. This accounts for the extra reach when `resample` deposits cell integrals
 onto larger pixels. `cubic_spline`, the not-a-knot cubic spline, and
 `band_limited` have no finite reach, so their margin marks a support boundary
-rather than an exact bound. `on_grid` reads every density as the integral of
-its declared reconstruction over each pixel, on axis-aligned grids only. Consumers mask with it, and `exposure_time` and `snr` report an
+rather than an exact bound. Consumers mask with it, and `exposure_time` and `snr` report an
 unsupported aperture through `Rates.supported` rather than a number. NaN is
 reserved for terminal statistics such as `snr` and `exposure_time`.
 
@@ -108,21 +94,6 @@ Where a product holds values on a list of pixels and nothing elsewhere, as a
 delivered dark hole does, `coverage(..., valid=mask, reconstruction=...,
 measure=...)` refuses every pixel whose read reaches a cell without data. A mask is
 accepted only for reconstructions of finite reach.
-
-The coronagraph slot is the image capability only: a frame, a bandpass and the
-image methods above. Summary curves are a separate characterization record,
-`PerformanceCurves`: throughput, core area, stellar leakage fraction, leakage
-density, raw contrast, `iwa_lod` and `data_extent_lod`. A provider that stores a
-record hands it out as data, and `record.evaluate("throughput", separation_lod)`
-is the one read. A record holds data from its first to its last sample and
-while the aperture fits inside `data_extent_lod`; `record.supported(separation_lod)`
-reports exactly that. Beyond the samples `evaluate` only continues the end
-segments of its interpolant, so a consumer gates on `supported` and treats the
-rest as unsupported, never as a measurement. `HalfMaximum` and `Circular` are the aperture rules a record is
-built for; import them from `optixstuff`.
-`MultiBandCoronagraph` selects the first declared bandpass covering the wavelength.
-Coronagraph timestamps use `time_d`, days from the scene epoch; exposure
-durations remain seconds.
 
 ### Starlight that answers a wavefront
 
@@ -189,13 +160,13 @@ for noise parameters, gain statistics, and readout overlap.
 flowchart TB
     physopt["<b>Physical optics</b><br/>dLux / HCIPy / PROPER<br/>E-fields -> PSFs"]
     provider["<b>Image provider</b><br/>PSF interpolation"]
-    optix["<b>optixstuff</b><br/>Telescope / Coronagraph / Detector / Observatory<br/>Throughput chains / QE / Noise rates"]
+    optix["<b>optixstuff</b><br/>Telescope / Detector / Observatory / contract of an optic<br/>Throughput chains / QE / Noise rates"]
     jaxedith["<b>jaxEDITH</b><br/>Analytic aperture rates"]
     corono["<b>coronagraphoto</b><br/>2D image simulation<br/>Multi-epoch scenes"]
     coronachrome["<b>coronachrome</b><br/>Lenslet-IFS dispersion<br/>Spectral extraction"]
 
     physopt -- PSF tables --> provider
-    provider -- AbstractCoronagraph --> optix
+    provider -- AbstractOptics --> optix
     optix --> jaxedith
     optix --> corono
     optix --> coronachrome
