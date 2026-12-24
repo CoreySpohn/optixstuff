@@ -193,10 +193,10 @@ same sampling. A positive `shift_xy_px=(dx, dy)` in `footprint_overlap`
 moves content toward larger columns and rows on the nominal target.
 
 `can_reconstruct((fx, fy))` admits a frequency box up to 0.5 cycles per
-sample, including roundoff in the grid transform. A Fourier detector calls
-`require_band_limit(image)` for a known cutoff strictly below 0.5 on both
-axes. An image already collected through a box can pass through
-`Detector.collect` unchanged only on its own grid.
+sample, including roundoff in the grid transform. A detector that integrates
+in Fourier space calls `require_band_limit(image)` for a known cutoff strictly
+below 0.5 on both axes. An image tagged `footprint="box"` holds true cell
+integrals, which nobody may integrate over a pixel again.
 
 ## Reference
 
@@ -259,9 +259,8 @@ A piece that holds no cycles keeps exactly `order` nodes; otherwise it gets
 `max(order, 2 * ceil((order + 3 * cycles) / 2))` nodes. The default of zero
 suits a response read at one band-center separation for every node, such as
 a performance curve. An image out to the corner of a 128 by 128 detector at
-0.25 lambda/D reads separations up to 22.6 lambda/D. A `SelectedInstrument` declares
-the radius its detector spans through `spectral_field_lod(band)`, the detector
-half-diagonal in lambda/D at the band center, and `field_lod=None` takes it.
+0.25 lambda/D reads separations up to 22.6 lambda/D. An observatory of
+coronagraphoto gives the rule of an instrument the nodes that its pixels need.
 For a smooth response, a caller who wants the rings of a source at separation
 `q` resolved everywhere passes the half-diagonal plus `q`; on a tabulated
 product the extra nodes do not remove the floor set by how the pixels read the
@@ -282,8 +281,7 @@ assert image.pieces == (((540.0, 660.0, 18),),)
 `rule.pieces` records the edges and the order of every piece, and
 `rule.layout_digest` identifies the bands and pieces; both are static, so
 they can be read inside a traced program. `field_lod` also takes one value per
-band, or `None` for the largest value that a model declares through
-`spectral_field_lod(band)`. Order 4 serves smooth integrands. A steep
+band. Order 4 serves smooth integrands. A steep
 flux-form term, such as thermal emission on the Wien side, needs order 6 to 8
 in bands 20 percent or wider.
 
@@ -378,9 +376,8 @@ holds no arrays, because a Gauss rule on each piece is already exact there; a
 source that is not one table (a product of two tables) takes the `"fine"`
 kind and is evaluated at `Reduction.fine_nm`. A rule belongs to the full
 quadrature: a route that works band by band computes the node values once and
-carries the rows of each band. `Exposure.resolution` carries the rules beside
-the quadrature, and the knot grids they were built from are static, so no fit
-can free them.
+carries the rows of each band. The knot grids that the rules were built from are
+static, so no fit can free them.
 
 A band or a piece narrower than the wavelength tolerance is refused, because
 two edges that close are one wavelength to every comparison above and a rule
@@ -420,90 +417,9 @@ higher columns independently of roll. `PixelGrid.unit_to_pixel` converts the
 transformed coordinates on an arcsecond grid to pixel coordinates using
 the optical axis at `(center_x, center_y)`.
 
-### The event and its sampling
-
-An `Exposure` is the commanded event and holds no wavelength rule. The rule that serves it is a `SpectralSampling(quadrature, resolution)`, passed beside the event. `resolution` holds the operators that read the tabulated sources of a scene at the quadrature nodes, and is empty when there are none. The quadrature's nodes and weights stay JAX leaves, so a rule built by hand, even from tracers inside `jit` or `scan`, is a legal sampling and node gradients keep working; `SpectralSampling(quadrature)` is that hand-built form. The guard that a resolution was built for the same layout as its quadrature lives on the sampling.
-
-A builder records what it did. `reads` lists, as owner-qualified paths such as `scene.star`, the fitted values the build froze, and `built_at` records the facts that determined the sampling as typed stamps: the configuration name, the pupil identifiers, the spectral breaks, the field radius per band, the scene layout, the quadrature layout, the order and the precision. `SpectralSampling.check_event(exposure, selected=..., scene=...)` compares the ordered bands and the configuration name, and with the selected instrument view and the scene it recomputes the other facts and compares them. A fact that is unknown on either side is returned as unverified, never as a mismatch; two known and different facts raise `hwoutils.provenance.StampMismatchError`. A hand-built sampling has no stamps, so every fact is unverified.
+### The identity of a rule
 
 `Quadrature.digest` is the 64-hex SHA-256 identity of the bands, nodes, weights and piece layout, and every exact comparison uses it. A hand-built rule and a built rule with equal numbers differ, and so do two layouts with equal numbers. `Quadrature.key` is its first 16 characters, for messages only. `layout_digest` stays a static layout index that can be read under trace, so equal layouts with different digests are the normal state after a node edit.
-
-### An image with its exposure
-
-An `ExposureData` holds an `Image`, its `Exposure`, and quality arrays on
-the image's pixel grid. A boolean `valid` mask can cover the whole image or
-just the spatial plane. When unsigned `flags` are supplied, `flag_names`
-names their bits from least significant upward. A pixel is valid when none
-of the bits named in `invalid_flags` is set. Any supplied mask must agree
-with that rule.
-
-Variance is per pixel, in the square of the image quantity, and includes
-the noise terms the producer accounts for. When `variance` is `None`, the
-consumer supplies variance from its noise model. An integral electron image
-with omitted variance can retain integer detector counts. The exposure
-carries the roll and target offset. On an arcsecond grid, `target_px()` gives the
-commanded target position. Use `sky_mapping(parity)` for a measured event
-or `image.sky_mapping()` for a standalone oriented image. The mapping
-converts east and north in arcseconds to pixel (column, row) coordinates.
-A positive `shift_xy_px=(dx, dy)` moves content toward larger indices.
-This registration displacement is separate from the target pointing.
-
-`exposure.layout` describes compatible trial shapes. A concrete
-`exposure.acquisition_key()` also identifies time and roll modulo a turn.
-The data key includes the cutout origin. Compare plans with `plan.matches`
-to require exact values across numeric widths. For one image per band,
-call `sampling.check_event(exposure, exact_bands=True)`. The default also
-accepts a contiguous tiling for dispersed measurements.
-
-Stack distinct exposures along `"event"`. Each event can have its own
-pointing, time and mask, with a shared grid and band layout. Repeat draws
-of the same exposure stack along `"draw"`, the outermost axis. Use `take`
-to select an event before transforming sky coordinates, and keep filenames
-and other per-row labels in lists of your own, in the same order.
-For separately bound observations, use `stack_observations(items, axis="event")`
-before stacking draws. Draws share the plan, pedestal and valid mask.
-Rebind older stacks that lack a detector stamp.
-
-```python
-import jax.numpy as jnp
-
-from hwoutils.epoch import Epoch
-
-from optixstuff import (
-    Band,
-    Exposure,
-    ExposureData,
-    Image,
-    Measure,
-    PixelGrid,
-    Pointing,
-    Quadrature,
-    stack_exposure_data,
-)
-
-grid = PixelGrid.regular((3, 3), 0.125, "arcsec")
-rule = Quadrature.build((Band(500, 550),), order=2)
-epoch = Epoch(2460000.5)
-image = Image(jnp.ones((1, 3, 3)), grid, ("band",), Measure.integral(), "electrons")
-first = ExposureData(
-    image,
-    Exposure(0.0, Pointing(0.0), epoch=epoch, instrument="eac1", bands=rule.bands),
-)
-mask = jnp.ones(grid.shape, dtype=bool).at[0, 0].set(False)
-second = ExposureData(
-    image,
-    Exposure(1.0, Pointing(0.0), epoch=epoch, instrument="eac1", bands=rule.bands),
-    valid=mask,
-)
-
-events = stack_exposure_data((first, second))
-files = ("first.fits", "second.fits")
-selected = events.take(1)
-assert files[1] == "second.fits"
-assert not selected.valid[0, 0, 0]
-assert selected.sky_mapping(-1).sky_to_pixel(0.0, 0.125) == (1.0, 2.0)
-assert selected.plane(quantity="electrons").data.shape == (3, 3)
-```
 
 ### Measures and conservative integration
 

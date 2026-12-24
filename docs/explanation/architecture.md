@@ -9,9 +9,9 @@ mystnb:
 
 # Architecture
 
-optixstuff is the thin shared hardware dependency for the HWO
-simulation suite. This page covers the hardware objects it
-provides and the three-axis design (wavelength / position / time).
+optixstuff says what an optic, a pixel grid, a band, a pose and a plan of frames are, so
+that the libraries around it can pass them to each other. It holds no telescope, no
+detector and no scene, and it simulates nothing.
 
 ```{code-cell} ipython3
 :tags: [remove-cell]
@@ -27,381 +27,71 @@ import jax
 import matplotlib.pyplot as plt
 import numpy as np
 import optixstuff as ox
-from optixstuff.spectral import Band, Transmission
 
 jax.config.update("jax_enable_x64", True)
 hwostyle.use("light")
 neutral = ep.style.neutral
-styles = ep.style.SourceStyles(
-    ["planet", "star leakage", "local zodi", "exozodi", "detector", "residual"]
-)
 ```
 
-## The role of optixstuff
+## Who holds what
 
-`optixstuff` provides **composable hardware objects** (pupil,
-throughput elements, detector) and three containers
-that bundle them: a `Telescope` (the pupil and the throughput every mode
-shares), named `Instrument` configurations (what one observing mode adds
-to the telescope) and an `Observatory` that holds one telescope and its
-configurations. The hardware objects hold attributes
-like quantum efficiency curves, throughput, dark-current
-rates, and pixel scales; downstream tools query those attributes to
-do their own work.
-
-One screen maps who owns what and which call takes which:
-
-| Object | Owns | Built by | Taken by |
-|---|---|---|---|
-| `AbstractPupil` (`SimplePupil`, `SegmentedPupil`) | collecting area, diameters, optional `pupil_id` | you | `Telescope` |
-| `Telescope` | one pupil, the shared mirror-coating train | you | `Observatory` |
-| `Instrument` | one named configuration: its train, detector, disperser, flux scale, warm emission | you | `Observatory` |
-| `Observatory` | one telescope, the tuple of configurations, the optional observer (the telescope's trajectory) | you | `Observatory.select(name)` |
-| `SelectedInstrument` | two references, a telescope and one configuration; no leaf of its own | `observatory.select(name)` | rate, image and exposure-time calls |
-
-An `Exposure` holds only the name of the configuration it observes with; the
-caller selects it. A `SelectedInstrument` is built on use and is never stored
-in a model, an `Exposure` or a record.
-
-It does **not** simulate. There is no "simulate this observation"
-entry point in optixstuff. Instead:
-
-1. **Analytic aperture rates** (jaxEDITH) ask "given this hardware,
-   these performance curves and this target, what is the per-aperture
-   count rate?" The hardware attributes are inputs.
-2. **2D image simulation** (coronagraphoto) asks "given this hardware
-   and this scene, what does the detector see?" The same hardware
-   attributes are inputs.
-
-Both tools need the same hardware definition. optixstuff is the shared
-source of truth: change the detector's QE here and both your ETC
-numbers and your simulated images update together on the next import.
-
-## The abstractions
-
-```mermaid
-flowchart TB
-    AOE[AbstractOpticalElement]
-    AUE[AbstractUniformElement]
-    CT[ConstantThroughput]
-    ST[TransmissiveElement]
-    AP[AbstractPupil]
-    SP[SimplePupil]
-    AD[AbstractDetector]
-    ID[IdealDetector]
-    D[Detector]
-    TEL["<b>Telescope</b>"]
-    OP["<b>Instrument</b><br/>(named configuration)"]
-    OBS["<b>Observatory</b>"]
-
-    AOE --> AUE
-    AUE --> CT
-    AUE --> ST
-    AP --> SP
-    AD --> ID
-    AD --> D
-
-    SP -.-> TEL
-    CT -.-> TEL
-    TEL -.-> OBS
-    OP -.-> OBS
-    CT -.-> OP
-    ST -.-> OP
-    ID -.-> OP
-    D -.-> OP
-```
-
-Four families of abstract base + concrete implementations, composed
-into a `Telescope` and named `Instrument` configurations, held by one
-`Observatory`:
-
-| Family | Abstract base | Concrete examples |
+| Object | What it says | Who makes it |
 |---|---|---|
-| Pupil geometry | `AbstractPupil` | `SimplePupil`, `SegmentedPupil` |
-| Throughput-affecting element | `AbstractOpticalElement` | `ConstantThroughput`, `TransmissiveElement` |
-| Detector | `AbstractDetector` | `IdealDetector`, `Detector` |
-| Composition containers | (none) | `Telescope`, `Instrument`, `Observatory` |
+| `optics.AbstractOptics` | the contract of an optic: light on the sky in, a density in the focal plane out | `TableOptics` of yippy from a delivered package, `LiveOptics` of physicaloptix from a path, `PublishedCoronagraph` of jaxedith from numbers in print, `ToyCoronagraph` here from a closed form |
+| `camera.AbstractCamera` | the contract of a spectrograph between the optics and the detector | `LensletSpectrograph` of coronachrome, `ToySpectrograph` here |
+| `delivered_star.DeliveredStar` | starlight that somebody else worked out, in front of an optic for all other light | `star_of`, `star_from_series` |
+| `grids.PixelGrid`, `grids.Image`, `light.Image` | where samples are, in which unit, and which of them are unknown | everybody |
+| `light.BandRule`, `light.Passband`, `spectral.Band`, `spectral.Transmission` | a band, its wavelength nodes, and what an instrument makes of light between them | the instrument of coronagraphoto |
+| `light.Wavefront`, `history.WavefrontHistory`, `wavefront_error.WavefrontError` | what an exposure adds to the wavefront of an optic, by mode, against time, or as a spectrum | tiptilt, physicaloptix, you |
+| `light.Pose`, `Pointing`, `FramePlan` | where the detector sits, where the telescope points, and which frames are taken | you |
+| `aperture_table.ApertureTable`, `apertures.Circular` | a circle on pixels, and the light of a point source in it against place | `reduce_to_apertures` of coronagraphoto |
+| `warm_surface.WarmSurface` | what a warm mirror or window emits | you |
+| `SegmentedPupil`, `SimplePupil`, `Outline`, `Placement` | the edge of an aperture in meters, and where a part is | you, for physicaloptix |
 
-## What throughput elements stand in for
+What is not here has one owner each:
 
-`ConstantThroughput` and `TransmissiveElement` represent optical losses.
-Tabulated responses use `optixstuff.spectral.Transmission`,
-which interpolates linearly and is zero outside its table. `Transmission.from_band`
-represents a unit bandpass; constant optical losses use a scalar
-`ConstantThroughput`. Mapping to real hardware:
-
-| Concrete element | Represents |
+| Question | Owner |
 |---|---|
-| `ConstantThroughput` | Flat-reflectivity mirror coating, broadband neutral-density filter, fold mirror with achromatic reflectivity |
-| `TransmissiveElement` | An element holding a `Transmission`: mirror reflectivity curves, bandpass filters, dichroics, other filters |
+| Which telescope, detectors and instruments are there, and what was commanded? | `coronagraphoto.observatory`, `coronagraphoto.exposure` |
+| How does a detector turn light into electrons, and with what noise? | `chargedup.integration`, `chargedup.counting` |
+| How long until a planet reaches a signal-to-noise ratio? | `coronagraphoto.aperture_counts`, and `jaxedith.counts` for published numbers |
+| Which stars, planets and dust are there? | `skyscapes` |
+| What is the wavefront of a real mirror and mask? | `physicaloptix` |
+| How likely is a recorded frame? | `coronagraphoto.visit`, with the laws of `priorities` |
 
-A real instrument has many individual physical components (primary
-mirror, secondary, deformable mirror, fold mirrors, polarisers,
-bandpass filters, dichroics, lenses), each with its own throughput
-curve. In optixstuff they all enter the radiometric model the same
-way: "a wavelength-dependent fraction that scales the incoming flux."
-The `Telescope` holds the `tuple[AbstractOpticalElement, ...]` every mode
-shares (mirror coatings) and each `Instrument` holds the one of its own
-(filters, relay optics). A train's throughput is the product of its elements'
-`get_throughput(wavelength_nm)`. An element may carry an optional `name`,
-which addresses it in a model path; an unnamed element is addressed by
-position, and explicit names must be unique within a train:
+## The contract of an optic
 
-Here a telescope with two mirror coatings is shared by two configurations, an imager with a
-bandpass filter and a spectrograph with a lossier relay. Each configuration's train multiplies
-the telescope's, and the telescope's factor is paid once however many modes use it.
+An optic is one linear map from light on the sky to a density per square arcsecond in the
+focal plane, sampled on a grid. A table of delivered images and a live propagation keep the
+same contract, so a camera does not know which one it holds. An optic refuses what it cannot
+apply, and a sample that its data do not reach carries a status word of `hwoutils.status`.
+`optixstuff.testing_optics.check_optics` holds an implementation to the contract, and
+`optixstuff.testing_camera.check_camera` does it for a camera.
 
-```{code-cell} ipython3
-detector = ox.Detector(pixel_scale_arcsec=0.01, shape=(64, 64), qe=0.9)
-telescope = ox.Telescope(
-    ox.SimplePupil(circumscribed_diameter_m=7.2, collecting_area_m2=33.6),
-    attenuating_elements=(
-        ox.ConstantThroughput(throughput=0.95, name="primary"),
-        ox.ConstantThroughput(throughput=0.95, name="secondary"),
-    ),
-)
-imager = ox.Instrument(
-    "imager",
-    attenuating_elements=(
-        ox.ConstantThroughput(throughput=0.97, name="fold"),
-        ox.TransmissiveElement(
-            Transmission([480.0, 500.0, 600.0, 620.0], [0.0, 0.9, 0.9, 0.0]), name="filter"
-        ),
-    ),
-    detector=detector,
-)
-spectrograph = ox.Instrument(
-    "spectrograph",
-    attenuating_elements=(ox.ConstantThroughput(throughput=0.6, name="relay"),),
-    detector=detector,
-)
-observatory = ox.Observatory(telescope, (imager, spectrograph))
-for name in observatory.names:
-    selected = observatory.select(name)
-    print(f"{name:13s} system throughput at 550 nm {float(selected.system_throughput(550.0)):.3f}")
-print(f"telescope train alone: {float(telescope.throughput(550.0)):.4f} = 0.95 x 0.95")
-```
-
-Each element multiplies the light by its throughput, so the running product falls element by
-element. The two configurations share the first two steps, which belong to the telescope, and
-part ways afterwards.
+Here the closed form of `ToyCoronagraph` places a point source 0.12 arcseconds from the star:
 
 ```{code-cell} ipython3
-fig, ax = plt.subplots(figsize=(5.2, 2.8), layout="constrained")
-for name, style in (("imager", {"color": neutral(0.5), "linestyle": "-"}), ("spectrograph", {"color": plt.rcParams["text.color"], "linestyle": "--"})):
-    selected = observatory.select(name)
-    elements = (*telescope.attenuating_elements, *selected.instrument.attenuating_elements)
-    running = np.cumprod([1.0] + [float(e.get_throughput(550.0)) for e in elements])
-    ax.plot(range(len(running)), running, marker="o", label=name, **style)
-    ax.annotate(f"{running[-1]:.3f}", (len(running) - 1, running[-1]), xytext=(5, 0), textcoords="offset points", va="center", fontsize=8)
-ax.set_xticks(range(5), ["start", "primary", "secondary", "fold or relay", "filter"], fontsize=8)
-ax.set_xlim(-0.3, 4.7)
-ax.set_ylabel("Running throughput")
-ax.legend(frameon=False, fontsize=8)
+from optixstuff.light import BandRule
+from optixstuff.toy_optics import ToyCoronagraph
+
+band = ox.Band(500.0, 550.0)
+optic = ToyCoronagraph(band, 6.5, period_arcsec=0.4, stop=0.7)
+rule = BandRule.from_band(band, order=2)
+grid = ox.PixelGrid.regular((72, 72), 0.004, "arcsec")
+planet = optic.columns(np.array([0.12, 0.05]), None, rule.nodes_nm, grid)
+fig, ax = plt.subplots(figsize=(3.2, 3.0), layout="constrained")
+ax.imshow(np.asarray(planet.data[0]), extent=grid.extent(), cmap=hwostyle.cmaps.intensity, origin="lower")
+ax.plot(0.0, 0.0, marker="*", color=neutral(0.5))
+ax.set_xlabel("x [arcsec]")
+ax.set_ylabel("y [arcsec]")
 plt.show()
+print(f"{float(planet.data[0].sum()) * grid.pixel_area:.3f} of the light on the mirror reaches these pixels")
 ```
 
-The abstraction lets you swap real-instrument throughput curves in
-and out without changing how downstream tools consume the result.
-Higher-fidelity elements (e.g. one with a position-varying vignetting
-profile) can subclass `AbstractOpticalElement` directly to use the
-position axis, as the next section describes.
+## Frames and the time that they take
 
-## The three-axis design
-
-A response can depend on wavelength, on where in the field it is read, and on when. The
-interfaces carry all three axes, with defaults, so a simple element ignores the axes it does
-not use and a richer one can use them without changing what downstream code calls. Let's look
-at one object per axis from the observatory above: the imager's effective area against
-wavelength, the planet's detector position against roll, and the frame plan's live and
-occupied time against the number of frames.
-
-```{code-cell} ipython3
-from optixstuff import Pointing
-
-imager_view = observatory.select("imager")
-wavelengths = np.linspace(470.0, 630.0, 200)
-rolls = np.linspace(0.0, 360.0, 181)
-planet_xy = np.array([[float(v) for v in Pointing(r).detector_offsets_arcsec(0.10, 0.05, -1)] for r in rolls])
-read_detector = ox.Detector(pixel_scale_arcsec=0.01, shape=(8, 8), qe=0.9, read_time_s=20.0, overlaps_read=False)
-counts = np.arange(1, 7)
-plans = [ox.FramePlan(100.0, float(n)) for n in counts]
-fig, axes = plt.subplots(1, 3, figsize=(7.4, 2.6), layout="constrained")
-axes[0].plot(wavelengths, [float(imager_view.effective_area_m2(w)) for w in wavelengths], color=neutral(0.9))
-axes[0].set_xlabel("Wavelength [nm]")
-axes[0].set_ylabel(r"Effective area [m$^2$]")
-axes[0].set_title("Wavelength", fontsize=9)
-axes[1].plot(planet_xy[:, 0], planet_xy[:, 1], color=styles["planet"]["color"])
-axes[1].plot([0.0], [0.0], marker="*", color=styles["star leakage"]["color"], linestyle="")
-axes[1].set_aspect("equal")
-axes[1].set_xlabel("x [arcsec]")
-axes[1].set_ylabel("y [arcsec]")
-axes[1].set_title("Position, roll 0 to 360 deg", fontsize=9)
-axes[2].plot(counts, [float(p.live_time_s) for p in plans], color=neutral(0.5), label="live")
-axes[2].plot(counts, [float(p.occupied_time_s(read_detector)) for p in plans], color=neutral(0.9), label="occupied")
-axes[2].set_xlabel("Frames of 100 s")
-axes[2].set_ylabel("Time [s]")
-axes[2].set_title("Time", fontsize=9)
-axes[2].legend(frameon=False, fontsize=8)
-plt.show()
-```
-
-The detector exposes `quantum_efficiency(wavelength_nm)` for spectral yield, and every
-detector subclass shares the same `electrons`, `mean_and_variance` and `draw` contract.
-`IdealDetector` supplies QE one, and `Detector` supplies constant or measured spectral QE.
-Frame duration belongs to `FramePlan`.
-
-## Observatory, configurations and the selected view
-
-`Observatory` is an `eqx.Module` (PyTree-registered) that holds one
-`Telescope` and a tuple of named `Instrument` configurations. A configuration
-holds what one observing mode adds to the telescope and does not know the pupil.
-This sketch lists the fields in a readable order and is not the class definition.
-
-```python notest
-import equinox as eqx
-from jaxtyping import Array
-from optixstuff import (
-    AbstractDetector,
-    AbstractDisperser,
-    AbstractOpticalElement,
-)
-
-
-class Instrument(eqx.Module):
-    name: str  # unique in the observatory, a valid model-path key
-    attenuating_elements: tuple[AbstractOpticalElement, ...] = ()
-    detector: AbstractDetector
-    disperser: AbstractDisperser | None = None
-    flux_scale: Array = 1.0  # dimensionless flux calibration
-    # every field after name is keyword-only
-```
-
-The disperser slot is optional: a disperser marks an IFS configuration.
-
-Callers do not read a configuration directly. `observatory.select(name)`
-returns a `SelectedInstrument`, a view that holds exactly two references (the
-telescope and the configuration) and no leaf of its own. It is derived on
-every call, so a gradient with respect to the observatory flows through it to
-the owner, and the pupil area, for one, exists once however many configurations
-there are. The view answers the quantities the readers use.
-
-- `system_throughput(wavelength_nm)`: the telescope's train times the
-  configuration's train at a wavelength
-- `effective_area_m2(wavelength_nm)`: collecting area times that
-  throughput times `flux_scale`, the one place they are combined; a
-  simulator multiplies a source's photon flux density by it. `flux_scale` is
-  the dimensionless absolute flux calibration, one by default, linear in every
-  rate
-- `detector.quantum_efficiency(wavelength_nm)`: detector QE at that wavelength
-- `spectral_breaks_nm()`: union of the telescope, element, detector and
-  disperser breaks for host quadrature construction
-- `owner_path(attribute)`: where the accessor reads, relative to the
-  observatory, such as `instruments[imager].detector`, for fit footprints
-
-The detector, and every other component of a configuration, is read through the
-view in library code, so a later change to where a component lives touches no
-consumer.
-
-Edit an observatory with `eqx.tree_at`, then select. Let's give the telescope a
-larger collecting area and compare the two configurations before and after.
-
-```{code-cell} ipython3
-import equinox as eqx
-
-bigger = eqx.tree_at(lambda o: o.telescope.pupil.collecting_area_m2, observatory, 40.0)
-fig, ax = plt.subplots(figsize=(5.0, 2.4), layout="constrained")
-rows = []
-for name in observatory.names:
-    before = float(observatory.select(name).effective_area_m2(550.0))
-    after = float(bigger.select(name).effective_area_m2(550.0))
-    rows.append((name, before, after))
-    print(f"{name:13s} effective area at 550 nm: {before:.2f} -> {after:.2f} m^2")
-positions = np.arange(len(rows))
-ax.barh(positions - 0.18, [r[1] for r in rows], height=0.32, color=neutral(0.4), label="33.6 m$^2$ pupil")
-ax.barh(positions + 0.18, [r[2] for r in rows], height=0.32, color=neutral(0.9), label="40 m$^2$ pupil")
-ax.set_yticks(positions, [r[0] for r in rows])
-ax.set_xlabel(r"Effective area at 550 nm [m$^2$]")
-ax.legend(frameon=False, fontsize=8, loc="upper right")
-plt.show()
-```
-
-Both configurations changed, because the one pupil is held once by the telescope.
-
-The observatory also holds the observer, the trajectory of the telescope
-(an `orbix.observatory.AbstractObserver`), in its `observer` field. Field
-sources and field galaxies move by parallax, and their parallax is measured
-from the observer's position, so the observer belongs to the observatory: it
-stays the same when the telescope or an instrument is swapped. It is not part
-of the selected view: `SelectedInstrument` holds the telescope and one
-configuration, and `image_reads()` lists the hardware paths of that view only.
-An image of a scene with field sources reads `observatory.observer` as well. The
-default is `None`, not stated; a renderer refuses a scene with field sources
-until one is set, and renders any other scene. To add an observer to a built
-observatory, replace the field:
-
-```python notest
-import dataclasses
-
-from orbix.observatory import L2HaloObserver
-
-observatory = dataclasses.replace(observatory, observer=L2HaloObserver.from_default())
-```
-
-A tabulated observer (`orbix.observatory.PrecomputedObserver`) covers only its
-table's span. A renderer checks a concrete event time against that span and
-refuses one outside it; a traced time cannot be checked, so the caller checks
-it on the host before the trace.
-
-Two configurations built from one detector object hold
-independent copies of its leaves: changing the detector of one leaves the other
-unchanged. The container does not own simulation logic; it just holds hardware.
-Simulators (coronagraphoto, jaxEDITH) consume the view, query its throughput and
-QE, and produce rates. `snr` and `exposure_time` reduce those rates to
-science-level outputs. [How an exposure time is computed](exposure_time.md)
-follows both producers to that reduction.
-
-## Photon rates, electrons, and detector noise
-
-Scene readers supply photon `Rates` at `optixstuff.spectral.Quadrature` nodes.
-`detector.electrons(rates)` applies survival and QE at each
-node, then integrates into electron `Rates`. This is the only detector
-yield conversion. Optical throughput remains upstream of that boundary.
-
-The observer chooses a frame duration and calls
-`frames_for_time(time_s, frame_time_s)` to obtain a `FramePlan`.
-`detector.mean_and_variance(electrons, plan)` computes the electron budget;
-`detector.draw(key, electrons, plan)` samples that budget with per-pixel
-Poisson counts, optional excess gain noise, and Gaussian read noise.
-Combine sources before drawing so detector noise is counted once.
-
-See [detector models](detector_models.md) for units, shapes, timing, and the
-explicit excess-noise distribution.
-
-## S/N and exposure time
-
-`snr(rates, detector, time_s, frame_time_s=..., post_processing=...)` and
-`exposure_time(rates, detector, target_snr, ...)`, which take `frame_time_s` and
-`post_processing` as required keywords, reduce one aperture's `Rates` to S/N or to the
-continuous live time that reaches a target. They read `detector.mean_and_variance`, so the
-analytic reduction and a drawn image share one statistical model. The equation, each of its
-terms and the convention of each published code are in
-[how an exposure time is computed](exposure_time.md), and the
-[tutorial](../tutorials/exposure_time.md) builds it by hand.
-
-`PostProcessing` holds the assumptions of the subtraction: two residual fractions and the
-background variance factor `m`. It has no default, and neither calculator accepts a missing
-one, because the caller states whether a reference image is subtracted. An unreachable
-target has `valid` False and a time of NaN; round a reachable time with `frames_for_time`.
-
-## Reference
-
-The sections below are the details a maintainer or an integrator needs: file formats, the
-meaning of every field of a record, and the conventions for handling mixed inputs.
-
-### When an exposure collects
-
-An `Exposure` is the commanded event: `Exposure(time_d, pointing, plan=None, *, epoch, instrument, bands)`. It holds no scene, no observatory and no wavelength rule, so a scheduler can build one alone. `time_d` has one meaning: the start of photon collection, in days from `exposure.epoch`. It is never a midpoint and never days from a scene epoch. The epoch, the configuration name and the ordered commanded bands are static, so two events stack only when all three are equal.
+`FramePlan(frame_time_s, n_frames)` is what a detector takes. `frames_for_time` rounds a time
+up to whole frames.
 
 A frame plan collects on gates. Frame `k` (counting from zero) collects on `[k * (frame_time_s + r), k * (frame_time_s + r) + frame_time_s]`, where `r` is the read time when the read cannot overlap collection and zero when it can. Two 10 s frames with a 4 s read between them collect on `[0, 10]` and `[14, 24]`:
 
@@ -419,13 +109,13 @@ ax.axvline(span, color=plt.rcParams["text.color"], lw=1.2)
 ax.text(span + 0.4, 1.0, f"span {span:.0f} s", va="bottom", fontsize=8)
 ax.set_yticks([])
 ax.set_ylim(0.0, 1.35)
-ax.set_xlabel("Seconds after time_d")
+ax.set_xlabel("Seconds after the start")
 ax.legend(frameon=False, loc="upper right", fontsize=8, ncols=2)
 plt.show()
 print(f"occupied time {occupied:.0f} s; collection spans {span:.0f} s of it")
 ```
 
-Collection spans 24 s from `time_d`. That is less than `occupied_time_s`, which is 28 s here: the last read follows the last gate and collects nothing. `FramePlan.collection_span_s` takes the gates as keywords:
+Collection spans 24 s from the start. That is less than `occupied_time_s`, which is 28 s here: the last read follows the last gate and collects nothing. `FramePlan.collection_span_s` takes the gates as keywords:
 
 ```python
 import optixstuff as ox
@@ -435,66 +125,9 @@ assert float(plan.collection_span_s(read_time_s=4.0, overlaps_read=False)) == 24
 assert float(plan.collection_span_s(read_time_s=4.0, overlaps_read=True)) == 20.0
 ```
 
-The result is a length in seconds. Add it to an elapsed-seconds value, never to `time_d` in days, to retain the time resolution. Zero frames have no span and give NaN. The caller states the gates: a simulation may pass its detector's values, and archived data passes the values it recorded. A fitted `detector.read_time_s` is never the clock of archived data.
+The result is a length in seconds. Zero frames have no span and give NaN. The caller states the gates: a simulation may pass its detector's values, and archived data passes the values it recorded. A fitted `detector.read_time_s` is never the clock of archived data.
 
-A scene states times on its own epoch. `exposure.on_epoch(scene.epoch).time_d` restates the event on that epoch: the difference of the two epochs is formed on the host and added in binary64, or refused. A float32 `time_d` cannot carry a nonzero shift, so `on_epoch` raises `hwoutils.PrecisionError` for it, and the remedy is to build the event on the target epoch from the original host date. Hardware is not a scene. A speckle field has its own `epoch`, and a caller passes `exposure.on_epoch(field.epoch).time_d` to `field.elapsed_s`.
-
-One visit can serve two scenes on different epochs. The event is built once, on one epoch, and restated for each scene. Enable JAX x64 before building the event.
-
-```python
-import optixstuff as ox
-from hwoutils.epoch import Epoch
-
-plan = ox.FramePlan(10.0, 2)
-first_scene, second_scene = Epoch(2460000.5), Epoch(2461000.5)
-host_jd = 2460500.5
-visit = ox.Exposure(
-    first_scene.days(jd=host_jd),
-    ox.Pointing(0.0),
-    plan,
-    epoch=first_scene,
-    instrument="eac1",
-    bands=(ox.Band(500.0, 600.0),),
-)
-assert visit.on_epoch(first_scene) is visit
-on_second = visit.on_epoch(second_scene)
-assert on_second.epoch == second_scene
-```
-
-Archived data states its own gates. The wavelength rule that serves an event is a separate object, the `SpectralSampling`, described in [grids and spectra](grids_and_spectra.md).
-
-### PSFlet template packs
-
-`LensletDisperser.psflet_pack_path` points to a version 2 `.npz` file. At each
-field anchor and wavelength, the template is centered on the PSFlet centroid.
-The optional `centroids` entry gives the `(dx, dy)` offset in detector pixels
-from the dispersion-model centroid to that template origin. If a tilt
-displaces a PSFlet by 0.3 pixel in positive x, its `centroids` entry is
-`(0.3, 0)` and its template is centered on zero. Regenerate version 1 packs
-before loading them with `load_psflet_pack`. Offset coordinates must form a
-finite, strictly ascending, uniform axis both on input and after rounding to
-float32. This preserves distinct offsets in single-precision tables.
-
-External writers must declare `template_origin = "centroid"` as a string in
-the format 2 archive. `load_psflet_pack` refuses packs from earlier format 2
-writers that omitted this field. Regenerate those packs before loading.
-
-### Exposure pointing
-
-An `Exposure` is the commanded event. It holds `Pointing(roll_deg, offset_mas=None)`
-alongside its start time, an optional frame plan, and three static facts: the
-`epoch` that `time_d` counts from, the `instrument` configuration name and the
-commanded `bands`. The wavelength rule is a separate `SpectralSampling` passed
-beside it. A consumer that needs days from a scene epoch calls
-`exposure.on_epoch(scene.epoch).time_d` on the host. Construct an
-exposure with `pointing=Pointing(roll_deg)` for an on-axis target. The roll and
-any supplied offset are floating-point leaves, so a fit can address them at
-`exposure.pointing.roll_deg` and `exposure.pointing.offset_mas`.
-
-See [pointing and detector coordinates](grids_and_spectra.md#pointing-and-detector-coordinates)
-for the frame, sign, and units of the offset.
-
-### Aperture frames, images, and performance records
+## Pupils
 
 A pupil stores collecting area independently of its two diameter conventions.
 The diameters, and a segmented pupil's segment size and gap, are structural:
@@ -502,13 +135,12 @@ static host floats in float64, fixed at construction, so a pupil's frame and
 its sampled mask do not depend on the precision of its leaves. The collecting
 area is the pupil's only leaf, the quantity to batch, differentiate or fit. A
 traced or array diameter is refused at construction; to change a diameter,
-build a new pupil; the next `select` repeats the frame check against it. A
+build a new pupil. A
 `SimplePupil` stores its diameters, so `dataclasses.replace` sets one. A
 `SegmentedPupil` derives its diameters from the ring count, the segment size and
 the gap, so neither `eqx.tree_at` nor `dataclasses.replace` sets one: build it
 again with the segment size and gap scaled together, which scales every length
-of the layout by one factor. The resized pupil is another prescription and does
-not inherit the old `pupil_id`.
+of the layout by one factor.
 
 ```python
 import math
@@ -552,13 +184,7 @@ plt.show()
 print(f"circumscribed {segmented.circumscribed_diameter_m:.2f} m, inscribed {segmented.inscribed_diameter_m:.2f} m")
 ```
 
-An optic turns the light of a scene into an image. Its contract is
-`optixstuff.optics.AbstractOptics`: one linear map from light on the sky to a density
-per square arcsecond in the focal plane, sampled on the `grid` that the optic states.
-A table of delivered images (`TableOptics` of yippy) and a live propagation
-(physicaloptix) keep the same contract, so a camera does not know which one it holds.
-
-### Starlight that answers a wavefront
+## Starlight that answers a wavefront
 
 A `FocalResponse` stores the star's nominal amplitude density behind a path,
 `e_nom`, and its sensitivity density `G` with shapes `(L, ny, nx)` and
@@ -604,11 +230,18 @@ Where the samples are values on a list of pixels and nothing elsewhere,
 pixel whose read reaches a cell without data. A mask is accepted only for
 reconstructions of finite reach.
 
-`epoch_d` is a static host float64 origin, never a leaf. `elapsed_s(time_d)`
-subtracts a nonzero epoch in binary64. Python numbers, NumPy float64 or
-integer arrays, and concrete float64 JAX arrays can reach the host with their
-original precision.
-A reduced-precision floating time at a nonzero epoch raises
-`hwoutils.PrecisionError`. Use the original data to form elapsed
-seconds on the host or to reconstruct the binary64 absolute time. Deep-contrast calculations also require
-float64/complex128 arrays.
+## PSFlet template packs
+
+`LensletDisperser.psflet_pack_path` points to a version 2 `.npz` file. At each
+field anchor and wavelength, the template is centered on the PSFlet centroid.
+The optional `centroids` entry gives the `(dx, dy)` offset in detector pixels
+from the dispersion-model centroid to that template origin. If a tilt
+displaces a PSFlet by 0.3 pixel in positive x, its `centroids` entry is
+`(0.3, 0)` and its template is centered on zero. Regenerate version 1 packs
+before loading them with `load_psflet_pack`. Offset coordinates must form a
+finite, strictly ascending, uniform axis both on input and after rounding to
+float32. This preserves distinct offsets in single-precision tables.
+
+External writers must declare `template_origin = "centroid"` as a string in
+the format 2 archive. `load_psflet_pack` refuses packs from earlier format 2
+writers that omitted this field. Regenerate those packs before loading.

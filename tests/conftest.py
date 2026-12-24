@@ -45,18 +45,6 @@ def phoenix():
         return data["wavelength_nm"], data["photon_flux_density"]
 
 
-@pytest.fixture
-def record_property(record_property):
-    """Record test properties as Python values, which xdist can serialize."""
-
-    def record(name, value):
-        if isinstance(value, (np.generic, np.ndarray)):
-            value = value.tolist()
-        record_property(name, value)
-
-    return record
-
-
 def make_small_response():
     """Two modes in nm of the path on a small asymmetric complex field."""
     pupil = ox.SimplePupil(circumscribed_diameter_m=6.0, collecting_area_m2=28.0)
