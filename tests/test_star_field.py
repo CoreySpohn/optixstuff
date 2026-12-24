@@ -1,11 +1,17 @@
 """The star's field as a line in named modes."""
 
 import dataclasses
+import os
+import subprocess
+import sys
+from pathlib import Path
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.files import FileError, difference, load, save
 from hwoutils.testing import ulps
 
 from optixstuff.grids import PixelGrid
@@ -55,6 +61,61 @@ def test_a_function_and_a_table_give_one_field():
         np.einsum("mcyx,cyx->m", table.real, start.real),
         rtol=1e-12,
     )
+
+
+class Turning(eqx.Module):
+    """A field that turns with the wavefront, as a tree that a file can hold."""
+
+    start: jax.Array
+    waves: jax.Array
+
+    def __call__(self, nm):
+        return self.start * jnp.exp(1j * jnp.tensordot(nm, self.waves, axes=1))
+
+
+_FIELDS_OF_A_FILE = """
+import sys
+sys.path.insert(0, sys.argv[3])
+import test_star_field
+from hwoutils.files import load, save
+stars, wavefront = load(sys.argv[1])
+read = [(star.at(wavefront), star.answers(("ripple", "tip"))) for star in stars]
+save(sys.argv[2], (stars, read))
+"""
+
+
+@pytest.mark.medium(reason="starts a second interpreter")
+def test_a_file_holds_a_stars_field(tmp_path):
+    """Fails if a star's field cannot be written, or another process differs.
+
+    One from a function and one from a table. A plain function is refused by name.
+    """
+    rng = np.random.default_rng(0)
+    waves = jnp.asarray(rng.normal(size=(3, 2, 4, 5)))
+    start = jnp.asarray(rng.normal(size=(2, 4, 5)) + 0j)
+    point = jnp.array([0.3, -0.2, 0.5])
+    live = StarField.linearize(Turning(start, waves), NAMES, point)
+    given = StarField.from_table(NAMES, point, live.field, 1j * waves * live.field)
+    wavefront = Wavefront(("ripple", "tip"), [0.7, -0.4])
+    stars = [live, given]
+    save(tmp_path / "stars.fit", (stars, wavefront))
+    x64 = str(int(jax.config.jax_enable_x64))
+    here = str(Path(__file__).parent)
+    subprocess.run(
+        [sys.executable, "-c", _FIELDS_OF_A_FILE, "stars.fit", "read.fit", here],
+        cwd=tmp_path,
+        env=os.environ | {"JAX_ENABLE_X64": x64},
+        check=True,
+    )
+    other, read = load(tmp_path / "read.fit")
+    assert difference(stars, other) is None
+    names = ("ripple", "tip")
+    assert (
+        difference(read, [(s.at(wavefront), s.answers(names)) for s in stars]) is None
+    )
+    closure = StarField.linearize(lambda nm: Turning(start, waves)(nm), NAMES, point)
+    with pytest.raises(FileError, match="field_of"):
+        save(tmp_path / "closure.fit", closure)
 
 
 def test_what_a_field_refuses():

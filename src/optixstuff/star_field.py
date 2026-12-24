@@ -7,6 +7,7 @@ share. It may come from an optic, from a delivered table, or from probe images.
 """
 
 from collections.abc import Callable, Iterable
+from dataclasses import replace
 from typing import Self
 
 import equinox as eqx
@@ -21,8 +22,22 @@ from optixstuff.light import Wavefront
 __all__ = ["StarField"]
 
 
-def _contract(response, nm):
-    return jnp.tensordot(nm, response, axes=1)
+class _Response(eqx.Module):
+    """The linear function of a delivered response, ``(M, C, ny, nx)`` per nm."""
+
+    response: Array
+
+    def __call__(self, nm):
+        return jnp.tensordot(nm, self.response, axes=1)
+
+
+class _Laid(eqx.Module):
+    """A linear map that has been laid, which is its own derivative."""
+
+    linear: Callable[[Array], Array]
+
+    def __call__(self, step_nm):
+        return self.linear(step_nm)
 
 
 class StarField(eqx.Module):
@@ -35,6 +50,12 @@ class StarField(eqx.Module):
     drifted, all in one. The point is where the line touches the curve and says nothing
     else. No command is stored here, because the exposure has it.
 
+    **The linear map is not stored.** ``slope`` and ``at`` lay it from ``field_of`` at
+    the point, which costs one evaluation of that function. Whoever asks many times
+    holds :meth:`linear_map` for that long. A star's field can be written to a file if
+    ``field_of`` is a tree that a file can hold, such as an Equinox module of yours. A
+    plain function is kept as a traced program, which a file refuses.
+
     **A field that was sensed** is a measurement and comes with its error. Give the best
     guess, which is not the raw estimate of each pixel, and in ``error`` a root of what
     is left: the rest is that root times independent complex normal numbers. A law that
@@ -46,7 +67,8 @@ class StarField(eqx.Module):
         field: Field there, shape ``(C, ny, nx)``. Copies along the first axis do not
             interfere: the light is the sum of their squares. They are wavelengths,
             points on the star, polarizations, or places inside a pixel.
-        slope: Linear map from a step ``(M,)`` in nm to the change of the field.
+        field_of: Function from ``(M,)`` nm whose derivative at the point is the answer
+            of the field. Its values are not read.
         error: Root of the covariance of its error, shape ``(K, C, ny, nx)``, or None
             for a field that comes from a design.
         sensed_on: Identities of the exposures that it was sensed on. It holds their
@@ -56,7 +78,7 @@ class StarField(eqx.Module):
     names: tuple[str, ...] = eqx.field(static=True, converter=tuple)
     point_nm: Array = eqx.field(converter=as_float_leaf)
     field: Array = eqx.field(converter=as_complex_leaf)
-    slope: Callable[[Array], Array]
+    field_of: Callable[[Array], Array]
     error: Array | None = eqx.field(default=None, converter=optional(as_complex_leaf))
     sensed_on: tuple[str, ...] = eqx.field(default=(), static=True, converter=tuple)
 
@@ -79,7 +101,7 @@ class StarField(eqx.Module):
         names: Iterable[str],
         point_nm: ArrayLike,
     ) -> Self:
-        """Take the field and its products from a function of the coefficients.
+        """Take the field and its answer from a function of the coefficients.
 
         Args:
             field_of: Function from ``(M,)`` nm to the field ``(C, ny, nx)``.
@@ -87,9 +109,14 @@ class StarField(eqx.Module):
             point_nm: Where to linearize, such as the command that is held.
         """
         point = as_float_leaf(point_nm)
-        field, slope = jax.linearize(field_of, point)
-        # What the function holds as NumPy arrays comes back as such.
-        return cls(names, point, field, jax.tree.map(jnp.asarray, slope))
+        field = jax.linearize(field_of, point)[0]
+        if not isinstance(field_of, eqx.Module):
+            # What the function closes over becomes leaves, so that it passes jit.
+            converted, held = jax.closure_convert(field_of, point)
+            field_of = jax.tree_util.Partial(
+                lambda *parts: converted(parts[-1], *parts[:-1]), *held
+            )
+        return cls(names, point, field, field_of)
 
     @classmethod
     def from_table(
@@ -101,11 +128,34 @@ class StarField(eqx.Module):
     ) -> Self:
         """Take a delivered response, shape ``(M, C, ny, nx)`` per nm."""
         response = as_complex_leaf(response)
-        star = cls(names, point_nm, field, jax.tree_util.Partial(_contract, response))
+        star = cls(names, point_nm, field, _Response(response))
         wanted = len(star.names), *star.field.shape
         if response.shape != wanted:
             raise ValueError(f"expected a response {wanted}, got {response.shape}")
         return star
+
+    def linear_map(self) -> Callable[[Array], Array]:
+        """Return the map from a step ``(M,)`` in nm to the change of the field.
+
+        It is a tree of arrays that passes through ``jax.jit`` and
+        ``jax.linear_transpose``.
+        """
+        if isinstance(self.field_of, _Laid):
+            return self.field_of.linear
+        slope = jax.linearize(self.field_of, self.point_nm)[1]
+        # What the function holds as NumPy arrays comes back as such.
+        return jax.tree.map(jnp.asarray, slope)
+
+    def held(self) -> Self:
+        """Return the same field with its linear map laid, for a loop that asks often.
+
+        The result answers without evaluating the function again, and no file takes it.
+        """
+        return replace(self, field_of=_Laid(self.linear_map()))
+
+    def slope(self, step_nm: Array) -> Array:
+        """Return the change of the field for a step ``(M,)`` in nm from the point."""
+        return self.linear_map()(step_nm)
 
     def at(self, wavefront: Wavefront) -> Array:
         """Return the field at a whole wavefront, zero in each mode it leaves out."""
@@ -126,7 +176,5 @@ class StarField(eqx.Module):
 
     def answers(self, names: Iterable[str]) -> Array:
         """Return the change of the field per nm of some modes, ``(n, C, ny, nx)``."""
-        still = jnp.zeros(len(self.names))
-        return jax.lax.map(
-            lambda i: self.slope(still.at[i].set(1.0)), self.places(names)
-        )
+        still, slope = jnp.zeros(len(self.names)), self.linear_map()
+        return jax.lax.map(lambda i: slope(still.at[i].set(1.0)), self.places(names))
