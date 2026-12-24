@@ -13,13 +13,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import arcsec2rad, two_pi
-from hwoutils.conversions import arcsec_to_lambda_d, lambda_d_to_arcsec
-from hwoutils.leaves import is_concrete, require_range
+from hwoutils.conversions import arcsec_to_lambda_d
+from hwoutils.leaves import as_float64, is_concrete, require_range
 from jaxtyping import Array
 
 from optixstuff.camera import AbstractCamera, mark_spots, require_on_detector
 from optixstuff.grids import PixelGrid
-from optixstuff.light import PIXEL_UNKNOWN, Image, Lattice, Wavefront, _as_float64
+from optixstuff.light import PIXEL_UNKNOWN, Image, Lattice, Wavefront
 from optixstuff.optics import AbstractOptics, Support
 from optixstuff.spectral import Band
 
@@ -72,10 +72,10 @@ class ToyCoronagraph(AbstractOptics):
 
     band: Band = eqx.field(static=True)
     diameter_m: float = eqx.field(static=True)
-    period_arcsec: Array = eqx.field(converter=_as_float64)
-    stop: Array = eqx.field(default=0.8, converter=_as_float64)
+    period_arcsec: Array = eqx.field(converter=as_float64)
+    stop: Array = eqx.field(default=0.8, converter=as_float64)
     order: int = eqx.field(static=True, default=48)
-    wavefront_nm: Array = eqx.field(default=(0.0, 0.0, 0.0), converter=_as_float64)
+    wavefront_nm: Array = eqx.field(default=(0.0, 0.0, 0.0), converter=as_float64)
 
     def __check_init__(self):
         """Refuse a stop that sees the edge of a displaced pupil, and too few points."""
@@ -85,15 +85,12 @@ class ToyCoronagraph(AbstractOptics):
             raise ValueError(f"wavefront_nm needs one number for each of {self.MODES}")
         require_range("period_arcsec", self.period_arcsec, 0, open_low=True)
         if is_concrete(self.period_arcsec, self.stop):
-            shift = self._lod_arcsec(self.band.high_nm) / float(self.period_arcsec)
+            shift = self.lod_arcsec(self.band.high_nm) / float(self.period_arcsec)
             if not 0 < float(self.stop) <= 1 - 2 * shift:
                 raise ValueError(
                     f"stop must be positive and at most {1 - 2 * shift}, or the mask "
                     "moves the edge of the pupil into it"
                 )
-
-    def _lod_arcsec(self, nm) -> float:
-        return float(lambda_d_to_arcsec(1.0, nm, self.diameter_m))
 
     @property
     def open_share(self) -> float:
@@ -103,14 +100,14 @@ class ToyCoronagraph(AbstractOptics):
     @property
     def reach_arcsec(self) -> float:
         """Largest distance along an axis at which the sum over the stop converges."""
-        return (self.order - 12) / 3.5 * self._lod_arcsec(self.band.low_nm)
+        return (self.order - 12) / 3.5 * self.lod_arcsec(self.band.low_nm)
 
     @property
     def support(self) -> Support:
         """Four lambda/D at the red edge."""
         radius_lod = 4.0
         return Support(
-            radius_lod * self._lod_arcsec(self.band.high_nm),
+            radius_lod * self.lod_arcsec(self.band.high_nm),
             "four lambda/D, past the bright rings of the stop",
         )
 
@@ -121,10 +118,10 @@ class ToyCoronagraph(AbstractOptics):
         points inside the reach. Where that is nearer than :meth:`Lattice.room_for`
         asks, more ``order`` lays more points.
         """
-        lod = self._lod_arcsec(self.band.low_nm)
+        lod = self.lod_arcsec(self.band.low_nm)
         step = lod / 4
         farthest = np.abs(grid.corners()).max()
-        square = Lattice.room_for(farthest, self._lod_arcsec(self.band.high_nm))
+        square = Lattice.room_for(farthest, self.lod_arcsec(self.band.high_nm))
         room = int(min(np.ceil(square / step), self.reach_arcsec // step - 9))
         count = 2 * (room + 9) + 1
         points = PixelGrid.regular((count, count), step, "arcsec")
@@ -141,7 +138,7 @@ class ToyCoronagraph(AbstractOptics):
             raise ValueError("this optic needs a grid in arcsec")
         if wavefront is not None:
             wavefront = wavefront.match(self.MODES)
-        nodes = _as_float64(nodes_nm)
+        nodes = as_float64(nodes_nm)
         inside = (nodes >= self.band.low_nm) & (nodes <= self.band.high_nm)
         nodes = eqx.error_if(nodes, ~inside, "a node lies outside the optic's band")
         return nodes, wavefront
@@ -155,7 +152,7 @@ class ToyCoronagraph(AbstractOptics):
         return shift, jnp.where(far, PIXEL_UNKNOWN, 0).astype(jnp.int32)
 
     def _image(self, data, status, grid, axes) -> Image:
-        cutoff = 1 / self._lod_arcsec(self.band.low_nm)
+        cutoff = 1 / self.lod_arcsec(self.band.low_nm)
         return Image(data, status, grid, axes, "density", cutoff)
 
     def _stop(self, coefficients_nm, nm, shift):
@@ -246,7 +243,7 @@ class ToyCoronagraph(AbstractOptics):
         """Return the radius of a source, points on it, and their shares."""
         if diameter_arcsec is None:
             return 0.0, np.zeros((1, 2)), np.ones(1)
-        radius = _as_float64(diameter_arcsec) / 2
+        radius = as_float64(diameter_arcsec) / 2
         radius = eqx.error_if(radius, ~(radius >= 0), "a diameter is not negative")
         across, up, weights = _disk_rule(4)
         up = np.broadcast_to(up[:, None], across.shape)
@@ -265,8 +262,9 @@ class ToyCoronagraph(AbstractOptics):
         nodes, wavefront = self._accept(nodes_nm, grid, wavefront)
         shift, status = self._place(grid, pose)
         radius, points, chances = self._disk(diameter_arcsec)
-        offset = _as_float64(offset_arcsec)
-        beyond = jnp.any(jnp.abs(offset) + radius > self.reach_arcsec) | jnp.any(status)
+        offset = as_float64(offset_arcsec)
+        placed = jnp.all(jnp.abs(offset) + radius <= self.reach_arcsec)
+        beyond = ~placed | jnp.any(status)
         nodes = eqx.error_if(nodes, beyond, "the source or a sample lies too far out")
         coefficients_nm, _, _ = self._drift(wavefront)
 
@@ -290,7 +288,7 @@ class ToyCoronagraph(AbstractOptics):
         """
         nodes, wavefront = self._accept(nodes_nm, grid, wavefront)
         shift, status = self._place(grid, pose)
-        offset = _as_float64(offset_arcsec)
+        offset = as_float64(offset_arcsec)
         radius, points, chances = self._disk(diameter_arcsec)
         placed = jnp.all(jnp.abs(offset) + radius <= self.reach_arcsec)
         offset = jnp.where(placed, offset, 0.0)
@@ -323,7 +321,7 @@ class ToyCoronagraph(AbstractOptics):
         if axes is None or max(np.abs(at).max() for at in axes) > self.reach_arcsec:
             return super().apply(light, nodes_nm, grid, wavefront, pose, lattice)
         nodes, wavefront = self._accept(nodes_nm, grid, wavefront)
-        light = _as_float64(light)
+        light = as_float64(light)
         if light.shape != (nodes.size, *points.shape):
             raise ValueError(
                 f"light must have shape {(nodes.size, *points.shape)}: one value "
@@ -353,7 +351,7 @@ class ToyCoronagraph(AbstractOptics):
         """
         nodes, _ = self._accept(nodes_nm, grid, wavefront)
         shift, status = self._place(grid, pose)
-        copy = self._lod_arcsec(1.0) * nodes / self.period_arcsec / self.stop
+        copy = self.lod_arcsec(1.0) * nodes / self.period_arcsec / self.stop
         x = grid.regular_axes().x - shift[0]
         phase = two_pi * x[:, None] / self.period_arcsec
 
@@ -365,7 +363,7 @@ class ToyCoronagraph(AbstractOptics):
 
         passed = 3 / 8 - overlap(copy) * jnp.cos(phase) / 2
         passed = passed + overlap(2 * copy) * jnp.cos(2 * phase) / 8
-        across = self.stop**2 * arcsec2rad**2 * passed @ _as_float64(light)
+        across = self.stop**2 * arcsec2rad**2 * passed @ as_float64(light)
         return self._image(jnp.broadcast_to(across, grid.shape), status, grid, ())
 
 
@@ -399,7 +397,7 @@ class ToySpectrograph(AbstractCamera):
     count: int = eqx.field(static=True)
     pitch_arcsec: float = eqx.field(static=True)
     magnification: float = eqx.field(static=True)
-    dispersion_arcsec: Array = eqx.field(converter=_as_float64)
+    dispersion_arcsec: Array = eqx.field(converter=as_float64)
     spot_arcsec: float = eqx.field(static=True)
 
     def cells(self) -> PixelGrid:
