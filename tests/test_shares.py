@@ -1,0 +1,374 @@
+"""The share of each sample inside an outline that is moved and offset.
+
+Truth sources, none of which shares code with ``Outline.shares``: the closed form of a
+circle on square samples (``optixstuff.apertures``), polygons clipped to every sample,
+Fourier transforms of polygons whose corners are moved here in NumPy, and areas of
+plane figures.
+"""
+
+import ineedvalidation as vv
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from hwoutils.testing import ulps
+
+from optixstuff import Arc, Outline, PixelGrid, Placement, Segment
+from optixstuff.apertures import _circle_square_weights
+
+PENTAGON = np.array([(2.4, 0.0), (0.9, 2.3), (-1.8, 1.7), (-2.2, -1.1), (0.3, -2.5)])
+PIVOT = np.array([0.2, -0.1])
+# Shift in m, clock, log magnification, both shears, offset in m.
+MOVE = np.array([0.031, -0.047, 0.21, 0.03, 0.02, -0.035, 0.013])
+D = 6.0
+GRID = PixelGrid.pupil(48)
+
+
+def _loop(points, *, hole=False):
+    points = [tuple(p) for p in np.asarray(points, float)[:: -1 if hole else 1]]
+    return [
+        Segment(*ends) for ends in zip(points, points[1:] + points[:1], strict=True)
+    ]
+
+
+def _area(points):
+    after = np.roll(points, -1, axis=0)
+    return np.sum(points[:, 0] * after[:, 1] - points[:, 1] * after[:, 0]) / 2
+
+
+def _circle(center, radius, *, ccw=True):
+    start = (center[0] + radius, center[1])
+    return [Arc(start, start, tuple(center), ccw=ccw)]
+
+
+def _outline(*loops, names=()):
+    return Outline.from_loops(loops, unit="m", frame="stop", names=names)
+
+
+def _placement(move):
+    return Placement(
+        shift_m=move[:2],
+        clock_rad=move[2],
+        log_magnification=move[3],
+        shear=move[4:6],
+        pivot_m=PIVOT,
+        frame="stop",
+    )
+
+
+def _part():
+    """A pentagon with a round hole and a cap whose arc meets its chord at corners."""
+    turn = np.array([0.3, 2.6])
+    ends = (-1.0, 0.5) + 0.5 * np.stack((np.cos(turn), np.sin(turn)), axis=1)
+    p, q = (tuple(end) for end in ends)
+    cap = [Segment(p, q), Arc(q, p, (-1.0, 0.5), ccw=False)]
+    return _outline(_loop(PENTAGON), _circle((0.6, -0.4), 0.7, ccw=False), cap)
+
+
+def _moved_by_hand(points, move):
+    """Corners offset by the lines beside them, then sheared, turned and shifted."""
+    ahead, behind = np.roll(points, -1, axis=0), np.roll(points, 1, axis=0)
+    out = []
+    for a, p, b in zip(behind, points, ahead, strict=True):
+        ways = np.stack((p - a, b - p))
+        normals = np.stack((ways[:, 1], -ways[:, 0]), axis=1)
+        normals /= np.hypot(*ways.T)[:, None]
+        out.append(np.linalg.solve(normals, normals @ p + move[6]))
+    a, b = move[4:6]
+    values, axes = np.linalg.eigh([[a, b], [b, -a]])
+    stretch = axes @ np.diag(np.exp(values + move[3])) @ axes.T
+    cos, sin = np.cos(move[2]), np.sin(move[2])
+    linear = np.array([[cos, -sin], [sin, cos]]) @ stretch
+    return PIVOT + move[:2] + (np.array(out) - PIVOT) @ linear.T
+
+
+def _clipped(points, grid, unit_m):
+    """Shares of a convex polygon, clipped to each sample by its four sides."""
+    x, y = (np.asarray(axis) for axis in grid.regular_axes())
+    step = grid.step
+    found = np.zeros(grid.shape)
+    for i, j in np.ndindex(grid.shape):
+        polygon = (points / unit_m - (x[j], y[i])) / step
+        for axis in (0, 1):
+            for sign in (1, -1):
+                room = 0.5 - sign * polygon[:, axis]
+                after = np.roll(polygon, -1, axis=0)
+                there = np.roll(room, -1)
+                kept = []
+                for p, q, a, b in zip(polygon, after, room, there, strict=True):
+                    if a >= 0:
+                        kept.append(p)
+                    if (a > 0 > b) or (a < 0 < b):
+                        kept.append(p + (q - p) * a / (a - b))
+                polygon = np.array(kept).reshape(-1, 2)
+        found[i, j] = _area(polygon)
+    return found
+
+
+def _wave(points, k):
+    """The transform of a polygon at cycles per meter k, from its edges alone."""
+    way = np.roll(points, -1, axis=0) - points
+    a, b = points @ k.T, way @ k.T
+    side = np.outer(way[:, 0], k[:, 1]) - np.outer(way[:, 1], k[:, 0])
+    waves = side * np.exp(-2j * np.pi * (a + b / 2)) * np.sinc(b)
+    return waves.sum(axis=0) / (2j * np.pi * np.sum(k * k, axis=1))
+
+
+@vv.case("outline-shares", "code-verification", basis="floating-point")
+@pytest.mark.float64_only(reason="the bound is that of 64 bits")
+@pytest.mark.parametrize(
+    ("center", "radius"),
+    [((0.0, 0.0), 5.0), ((0.13, 0.4), 12.3), ((0.3, -0.2), 0.02), ((0.5, 0.5), 0.5)],
+    ids=["through corners", "large", "inside one sample", "touches four sides"],
+)
+def test_a_circle_has_its_closed_form(center, radius):
+    """Fails if an arc is taken as its chord or loses a crossing with a sample's side.
+
+    The circle of radius 5 passes through the corners (3, 4) and touches a side at each
+    of its four ends. The slopes in its place and radius are finite there, and the
+    slope of its area in the radius is its circumference. Where it touches a side, the
+    chord behind that side is a root, so a slope has half of the digits.
+    """
+    grid = PixelGrid.regular((29, 30), 1.0, "meter", center=(14.5, 14.5))
+    rows, columns = (np.arange(n) - 14.5 for n in grid.shape)
+    circle = _outline(_circle(center, radius))
+    want = _circle_square_weights(
+        rows[:, None] - center[1], columns[None] - center[0], jnp.asarray(radius)
+    )
+    np.testing.assert_allclose(circle.shares(grid), want, atol=1e-12, rtol=0)
+
+    def moved(v):
+        return circle.shares(grid, Placement(shift_m=v[:2], frame="stop"), v[2])
+
+    slopes = np.asarray(jax.jacfwd(moved)(jnp.zeros(3)))
+    assert np.all(np.isfinite(slopes))
+    total = slopes.sum(axis=(0, 1))
+    np.testing.assert_allclose(total, [0, 0, 2 * np.pi * radius], atol=1e-7)
+
+
+@vv.case("outline-shares", "code-verification", basis="floating-point")
+@pytest.mark.float64_only(reason="the bound is that of 64 bits")
+def test_a_moved_polygon_is_its_corners_moved_by_hand():
+    """Fails if an offset has the other sign, or a move is made in another order.
+
+    The shares are those of the moved polygon clipped to each sample. Its image is
+    asked too: the sum over the samples of a wave is the transform of the polygon times
+    that of a sample, plus the same at every whole number of waves per sample more,
+    where the middles of the samples, half a sample beside the axis, give the sign.
+    """
+    outline, points = _outline(_loop(PENTAGON)), _moved_by_hand(PENTAGON, MOVE)
+    shares = np.asarray(
+        outline.shares(GRID, _placement(MOVE), MOVE[6], pupil_diameter_m=D)
+    )
+    np.testing.assert_allclose(shares, _clipped(points, GRID, D), atol=1e-12, rtol=0)
+    # Corners cut off by the radius of the offset would be another figure.
+    area = _area(points)
+    np.testing.assert_allclose(shares.sum() * (D / 48) ** 2, area, rtol=1e-12)
+
+    x = (np.arange(48) - 23.5) / 48
+    more = np.stack(np.meshgrid(np.arange(-90, 91), np.arange(-90, 91)), -1)
+    more = more.reshape(-1, 2)
+    sign = 1 - 2 * (more.sum(axis=1) % 2)
+    for k in np.array([(0.62, 0.24), (-2.4, 1.4), (5.2, 5.8)]):  # waves across D
+        rows, columns = (np.exp(-2j * np.pi * each * x) for each in k[::-1])
+        every = k + 48 * more
+        want = _wave(points, every / D) * np.sinc(every / 48).prod(axis=1) * sign
+        np.testing.assert_allclose(
+            rows @ shares @ columns * (D / 48) ** 2, want.sum(), atol=1e-7 * area
+        )
+
+
+@vv.case("outline-shares", "code-verification", basis="floating-point")
+@pytest.mark.float64_only(reason="the bound is that of 64 bits")
+def test_a_strut_across_a_circle_leaves_two_caps():
+    """Fails if a hole adds light, or an edge along the sides of samples is lost.
+
+    A strut of three rows crosses a circle: the rows beside it are those of the circle.
+    Then the part turns, and its area is that of the circle less that of the strip.
+    """
+    grid = PixelGrid.regular((40, 40), 1.0, "meter")
+    radius, half = 14.3, 1.5
+    x = np.sqrt(radius**2 - half**2)
+    caps = [[Arc((x, s * half), (-x, s * half), (0, 0), ccw=s > 0)] for s in (1, -1)]
+    caps[0].append(Segment((-x, half), (x, half)))
+    caps[1] = [Arc((-x, -half), (x, -half), (0, 0)), Segment((x, -half), (-x, -half))]
+    part = _outline(*caps)
+    middle = Placement(shift_m=(0.0, 0.0), frame="stop")
+    want = np.array(_outline(_circle((0, 0), radius)).shares(grid))
+    rows = np.arange(40) - 19.5
+    want *= np.clip(np.abs(rows) + 0.5 - half, 0, 1)[:, None]
+    # The row in the middle of two samples is cut in half.
+    np.testing.assert_allclose(
+        part.shares(grid, middle)[rows > 2], want[rows > 2], atol=1e-12
+    )
+    strip = 2 * (half * x + radius**2 * np.arcsin(half / radius))
+    turned = part.shares(grid, Placement(clock_rad=0.4, frame="stop"))
+    np.testing.assert_allclose(turned.sum(), np.pi * radius**2 - strip, rtol=1e-12)
+    hole = _outline(_circle((0, 0), radius), _circle((1.1, 2.0), 3.0, ccw=False))
+    np.testing.assert_allclose(
+        hole.shares(grid).sum(), np.pi * (radius**2 - 9), rtol=1e-12
+    )
+
+
+@pytest.mark.float64_only(reason="differences of 32 bits do not reach 1e-6")
+@pytest.mark.medium(reason="first and second slopes of lines and arcs, 8 s cold")
+def test_the_slopes_are_those_of_differences():
+    """Fails if a slope in place, turn, size, shear or offset is wrong, or a second one.
+
+    The part has lines, an arc that meets a line at a corner, and a whole circle that
+    the shear turns into an ellipse.
+    """
+    part = _part()
+    weights = jnp.asarray(np.random.default_rng(0).standard_normal(GRID.shape))
+
+    @jax.jit
+    def drawn(move):
+        return part.shares(GRID, _placement(move), move[6], pupil_diameter_m=D)
+
+    slope = jax.jit(jax.grad(lambda move: jnp.sum(weights * drawn(move))))
+    steps = 1e-6 * np.eye(7)
+    each = np.stack([(drawn(MOVE + h) - drawn(MOVE - h)) / 2e-6 for h in steps], -1)
+    found = np.asarray(jax.jacfwd(drawn)(jnp.asarray(MOVE)))
+    size = np.abs(each).max(axis=(0, 1))
+    np.testing.assert_allclose(found / size, each / size, atol=1e-6)
+    back = np.einsum("ij,ijk", weights, found)
+    np.testing.assert_allclose(slope(MOVE), back, rtol=1e-9)
+    twice = np.stack([(slope(MOVE + h) - slope(MOVE - h)) / 2e-6 for h in steps])
+    curved = np.asarray(jax.jacfwd(slope)(jnp.asarray(MOVE)))
+    np.testing.assert_allclose(curved, twice, atol=1e-6 * np.abs(twice).max())
+
+
+@vv.case("outline-shares", "code-verification", basis="exact-algebra")
+def test_an_offset_keeps_the_corners(precision):
+    """Fails if corners are rounded, or an offset by name moves another edge.
+
+    A rectangle of 3 by 2 with offsets p of its two long edges and q of the short ones
+    is 3 + 2 q by 2 + 2 p. With rounded corners it would open less by the part of the
+    four squares outside a circle. A name that no edge has, and two names without a
+    corner between them, are refused.
+    """
+    corners = np.array([(-1.5, -1.0), (1.5, -1.0), (1.5, 1.0), (-1.5, 1.0)])
+    part = _outline(_loop(corners), names=("long", "short") * 2)
+    grid = PixelGrid.regular((40, 40), 0.1, "meter")
+
+    def area(offset):
+        return part.shares(grid, None, offset).sum() * 0.01
+
+    p, q = jnp.asarray(0.07, precision), jnp.asarray(-0.12, precision)
+    tol = float(ulps(400, jnp.asarray(6.0, precision)))
+    want = (3 + 2 * float(q)) * (2 + 2 * float(p))
+    np.testing.assert_allclose(area({"long": p, "short": q}), want, atol=tol)
+    np.testing.assert_allclose(area({"long": p}), 3 * (2 + 2 * float(p)), atol=tol)
+    same = (3 + 2 * float(p)) * (2 + 2 * float(p))
+    np.testing.assert_allclose(area(p), same, atol=tol)
+    assert (4 - np.pi) * float(p) ** 2 > 10 * tol
+    with pytest.raises(ValueError, match="'gap'"):
+        area({"gap": p})
+    middle = np.insert(corners, 1, (0.0, -1.0), axis=0)
+    with pytest.raises(ValueError, match="without a corner"):
+        _outline(_loop(middle), names=("a", "b", "b", "b", "a"))
+
+
+@vv.case("outline-shares", "code-verification", basis="exact-algebra")
+def test_loops_that_an_offset_lets_overlap_add_up(precision):
+    """Fails if overlapping loops are cut, or the closed ones leave light in a row.
+
+    Two squares of 2.6 stand 0.4 apart. With an offset of 0.5 they share a strip of 0.6
+    by 3.6, whose samples count twice. Beside the loops every row is dark again.
+    """
+    corners = 1.3 * np.array([(-1, -1), (1, -1), (1, 1), (-1, 1)])
+    pair = _outline(*(_loop(corners + np.array([x, 0.0])) for x in (-1.5, 1.5)))
+    grid = PixelGrid.regular((12, 15), 1.0, "meter")
+    shares = np.asarray(pair.shares(grid, None, jnp.asarray(0.5, precision)))
+    tol = float(ulps(16, jnp.ones((), precision)))
+    np.testing.assert_allclose(shares[5, 7], 1.6, atol=tol)
+    np.testing.assert_allclose(shares.sum(), 2 * 3.6**2, atol=50 * tol)
+    assert np.max(np.abs(shares[:, 12:])) <= tol
+
+
+def test_a_mirrored_grid_and_what_lies_outside():
+    """Fails if a grid that is mirrored, turned or too small for the part is misread.
+
+    The two grids have their axes exchanged, so their shares are transposed. Rows and
+    columns that a smaller grid leaves out change nothing in the others. A size that
+    the pieces of the edges cannot follow gives NaN and no wrong number.
+    """
+    part, move = _part(), _placement(MOVE)
+    turned = PixelGrid((14, 15), 7, 6.5, ((0.4, -0.3), (0.3, 0.4)), "meter")
+    mirrored = PixelGrid((15, 14), 6.5, 7, ((-0.3, 0.4), (0.4, 0.3)), "meter")
+    whole = np.asarray(part.shares(turned, move, MOVE[6]))
+    atol = float(ulps(64, jnp.ones(())))
+    np.testing.assert_allclose(
+        part.shares(mirrored, move, MOVE[6]), whole.T, atol=atol, rtol=0
+    )
+    cut = PixelGrid((8, 7), 4, 2.5, ((0.4, -0.3), (0.3, 0.4)), "meter")
+    np.testing.assert_allclose(
+        part.shares(cut, move, MOVE[6]), whole[4:12, 3:10], atol=atol, rtol=0
+    )
+    far = Placement(log_magnification=np.log(4.0), frame="stop")
+    assert np.all(np.isnan(part.shares(turned, far)))
+    with pytest.raises(ValueError, match="pupil_diameter_m"):
+        part.shares(GRID)
+    with pytest.raises(ValueError, match="arcsec"):
+        part.shares(PixelGrid.regular((4, 4), 1.0, "arcsec"))
+
+
+def _raster(points, n, gray=1):
+    """Whether the middle of each of n by n samples lies in a convex polygon."""
+    axis = (np.arange(n * gray) + 0.5) / gray - n / 2
+    x, y = np.meshgrid(axis, axis)
+    inside = np.ones(x.shape)
+    for p, q in zip(points, np.roll(points, -1, axis=0), strict=True):
+        inside *= (q[0] - p[0]) * (y - p[1]) >= (q[1] - p[1]) * (x - p[0])
+    return inside.reshape(n, gray, n, gray).mean(axis=(1, 3))
+
+
+def test_the_outline_of_a_raster_has_the_open_side_on_its_left():
+    """Fails if a hole runs like a rim, or a raster open at its border is refused.
+
+    An annulus, and a square that fills its raster, on a grid whose y axis points down.
+    """
+    n = 40
+    grid = PixelGrid((n, n), 19.5, 19.5, ((0.1, 0.0), (0.0, -0.1)), "meter")
+    radius = np.hypot(*np.meshgrid(np.arange(n) - 19.5, np.arange(n) - 19.5))
+    ring = Outline.from_sampled((radius < 14) & (radius > 6), grid, frame="stop")
+    outer, hole = sorted(
+        (_area(np.asarray(p)) for p in ring.boundary()),
+        reverse=True,
+    )
+    assert hole < 0 < outer
+    edge = 2 * np.pi * (14 + 6)
+    assert abs((outer + hole) * 100 - np.pi * (14**2 - 6**2)) < 0.1 * edge
+    full = Outline.from_sampled(np.ones((n, n)), grid, frame="stop")
+    np.testing.assert_allclose(full.shares(grid)[1:-1, 1:-1], 1.0)
+    with pytest.raises(ValueError, match="one half"):
+        Outline.from_sampled(np.zeros((n, n)), grid, frame="stop")
+
+
+@pytest.mark.parametrize(("gray", "straight"), [(1, 1.0), (16, 0.0)])
+def test_the_edge_of_a_raster_moves_by_its_offset(gray, straight):
+    """Fails if an offset moves the staircase of a raster and not its edge.
+
+    A pentagon on 200 samples. The area that an offset adds is that of the polygon,
+    whose edges and corners are known, to 0.5 percent. The staircase of a raster of
+    zeros and ones is 5 percent longer, and is what is drawn without ``straight_px``.
+    The outline also lies where the polygon does.
+    """
+    points = 35.0 * PENTAGON
+    grid = PixelGrid.regular((200, 200), 1.0, "meter")
+    raster, offset = _raster(points, 200, gray), 0.4
+
+    def gain(straight_px):
+        edge = Outline.from_sampled(raster, grid, frame="stop", straight_px=straight_px)
+        return float((edge.shares(grid, None, offset) - edge.shares(grid)).sum())
+
+    still = np.zeros(7)
+    grown = _moved_by_hand(points, np.array([*still[:6], offset]))
+    want = _area(grown) - _area(points)
+    assert abs(gain(straight) / want - 1) < 5e-3
+    back = Outline.from_sampled(raster, grid, frame="stop", straight_px=straight)
+    away = np.abs(np.asarray(back.shares(grid)) - _raster(points, 200, 16))
+    # Over 400 samples of edge: 0.07 of each, and 0.004 of each from open shares.
+    assert away.sum() < (45 if gray == 1 else 2.5)
+    if gray == 1:
+        assert gain(0.0) / want - 1 > 0.04
