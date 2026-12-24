@@ -164,9 +164,26 @@ bridging perimeter gaps; the internal segment gaps reduce collecting area only
 through the declared segment sizes, and do not define the aperture diameter.
 `SegmentedPupil.outline` is the exact edge of the open area as an `Outline` in
 meters, one loop for each segment in the order of `segment_centers_m`, and
-`segment_outlines` has the same loops one by one. Draw the entrance of an optic from
-it: `sample` and `amplitude` count points, which place an edge only to a share of a
-cell.
+`segment_outlines` has the same loops one by one. `amplitude(grid)` is the open share of
+each sample.
+
+An outline draws itself on a grid with `outline.shares(grid, placement, edge_offset)`:
+the exact share of each sample that lies inside, for lines and arcs that a `Placement`
+moves, turns, stretches and shears. A gap of 10 mm in a sample of 25 mm darkens it by 40
+percent. The shares have slopes in the placement and in the offset of the edges, so both
+can be free values of a fit. The offset is a number of meters for all edges, positive
+away from the light, or one for each name of an edge. In a segmented pupil the edges
+along the gaps are named `"gap"` and the outer ones `"rim"`:
+
+```python
+wider = segmented.outline.shares(
+    grid, None, {"gap": -1e-3}, pupil_diameter_m=segmented.circumscribed_diameter_m
+)
+```
+
+is the pupil with gaps that are 1 mm darker on each side. Corners stay corners: each
+edge moves along its normal and goes on to where it meets the next one. A stop that is
+known as a raster becomes an outline with `Outline.from_sampled`.
 
 ```{code-cell} ipython3
 segmented = ox.SegmentedPupil(n_rings=2, segment_point_to_point_m=1.2, segment_gap_m=0.01)

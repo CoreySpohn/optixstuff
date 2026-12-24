@@ -196,32 +196,28 @@ def _hexagon_edge(edge):
     return pupil, pitch - np.sqrt(3) / 2 * a, circumscribed, 1
 
 
-@pytest.mark.parametrize("offset", [-1e-9, 1e-9])
+@pytest.mark.float64_only(reason="asks for the seventh digit of a sample")
 @pytest.mark.parametrize("edge", ["single", "ring"])
-def test_segment_edge_is_decided_in_float64(edge, offset):
-    """Fails if the segment mask is decided in float32 arithmetic or geometry.
+def test_segment_edge_is_placed_in_float64(edge):
+    """Fails if the segment geometry is rounded to float32 on the way to a grid.
 
-    Truth: the closed-form edge heights of ``_hexagon_edge``. A pixel center
-    is placed a relative 1e-9 inside or outside the edge, far beyond float64
-    roundoff (1e-16) and well inside float32 rounding (6e-8), where float32
-    arithmetic in the comparisons puts the outer pixel inside. The ring case
+    Truth: the closed-form edge heights of ``_hexagon_edge``. The middle of a narrow
+    sample lies a relative 1e-7 beside the edge, so its share differs from one half by
+    that times the height over the sample. The ring case
     has a gap of 0.2 segment sizes, so its edge height and the circumscribed
     scale of the grid depend on size and gap with different weights: a size
     and gap rounded to float32 before the geometry (0.3 m is not a float32
-    number) move the edge by about 7e-9 relative to the grid, and the mask
-    flips. The single hexagon has D = 2a and does not see that rounding.
-    Basis: exact, the mask is 0 or 1, for the host geometry.
+    number) move the edge by about 7e-9 relative to the grid, a tenth of the
+    difference. The single hexagon has D = 2a and does not see that rounding.
     """
     from optixstuff.grids import PixelGrid
 
     pupil, height, circumscribed, covered = _hexagon_edge(edge)
-    # Row 0 is the axis, inside the center segment; row 1 lies at
-    # y = step * D_circ, a relative ``offset`` from the edge.
-    step = height * (1 + offset) / circumscribed
-    grid = PixelGrid.regular((2, 1), step, "pupil_diameter", center=(0.0, 0.0))
-    amplitude = np.asarray(pupil.amplitude(grid))
-    expected = 1.0 if np.sign(offset) == covered else 0.0
-    np.testing.assert_array_equal(amplitude[:, 0], [1.0, expected])
+    y, step = height * (1 + 1e-7) / circumscribed, 0.01
+    grid = PixelGrid.regular((2, 1), step, "pupil_diameter", center=(0.0, 1 - y / step))
+    share = float(pupil.amplitude(grid)[1, 0]) - 0.5
+    want = covered * 1e-7 * height / (step * circumscribed)
+    assert abs(share / want - 1) < 1e-3
 
 
 def test_sampled_amplitude_of_a_simple_pupil_is_the_lattice_disk():
@@ -259,31 +255,35 @@ def test_a_pupil_without_a_sampled_form_refuses_by_name():
 
 
 @pytest.mark.parametrize("n_rings", [0, 1, 2])
-def test_segmented_amplitude_area_matches_the_hexagon_area_formula(n_rings):
-    """Fails if the sampled segments drift from the stated geometry.
+def test_segmented_amplitude_has_the_area_of_the_hexagons(n_rings):
+    """Fails if the drawn segments drift from the stated geometry, or a gap is lost.
 
-    Truth: the analytic collecting area (1+3n(n+1))*6*(sqrt(3)/4)*a^2 for a
-    gap of 0.1 segment sizes. The sampled area is a pixel count whose edge error
-    scales with the perimeter, so the basis is 2 percent at 512 pixels across
-    the circumscribed diameter (measured about 0.2 percent). Gaps must be dark:
-    the lit fraction of a gapped pupil is below that of the closed one.
+    Truth: the analytic collecting area, for a gap of a tenth of a sample. Without the
+    gap the samples on a shared edge are whole. An offset of the edges along the gaps
+    alone, by minus one part in a thousand of the segment, darkens a strip of that
+    width beside each of them, less 2 parts in a thousand at the corners.
     """
     from optixstuff.grids import PixelGrid
 
-    grid = PixelGrid.pupil(512)
+    grid = PixelGrid.pupil(64)
     pupil = SegmentedPupil(
-        n_rings=n_rings, segment_point_to_point_m=1.0, segment_gap_m=0.1
+        n_rings=n_rings, segment_point_to_point_m=1.0, segment_gap_m=0.005
     )
-    lit = float(np.asarray(pupil.amplitude(grid)).sum())
-    sampled_area = lit * (grid.step * pupil.circumscribed_diameter_m) ** 2
-    assert float(sampled_area) == pytest.approx(
-        float(pupil.collecting_area_m2), rel=2e-2
-    )
+    unit_m2 = (grid.step * pupil.circumscribed_diameter_m) ** 2
+    rtol = 1e-12 if jax.config.jax_enable_x64 else 2e-5
+    area = float(pupil.amplitude(grid).sum()) * unit_m2
+    np.testing.assert_allclose(area, float(pupil.collecting_area_m2), rtol=rtol)
     closed = SegmentedPupil(n_rings=n_rings, segment_point_to_point_m=1.0)
-    closed_area = (
-        float(np.asarray(closed.amplitude(grid)).sum())
-        * (grid.step * closed.circumscribed_diameter_m) ** 2
-    )
-    assert float(closed_area) == pytest.approx(
-        float(closed.collecting_area_m2), rel=2e-2
-    )
+    whole = np.asarray(closed.amplitude(grid))
+    assert abs(whole[32, 32] - 1) < rtol and whole.max() < 1 + 10 * rtol
+
+    names = pupil.outline.names
+    count = names.count("gap")
+    assert count == 2 * (9 * n_rings**2 + 3 * n_rings)
+    if count:
+        diameter_m = pupil.circumscribed_diameter_m
+        dark = pupil.outline.shares(
+            grid, None, {"gap": -1e-3}, pupil_diameter_m=diameter_m
+        )
+        lost = area - float(dark.sum()) * unit_m2
+        np.testing.assert_allclose(lost, count * 0.5e-3, rtol=4e-3)
