@@ -1562,8 +1562,7 @@ def resample(
     For these three kernels, per-pixel flux uses two forms,
     chosen on the host from the pixel areas. When target pixels are smaller
     than source pixels (refinement) the flux is converted to a density, sampled at
-    target centers and multiplied by the target pixel area, which is the
-    model of ``transforms.resample_flux`` with explicit centers and bases:
+    target centers and multiplied by the target pixel area:
     the result is smooth, and the sum is conserved up to sampling error
     (exactly for an interior source at an integer refinement). When the
     target pixels are as large or larger (coarsening, equal scale, or a

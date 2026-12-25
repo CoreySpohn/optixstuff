@@ -24,22 +24,22 @@ from hwoutils.kernels import kaiser_sinc
 from hwoutils.leaves import (
     HostGrid,
     HostTable,
-    as_float_leaf,
+    as_float64,
     holds_tracer,
     optional,
     require_range,
 )
 from hwoutils.numerics import same
-from hwoutils.precision import float_dtype, require_float64
+from hwoutils.precision import require_float64
 from hwoutils.status import (
     LEFT_OUT_BITS,
-    NONFINITE,
     PIXEL_UNKNOWN,
     SOURCE_LEFT_OUT,
     SOURCE_UNKNOWN,
     as_status,
     is_left_out,
     is_unknown,
+    nonfinite_status,
 )
 from jaxtyping import Array, ArrayLike
 
@@ -93,17 +93,6 @@ def _check_axes(names) -> None:
     unlisted = [name for name in names if name not in _AXES]
     if unlisted:
         raise ValueError(f"{unlisted} are not names of axes; use one of {_AXES}")
-
-
-def _as_float64(value) -> Array:
-    """Store a real value in 64 bits, widening a narrower one."""
-    require_float64("sampled light")
-    return as_float_leaf(value).astype(float_dtype())
-
-
-def _nonfinite(data) -> Array:
-    """Return the word NONFINITE where a value is not finite, and 0 elsewhere."""
-    return jnp.where(jnp.isfinite(data), 0, NONFINITE).astype(jnp.int32)
 
 
 def _ending_in(shape, name, values) -> Array:
@@ -171,9 +160,9 @@ class Image(eqx.Module):
             cutoff: Highest spatial frequency of a density, in cycles per grid
                 unit, or None.
         """
-        self.data = _as_float64(data)
+        self.data = as_float64(data)
         words = jnp.broadcast_to(as_status(status), self.data.shape)
-        self.status = words | _nonfinite(self.data)
+        self.status = words | nonfinite_status(self.data)
         self.grid = grid
         self.axes = tuple(axes)
         self.measure = measure
@@ -231,7 +220,7 @@ class Image(eqx.Module):
             The image without that axis, with the same measure and cutoff.
         """
         _check_axes((axis,))
-        weights = _as_float64(weights)
+        weights = as_float64(weights)
         unnamed = self._count_unnamed()
         if weights.ndim != 1:
             raise ValueError("weights must have one axis; map over more with vmap")
@@ -283,7 +272,7 @@ class Image(eqx.Module):
         return eqx.tree_at(
             lambda image: (image.data, image.status),
             self,
-            (data, status | _nonfinite(data)),
+            (data, status | nonfinite_status(data)),
         )
 
 
@@ -640,7 +629,7 @@ class BandRule(eqx.Module):
         Returns:
             The values with n entries along ``axis``.
         """
-        values = _as_float64(values)
+        values = as_float64(values)
         count = (
             self.nodes_nm.size
             if self._held_shares is None
@@ -913,10 +902,8 @@ class Wavefront(eqx.Module):
     """
 
     names: tuple[str, ...] = eqx.field(static=True, converter=tuple)
-    mean_nm: Array = eqx.field(converter=_as_float64)
-    spread_nm: Array | None = eqx.field(
-        default=None, converter=lambda x: None if x is None else _as_float64(x)
-    )
+    mean_nm: Array = eqx.field(converter=as_float64)
+    spread_nm: Array | None = eqx.field(default=None, converter=optional(as_float64))
 
     def __check_init__(self):
         """Refuse repeated names and coefficients that do not match the names."""
@@ -986,7 +973,7 @@ class Pose(eqx.Module):
             the focal-plane mask, so this is not a change of pointing.
     """
 
-    shift_arcsec: Array = eqx.field(converter=_as_float64)
+    shift_arcsec: Array = eqx.field(converter=as_float64)
 
     def __check_init__(self):
         """Refuse anything but one (x, y) pair."""
@@ -1298,7 +1285,7 @@ class Lattice(eqx.Module):
 
     def _place(self, at_arcsec) -> tuple[Array, Array, Array]:
         """Return the weights along y and along x and the status word of each place."""
-        at = _as_float64(at_arcsec)
+        at = as_float64(at_arcsec)
         if at.ndim != 2 or at.shape[1] != 2:
             raise ValueError("at_arcsec must have shape (S, 2): one (x, y) per place")
         columns, rows = self.grid.unit_to_pixel(at[:, 0], at[:, 1])

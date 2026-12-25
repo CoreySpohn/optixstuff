@@ -735,6 +735,18 @@ def test_piece_quadrature():
         gauss_legendre_cells(edges, 0)
 
 
+def test_the_even_average_over_a_band():
+    """Fails if the weights keep the width, or a band without one has no average.
+
+    The mean of the square over (a, b) is (a^2 + a b + b^2) / 3.
+    """
+    nodes, weights = Band(400.0, 700.0).mean_rule(2)
+    assert weights.sum() == 1.0
+    mean = (400.0**2 + 400.0 * 700.0 + 700.0**2) / 3
+    np.testing.assert_allclose(weights @ nodes**2, mean, rtol=1e-15)
+    assert [x.tolist() for x in Band(500.0, 500.0).mean_rule(8)] == [[500.0], [1.0]]
+
+
 def test_parity_scene_resolution():
     """Fails if merge synthesizes a cross-product or replaces the first rule.
 

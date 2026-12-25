@@ -14,17 +14,16 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import HostGrid, holds_tracer, require_range
-from hwoutils.status import INFEASIBLE_RATE, as_status, is_unknown
+from hwoutils.leaves import HostGrid, as_float64, holds_tracer, require_range
+from hwoutils.quadrature import gauss_legendre_rule
+from hwoutils.status import INFEASIBLE_RATE, as_status, is_unknown, nonfinite_status
 from jaxtyping import Array, ArrayLike
 
 from optixstuff.apertures import Circular
 from optixstuff.grids import PixelGrid
-from optixstuff.light import SOURCE_UNKNOWN, _as_float64, _nonfinite
+from optixstuff.light import _REGISTERED, SOURCE_UNKNOWN
 
 __all__ = ["ApertureTable", "IdealCircle"]
-
-_REGISTERED = 1e-9  # tol: algorithm, a step of the lattice
 
 
 @dataclass(frozen=True)
@@ -62,16 +61,16 @@ class IdealCircle:
         lod = frame.lod_to_arcsec(frame.reference_wavelength_nm)
         radius = self.radius_lod * lod
         order = 8 + 4 * math.ceil(self.radius_lod)
-        square, part = np.polynomial.legendre.leggauss(order)
+        square, part = gauss_legendre_rule(0.0, 1.0, order)
         angle = np.pi * np.arange(2 * order) / order
-        out = radius * np.sqrt((square + 1) / 2)[:, None]
+        out = radius * np.sqrt(square)[:, None]
         x = center_arcsec[0] + out * np.cos(angle)
         y = center_arcsec[1] + out * np.sin(angle)
         columns, rows = grid.unit_to_pixel(x, y)
         across = jnp.sinc(columns[..., None] - jnp.arange(grid.shape[1]))
         up = jnp.sinc(rows[..., None] - jnp.arange(grid.shape[0]))
         weights = jnp.einsum("r,ray,rax->yx", part, up, across)
-        return weights * np.pi * radius**2 / (4 * order)
+        return weights * np.pi * radius**2 / (2 * order)
 
 
 class ApertureTable(eqx.Module):
@@ -120,7 +119,7 @@ class ApertureTable(eqx.Module):
         self._nodes = HostGrid(nodes_nm)
         self.offsets_arcsec, self.aperture = offsets_arcsec, aperture
         self.made_of = made_of
-        self.throughput = _as_float64(throughput)
+        self.throughput = as_float64(throughput)
         shape = (2, *offsets_arcsec.shape)
         if self.throughput.shape not in (shape, (*shape, self.nodes_nm.size)):
             raise ValueError(
@@ -129,7 +128,7 @@ class ApertureTable(eqx.Module):
             )
         words = jnp.broadcast_to(as_status(status), offsets_arcsec.shape)
         wrong = jnp.where(self.throughput < 0, INFEASIBLE_RATE, 0)
-        wrong = wrong | _nonfinite(self.throughput)
+        wrong = wrong | nonfinite_status(self.throughput)
         rest = (0, *range(3, self.throughput.ndim))
         words = words | jnp.bitwise_or.reduce(wrong, axis=rest)
         self.status = words.astype(jnp.int32)
@@ -187,7 +186,7 @@ class ApertureTable(eqx.Module):
             cannot be a sum is read as zero. Next to it and outside the table the sums
             mean nothing, and their derivatives are finite.
         """
-        offset = _as_float64(offset_arcsec)
+        offset = as_float64(offset_arcsec)
         if offset.shape != (2,):
             raise ValueError("offset_arcsec must have shape (2,): (x, y)")
         x, y = self.offsets_arcsec.unit_to_pixel(offset[0], offset[1])

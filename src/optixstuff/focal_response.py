@@ -18,6 +18,7 @@ from hwoutils.leaves import (
     optional,
     require_range,
 )
+from hwoutils.numerics import round_up
 from hwoutils.precision import like
 from hwoutils.status import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 from jax.typing import ArrayLike
@@ -387,9 +388,7 @@ class FocalResponse(eqx.Module):
             gain = max(gain, float(np.finfo(dtype).tiny))
         if gain > float(np.finfo(dtype).max):
             gain = np.inf
-        rounded = np.asarray(gain, dtype=dtype)
-        if float(rounded) < gain:
-            rounded = np.nextafter(rounded, np.asarray(np.inf, dtype=dtype))
+        rounded = round_up(gain, dtype)
         updated = replace(
             record,
             bounded=record.bounded and math.isfinite(gain),

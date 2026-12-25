@@ -294,7 +294,7 @@ def _as_grid(grid) -> Knots | ProductEdges:
     than the wavelength tolerance, which ``Knots`` refuses. A plain
     ``HostGrid`` is validated as ``Knots`` like any array.
     """
-    return grid if isinstance(grid, Knots | ProductEdges) else Knots(grid)
+    return grid if isinstance(grid, ProductEdges) else as_knots(grid)
 
 
 def as_knots(knots_nm) -> Knots:
@@ -366,6 +366,20 @@ class Band:
             raise ValueError("spacing must be 'linear' or 'log'")
         edges[0], edges[-1] = self.low_nm, self.high_nm
         return tuple(Band(lo, hi) for lo, hi in pairwise(edges))
+
+    def mean_rule(self, count: int) -> tuple[np.ndarray, np.ndarray]:
+        """Return the rule of an even average over the band.
+
+        Args:
+            count: Gauss-Legendre nodes. A band without width has one node.
+
+        Returns:
+            The nodes in nm, and weights that add to one.
+        """
+        if not self.width_nm:
+            return np.array([self.center_nm]), np.ones(1)
+        nodes, weights = gauss_legendre_cells((self.low_nm, self.high_nm), count)
+        return nodes, weights / weights.sum()
 
 
 def trapezoid_weights(x):

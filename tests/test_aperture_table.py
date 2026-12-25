@@ -243,6 +243,20 @@ def test_a_table_refuses_a_lattice_it_cannot_read(lattice, message):
         table(lattice)
 
 
+def test_an_ideal_circle_holds_the_light_inside_it():
+    """Fails if the rule of the circle loses its area or its radius.
+
+    A round Gaussian of light 1 with a width of half a lambda/D has
+    1 - exp(-2 (r / (lambda/D))^2) of it inside a radius r.
+    """
+    lod = FRAME.lod_to_arcsec(FRAME.reference_wavelength_nm)
+    grid = PixelGrid.regular((41, 45), 0.25 * lod, "arcsec")
+    x, y = grid.coordinates()
+    light = 2 / np.pi / lod**2 * jnp.exp(-2 * (x**2 + y**2) / lod**2)
+    inside = jnp.sum(light * IdealCircle(0.7).weights_on(FRAME, grid, (0.0, 0.0)))
+    np.testing.assert_allclose(inside, 1 - np.exp(-2 * 0.7**2), rtol=1e-7)
+
+
 def test_an_ideal_circle_needs_an_area():
     """Fails if a circle of radius zero is accepted."""
     with pytest.raises(ValueError, match="radius_lod"):

@@ -133,6 +133,15 @@ def test_the_toy_passes_the_shared_test():
     check(replace(TOY, wavefront_nm=OWN_NM))
 
 
+@pytest.mark.parametrize("offset", [(np.nan, 0.0), (0.0, 1.001 * TOY.reach_arcsec)])
+def test_a_field_is_refused_where_an_image_is_marked(offset):
+    """Fails if a source that has no place, or lies beyond the reach, gives a field."""
+    image = TOY.columns(np.array(offset), None, RULE.nodes_nm, GRID)
+    assert np.any(np.asarray(image.status) & SOURCE_UNKNOWN)
+    with pytest.raises(RuntimeError, match="lies too far out"):
+        TOY.fields(np.array(offset), None, RULE.nodes_nm, GRID)
+
+
 def test_the_toy_adds_a_wavefront_to_its_own():
     """Fails if the coefficients of the optic are lost, or added in another order."""
     own = replace(TOY, wavefront_nm=OWN_NM)

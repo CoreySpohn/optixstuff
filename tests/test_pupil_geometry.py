@@ -243,10 +243,9 @@ def test_a_pupil_without_a_sampled_form_refuses_by_name():
     """Fails if the abstract amplitude stops refusing by class name."""
 
     class Bare(AbstractPupil):
+        circumscribed_diameter_m: float = eqx.field(static=True, default=1.0)
+        inscribed_diameter_m: float = eqx.field(static=True, default=1.0)
         collecting_area_m2: jax.Array = eqx.field(default=1.0, converter=as_float_leaf)
-
-        def diameter(self, convention):
-            return 1.0
 
     from optixstuff.grids import PixelGrid
 

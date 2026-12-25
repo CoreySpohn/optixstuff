@@ -54,8 +54,11 @@ def test_what_cannot_be_is_refused():
         WavefrontError(-1.0, 0.0, 60.0)
     with pytest.raises(ValueError, match="one for each frequency"):
         WavefrontError([1.0, 2.0], [1.0, 2.0], 60.0)
-    with pytest.raises(ValueError, match="increase"):
-        WavefrontError([1.0, 2.0], [1.0, 2.0], 60.0, [2.0, 1.0])
+    for places in ([2.0, 1.0], [1.0, np.inf], [1.0, np.nan]):
+        with pytest.raises(ValueError, match="increasing"):
+            WavefrontError([1.0, 2.0], [1.0, 2.0], 60.0, places)
+    with pytest.raises(ValueError, match="cycles_per_m"):
+        WavefrontError([1.0, 2.0], [1.0, 2.0], 60.0, [-1.0, 1.0])
 
 
 def test_an_error_that_settles_changes_less_between_two_images():

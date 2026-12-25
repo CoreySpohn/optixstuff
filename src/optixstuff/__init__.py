@@ -15,7 +15,6 @@ from optixstuff.grids import (
 )
 from optixstuff.linear_remainder import (
     LinearRemainder,
-    l2_norm,
 )
 from optixstuff.optical_elements import (
     AbstractOpticalElement,
@@ -85,7 +84,6 @@ __all__ = [
     "can_reconstruct",
     "frames_for_time",
     "gauss_legendre_cells",
-    "l2_norm",
     "load_psflet_pack",
     "require_band_limit",
     "same_wavelength",
