@@ -500,7 +500,11 @@ class Outline(eqx.Module):
             points = points.at[e].set(moved)
         radii = jnp.asarray(self._radii(), d.dtype) + kinds * d
         # A whole circle that its offset closes is gone, and does not open again.
-        whole = (kinds != 0) & (before == np.arange(len(kinds)))
+        # An author can split a circle into several concentric arcs.
+        same = (kinds != 0) & (kinds == kinds[before])
+        same &= np.all(self.centers.values == self.centers.values[before], axis=1)
+        circles = np.logical_and.reduceat(same, self._loop_starts())
+        whole = np.repeat(circles, self.loop_sizes)
         gone = whole & (radii <= 0)
         centers = jnp.asarray(self.centers.values, d.dtype)
         points = jnp.where(gone[:, None], centers, points)
@@ -650,7 +654,10 @@ class Outline(eqx.Module):
         length of the edges in samples, and hardly with the number of samples.
 
         **Loops that overlap add up.** Two holes that an offset lets run into each other
-        have shares above one where both are open.
+        have shares above one where both are open. An offset inward by more than the
+        radius of a rounded corner lets the edges cross there, and the small loop beyond
+        their crossing has shares down to -1, so that the area stays a smooth function
+        of the offset. Leave such corners sharp, or cut the shares off at zero.
 
         Args:
             grid: A concrete grid: in meters or pupil diameters for an outline in
@@ -663,7 +670,8 @@ class Outline(eqx.Module):
             pupil_diameter_m: Pupil diameter in meters for a pupil-diameter grid.
 
         Returns:
-            Array of shape ``grid.shape``, from 0 to 1 to rounding. It is NaN if the
+            Array of shape ``grid.shape``, from 0 to 1 to rounding, but for loops that
+            overlap and corners that an offset turns inside out. It is NaN if the
             placement and the offset make a piece longer than two samples, as a
             magnification of two does.
 
