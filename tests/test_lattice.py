@@ -66,6 +66,8 @@ def test_the_worst_wave_is_read_as_well_as_stated(lattice, most):
     Fails if the points count along the other axis, or the room is larger than the
     points can serve. ``most`` was measured apart from this library for light (spike:
     1.9e-5 along one axis), and is for solved weights what a trial gave (spike: 5.3e-3).
+    A disk of points is read to twice the error (spike: 1.2 times). Fails if it uses a
+    point beside it, or lacks the corners of the points around a place (165 times).
     """
     at, waves = _places(lattice), _waves(lattice)
     points = np.stack([np.ravel(axis) for axis in lattice.grid.coordinates()], -1)
@@ -81,6 +83,13 @@ def test_the_worst_wave_is_read_as_well_as_stated(lattice, most):
     # place on the rim is on a point, and rounding tells which other points it takes.
     compiled, _ = jax.jit(lattice.read)(values, at)
     np.testing.assert_allclose(compiled, read, rtol=0, atol=0.1 * lattice.error)
+    if lattice.points:
+        rim = np.linspace(0, 2 * np.pi, 200)
+        at = 0.045 * np.stack([np.cos(rim), np.sin(rim)], -1)
+        known = lattice.disk(0.045)
+        table = lattice.filtered(np.where(known, values, np.nan), known)
+        missed = lattice.at(table, at)[0] - np.exp(2j * np.pi * waves @ at.T)
+        assert np.abs(missed).max() < 2 * lattice.error
 
 
 @vv.case("image-registration", "code-verification")
@@ -114,8 +123,7 @@ def test_a_gaussian_is_read_with_its_slope():
     Its waves beyond the cutoff hold 1e-9 of it, so the error of the lattice bounds
     that of the read, and 2 pi times the cutoff times it that of the slope, to a factor
     of three for the slope of the kernel itself (spike: 1.1). Fails if x and y change
-    places, if the derivative in the place is not that of the value, or if a table over
-    a disk uses a point beside it.
+    places, or if the derivative in the place is not that of the value.
     """
     middle, width = np.array([0.011, -0.007]), np.array([1.6, 1.0]) * LOD
 
@@ -136,10 +144,6 @@ def test_a_gaussian_is_read_with_its_slope():
         rtol=0,
         atol=3 * 2 * np.pi * LIGHT.cutoff * LIGHT.error,
     )
-    known, inside = LIGHT.disk(0.045), np.hypot(*at.T) <= 0.045
-    table = LIGHT.filtered(jnp.where(known, values, jnp.nan), known)
-    some, _ = LIGHT.at(table, at[inside])
-    np.testing.assert_allclose(some, truth[inside], rtol=0, atol=2 * LIGHT.error)
 
 
 @vv.case("image-registration", "code-verification")
