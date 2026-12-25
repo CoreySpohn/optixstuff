@@ -487,13 +487,14 @@ def test_a_series_of_a_dark_hole_plays_back(held):
             **{held: given},
         )
         wavefront = history.over(30.0, 160.0)
-        return optic.columns(AXIS, 0.0, RULE.nodes_nm, GRID, wavefront, POSE)
+        pose = Pose([0.0, 0.8 * LOD])
+        return optic.columns(AXIS, 0.0, RULE.nodes_nm, GRID, wavefront, pose)
 
     part, every = played(zone), played(np.ones(FOCAL.shape, dtype=bool))
     known = np.asarray(part.status[0]) == 0
     x, y = (np.asarray(one) / LOD for one in GRID.coordinates())
     assert np.all(np.asarray(part.status[0])[~known] == PIXEL_UNKNOWN)
-    assert 60 < known.sum() < known.size - 40 and np.all(y[known] > -1.2)
+    assert 60 < known.sum() < known.size - 40 and np.all(y[known] > -0.3)
     np.testing.assert_allclose(part.data[:, known], every.data[:, known], rtol=1e-6)
     # What is unknown goes on from the last sample. A step to zero rings in a detector.
     edge = np.asarray(part.data)[0][~known]
