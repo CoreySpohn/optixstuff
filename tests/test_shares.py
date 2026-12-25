@@ -273,8 +273,9 @@ def test_an_offset_keeps_the_corners(precision):
 
     A rectangle of 3 by 2 with offsets p of its two long edges and q of the short ones
     is 3 + 2 q by 2 + 2 p. With rounded corners it would open less by the part of the
-    four squares outside a circle. A name that no edge has, and two names without a
-    corner between them, are refused.
+    four squares outside a circle. The lens between two circles of radius 2 has corners
+    too, where circles of radius 2 + p meet. A name that no edge has, and two names
+    without a corner between them, are refused.
     """
     corners = np.array([(-1.5, -1.0), (1.5, -1.0), (1.5, 1.0), (-1.5, 1.0)])
     part = _outline(_loop(corners), names=("long", "short") * 2)
@@ -291,6 +292,11 @@ def test_an_offset_keeps_the_corners(precision):
     same = (3 + 2 * float(p)) * (2 + 2 * float(p))
     np.testing.assert_allclose(area(p), same, atol=tol)
     assert (4 - np.pi) * float(p) ** 2 > 10 * tol
+    low, high, r = (0.0, -(3**0.5)), (0.0, 3**0.5), 2 + float(p)
+    lens = _outline([Arc(low, high, (-1.0, 0.0)), Arc(high, low, (1.0, 0.0))])
+    want = 2 * r**2 * np.arccos(1 / r) - 2 * np.sqrt(r**2 - 1)
+    area_lens = lens.shares(grid, None, p).sum() * 0.01
+    np.testing.assert_allclose(area_lens, want, atol=tol)
     with pytest.raises(ValueError, match="'gap'"):
         area({"gap": p})
     middle = np.insert(corners, 1, (0.0, -1.0), axis=0)

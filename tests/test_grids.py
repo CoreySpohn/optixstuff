@@ -916,15 +916,19 @@ def test_traced_wavelength_resample_matches_host_and_differentiates(
 
     A target at lambda/D scale built from a traced wavelength must match the
     host-built grid to roundoff, compile once for any value, and have a
-    wavelength derivative equal to a central difference.
+    wavelength derivative equal to a central difference. The detector is displaced, and
+    turned and mirrored against the source where the reconstruction can follow that.
     """
-    source = PixelGrid.regular((17, 17), 0.3, "lod", frame=frame)
-    detector = PixelGrid.regular((12, 12), 0.01, "arcsec")
+    sky = SkyOrientation(20.0)
+    turned = SkyOrientation(60.0, 1) if reconstruction == "linear" else sky
+    source = PixelGrid.regular((17, 17), 0.3, "lod", frame=frame, orientation=sky)
+    detector = PixelGrid.regular((12, 12), 0.01, "arcsec", orientation=turned)
     data = np.random.default_rng(3).random((17, 17))
     image = Image(data, source, (), measure, "x", reconstruction)
 
     def render(wavelength):
-        return resample(image, detector.to_lod(wavelength, frame)).data
+        grid = detector.to_lod(wavelength, frame)
+        return resample(image, grid, shift_xy_px=(0.3, -0.2)).data
 
     for wavelength in (500.0, 640.0):
         np.testing.assert_allclose(
