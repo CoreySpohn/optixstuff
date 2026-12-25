@@ -18,7 +18,7 @@ import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_float_leaf, is_concrete, require_range
-from hwoutils.numerics import roundoff
+from hwoutils.numerics import roundoff, safe_sqrt
 from hwoutils.precision import require_float64
 from jaxtyping import Array, ArrayLike
 from priorities import Gaussian
@@ -193,8 +193,7 @@ class WavefrontHistory(eqx.Module):
         start_s, stop_s = as_float_leaf(start_s), as_float_leaf(stop_s)
         share, table = self._shares(start_s, stop_s), self.scale * self.nm
         mean = share @ table
-        some = share > 0
-        root = jnp.where(some, jnp.sqrt(jnp.where(some, share, 1.0)), 0.0)
+        root = safe_sqrt(jnp.maximum(share, 0))
         around = Gaussian(self.names, mean, (root[:, None] * (table - mean)).T)
         # An optic pays for each column.
         spread = around.select(self.names).root

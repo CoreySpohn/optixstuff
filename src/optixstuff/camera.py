@@ -27,11 +27,12 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.leaves import as_float64
 from hwoutils.numerics import same
 from jaxtyping import Array, ArrayLike
 
 from optixstuff.grids import PixelGrid
-from optixstuff.light import BandRule, Image, _as_float64
+from optixstuff.light import BandRule, Image
 from optixstuff.spectral import Band, SpectralBreaks
 
 __all__ = ["AbstractCamera", "mark_spots", "require_on_detector"]
@@ -179,7 +180,7 @@ class AbstractCamera(eqx.Module):
                 f"the light has {found:.3g} cycles per sample and this camera reads up "
                 f"to {cycles:.3g}: it needs finer samples"
             )
-        nm = _as_float64(nm)
+        nm = as_float64(nm)
         inside = (nm >= band.low_nm) & (nm <= band.high_nm)
         nm = eqx.error_if(nm, ~inside, "a wavelength lies outside the camera's band")
         return jnp.where(jnp.isfinite(light.data), light.data, 0.0), nm
