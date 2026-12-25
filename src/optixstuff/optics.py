@@ -457,7 +457,9 @@ class AbstractOptics(eqx.Module):
                 f"light must have shape {(nodes_nm.size, *points.shape)}: one value "
                 f"per node and point of the lattice, got {light.shape}"
             )
+        return _sum_points(self, light, nodes_nm, points, grid, wavefront, pose)
 
+    def _sum_points(self, light, nodes_nm, points, grid, wavefront, pose) -> Image:
         def columns(offset, nodes):
             return self.columns(offset, None, nodes, grid, wavefront, pose)
 
@@ -607,3 +609,8 @@ class AbstractOptics(eqx.Module):
         far = far & jnp.all(jnp.isfinite(center))
         missing = jnp.where(far, SOURCE_LEFT_OUT, SOURCE_LEFT_OUT | SOURCE_UNKNOWN)
         return jnp.where(placed, 0, missing).astype(jnp.int32)
+
+
+# A loop with a function made inside of the call is a new program at each call by hand.
+# Inside of another program nothing changes.
+_sum_points = eqx.filter_jit(AbstractOptics._sum_points, inline=jax.Inline.JAX_EARLY)
