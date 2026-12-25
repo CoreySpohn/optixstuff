@@ -12,7 +12,7 @@ from hwoutils.numerics import roundoff, safe_norm
 from hwoutils.status import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 from jax.typing import ArrayLike
 from jaxtyping import Array
-from scipy.stats import beta
+from scipy.special import betaincinv
 
 
 @jax.jit
@@ -321,7 +321,7 @@ class LinearRemainder(eqx.Module):
         finite = jnp.all(jnp.isfinite(errors)) & jnp.all(jnp.isfinite(probe_radii))
         if jnp.all(finite_holdout) and finite:
             k = int(jnp.count_nonzero(holdout_errors > tolerance))
-            upper = 1.0 if k == n_probes else beta.ppf(0.95, k + 1, n_probes - k)
+            upper = 1.0 if k == n_probes else betaincinv(k + 1, n_probes - k, 0.95)
             probe_status = 0
         else:
             suggested_radius = jnp.zeros_like(suggested_radius)
