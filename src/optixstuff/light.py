@@ -1079,7 +1079,7 @@ class Lattice(eqx.Module):
                 f"up to {self.cutoff:.6g} cycles per arcsec need less than 0.5"
             )
         if self.points is not None:
-            self._short  # noqa: B018  (it refuses points that leave no room)
+            self.short  # noqa: B018  (it refuses points that leave no room)
 
     @classmethod
     def around(
@@ -1128,7 +1128,7 @@ class Lattice(eqx.Module):
         values is no wave grows in the read, as the class says.
         """
         if self.points is not None:
-            return self.values_error + self._short.error
+            return self.values_error + self.short.error
         kept = 1.0
         for count, cycles in zip(self.grid.shape, self._cycles, strict=True):
             at = (np.arange(32 * max(count - 1, 1)) + 0.5) / 32
@@ -1201,21 +1201,36 @@ class Lattice(eqx.Module):
         """
         columns, rows, held = self._place(at_arcsec)
         along_x, along_y = self._along(columns, 1), self._along(rows, 0)
-        weights = held[:, None, None] * along_y[:, :, None] * along_x[:, None, :]
+        weights = along_y[:, :, None] * along_x[:, None, :]
         return weights.reshape(len(held), -1), _words(held)
 
-    def filtered(self, values: ArrayLike) -> Array:
+    def disk(self, reach_arcsec: float) -> np.ndarray:
+        """Return the points that reads up to a distance from the axis take, (y, x).
+
+        For values that cost much for each point, and for :meth:`filtered`.
+        """
+        x, y = (np.asarray(axis) for axis in self.grid.coordinates())
+        step = np.hypot(*np.asarray(self.grid.basis)).max()
+        return np.hypot(x, y) <= reach_arcsec + math.sqrt(2) * self._margin * step
+
+    def filtered(self, values: ArrayLike, known: np.ndarray | None = None) -> Array:
         """Return what :meth:`at` reads, for values that are read more than once.
 
         Args:
             values: Real or complex values on the points, shape (..., y, x).
+            known: The points that have a value, such as those of :meth:`disk`, or None
+                for all. The others are not used.
 
         Returns:
             A table of the same shape: the filtered values, or the values themselves
             with ``points=None``. One value that is not finite spoils all of it.
         """
         values = _ending_in(self.grid.shape, "values", values)
-        return values if self.points is None else self._short.filtered(values)
+        if self.points is not None:
+            return self.short.filtered(values, known)
+        if known is not None and not np.all(known):
+            raise ValueError("reads from all points need a value on each")
+        return values
 
     def at(self, table: ArrayLike, at_arcsec: ArrayLike) -> tuple[Array, Array]:
         """Read filtered values between the points.
@@ -1229,14 +1244,15 @@ class Lattice(eqx.Module):
         """
         columns, rows, held = self._place(at_arcsec)
         table = _ending_in(self.grid.shape, "values", table)
-        if self.points is not None:
-            return self._short.at(table, columns, rows), _words(held)
-        along_x = held[:, None] * self._along(columns, 1)
-        part = jnp.einsum("...yx,sx->...ys", table, along_x)
-        return jnp.einsum("...ys,sy->...s", part, self._along(rows, 0)), _words(held)
+        if self.points is None:
+            return self._sum(table, columns, rows), _words(held)
+        return self.short.at(table, columns, rows), _words(held)
 
     def read(self, values: ArrayLike, at_arcsec: ArrayLike) -> tuple[Array, Array]:
-        """Read values between the points once: :meth:`at` of :meth:`filtered`.
+        """Read values between the points once.
+
+        It is :meth:`at` of :meth:`filtered`. For fewer places than points along the
+        axes the weights of all points cost less than the filter, and it takes these.
 
         Args:
             values: Real or complex values on the points, shape (..., y, x).
@@ -1245,7 +1261,11 @@ class Lattice(eqx.Module):
         Returns:
             Values at the places, shape (..., S), and a status word per place.
         """
-        return self.at(self.filtered(values), at_arcsec)
+        if np.shape(at_arcsec)[0] >= sum(self.grid.shape) or self.points is None:
+            return self.at(self.filtered(values), at_arcsec)
+        columns, rows, held = self._place(at_arcsec)
+        values = _ending_in(self.grid.shape, "values", values)
+        return self._sum(values, columns, rows), _words(held)
 
     def deposit(self, light: ArrayLike, at_arcsec: ArrayLike) -> tuple[Array, Array]:
         """Put light at some places onto the points: the transpose of :meth:`read`.
@@ -1263,10 +1283,10 @@ class Lattice(eqx.Module):
         columns, rows, held = self._place(at_arcsec)
         light = _ending_in(held.shape, "light", light)
         if self.points is not None:
-            return self._short.deposit(light, columns, rows), _words(held)
-        along_x = held[:, None] * self._along(columns, 1)
+            return self.short.deposit(light, columns, rows), _words(held)
         part = jnp.einsum("...s,sy->...ys", light, self._along(rows, 0))
-        return jnp.einsum("...ys,sx->...yx", part, along_x), _words(held)
+        onto = jnp.einsum("...ys,sx->...yx", part, self._along(columns, 1))
+        return onto, _words(held)
 
     def deposit_cells(self, light: ArrayLike, cells: PixelGrid) -> Array:
         """Put the light of cells onto the points, as :meth:`deposit` does.
@@ -1301,7 +1321,8 @@ class Lattice(eqx.Module):
         return jnp.einsum("...ya,ax->...yx", part, self._along(columns, 1))
 
     @property
-    def _short(self) -> ShortRead:
+    def short(self) -> ShortRead:
+        """The short read, for values that are kept in a way of their own."""
         return ShortRead(self._cycles, self.grid.shape, self.points, self.margin)
 
     @property
@@ -1332,12 +1353,18 @@ class Lattice(eqx.Module):
     def _along(self, at, axis) -> Array:
         """Return the weights of the points along y (0) or x (1), for places in points.
 
-        Those of a place that the room does not hold are finite.
+        Those of a place that the room does not hold are zero.
         """
         if self.points is not None:
-            return self._short.weights(at, axis)
-        at = jnp.where(self._holds(at, axis), at, 0.0)
-        return _solved(at, self.grid.shape[axis], self._cycles[axis])
+            return self.short.weights(at, axis)
+        held = self._holds(at, axis)
+        at = jnp.where(held, at, 0.0)
+        return held[:, None] * _solved(at, self.grid.shape[axis], self._cycles[axis])
+
+    def _sum(self, values, columns, rows) -> Array:
+        """Read values with the weights of all points."""
+        part = jnp.einsum("...yx,sx->...ys", values, self._along(columns, 1))
+        return jnp.einsum("...ys,sy->...s", part, self._along(rows, 0))
 
 
 def _solved(at, count, cycles, xp=jnp) -> Array:
