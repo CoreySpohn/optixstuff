@@ -289,15 +289,13 @@ def fit_contrast(
         axis,
     )
 
-    def shine(row):
-        """Return the light of a row of ripples in each point, for each knot."""
-        turn_y, strong = row
-        return jnp.sum(ripples.row(turn_y) ** 2, axis=0).T @ jnp.tile(strong, 2).T
+    def shine(answer):
+        """Return the light of all ripples in one point, for each knot."""
+        return jnp.einsum("kyx,yx->k", hats, jnp.abs(ripples.waves(answer)) ** 2)
 
-    light = jax.lax.map(shine, (ripples.turn_y, jnp.moveaxis(hats, 1, 0)))
-    light = (
-        (jnp.sum(light, axis=0) / peak).reshape(-1, *part.shape, len(knots)).sum(axis=0)
-    )
+    points = ripples.answer.reshape(-1, *ripples.answer.shape[2:])
+    light = jax.lax.map(shine, points, batch_size=16) / peak
+    light = light.reshape(-1, *part.shape, len(knots)).sum(axis=0)
     makes = jnp.einsum("arw,arwk->rk", part, light) / jnp.atleast_1d(curve)[:, None]
     # Each frequency starts from its own separation, as if the spectrum were even.
     power = 1 / jnp.sum(makes, axis=1)

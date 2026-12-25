@@ -29,6 +29,9 @@ from optixstuff.grids import PixelGrid
 
 __all__ = ["Ripples", "Starlight", "spread_power", "wave_axis"]
 
+_AT_ONCE = 32
+"""Answers whose errors are in memory at one time."""
+
 
 def turned_grid(shape, center_xy, step_arcsec: float, clock_rad: float) -> PixelGrid:
     """Return a square grid whose axes are turned like the pupil of an optic."""
@@ -63,15 +66,15 @@ class Ripples(eqx.Module):
 
     A pupil of ``N`` samples across has ``4 * N**2`` ripples, and their answers fill the
     memory of a machine where the pupil is finely drawn. So this holds the answer to
-    each sample, and gives the ripples one row after the other: those with one frequency
-    along y and all of them along x.
+    each sample. What errors of some power tie together is a product over the samples of
+    the pupil, :meth:`tie`, and asks for the ripples of one answer after the other.
 
     Attributes:
         answer: The change of the field in ``J`` points for a relative error of one of
             the entrance field in one sample of the pupil, shape ``(S, J, ny, nx)``. The
             ``S`` samples add as light.
         turn_x: Phase of each frequency at each column of the pupil, ``(F, nx)``.
-        turn_y: Phase of each frequency from 0 upward at each row, ``(R, ny)``.
+        turn_y: Phase of each frequency at each row, ``(F, ny)``.
     """
 
     answer: Array = eqx.field(converter=as_complex_leaf)
@@ -87,9 +90,9 @@ class Ripples(eqx.Module):
             pupil: Places in meters of its columns and rows, ``(x_m, y_m)``.
             axis: Cycles per meter along each axis, from :func:`wave_axis`.
         """
-        x_m, y_m = map(jnp.asarray, pupil)
-        turn_x = jnp.exp(2j * jnp.pi * axis[:, None] * x_m)
-        turn_y = jnp.exp(2j * jnp.pi * axis[len(axis) // 2 :, None] * y_m)
+        turn_x, turn_y = (
+            jnp.exp(2j * jnp.pi * axis[:, None] * jnp.asarray(at)) for at in pupil
+        )
         return cls(answer.reshape(-1, *answer.shape[2:]), turn_x, turn_y)
 
     @classmethod
@@ -102,32 +105,52 @@ class Ripples(eqx.Module):
         one = jnp.ones((1, 1))
         return cls(jnp.zeros((samples, points, 1, 1)), one, one)
 
-    def row(self, turn_y) -> Array:
-        """Return the change of the field for a cosine and a sine of error one.
+    def waves(self, answer) -> Array:
+        """Return the change of the field for each ripple ``exp(2 pi i f x)``.
 
         Args:
-            turn_y: One row of :attr:`turn_y`.
+            answer: That for each sample of the pupil, shape ``(ny, nx)``.
 
         Returns:
-            Real and imaginary parts, shape ``(2, 2 * F, S * J)``: cosines, then sines.
+            Shape ``(F, F)``, the frequencies along y first.
         """
-        points = self.answer.reshape(-1, *self.answer.shape[2:])
-        one, other = (
-            jnp.einsum("y,pyx->px", turn, points) @ along.T
-            for turn, along in (
-                (turn_y, self.turn_x),
-                (turn_y.conj(), self.turn_x.conj()),
-            )
-        )
-        waves = jnp.concatenate(((one + other) / 2, (one - other) / 2j), axis=1).T
-        return jnp.stack((waves.real, waves.imag))
+        return self.turn_y @ answer @ self.turn_x.T
+
+    def tie(self, other: "Ripples", mine, its, powers) -> Array:
+        """Return how errors on the pupil tie some answers to others.
+
+        Args:
+            other: The ripples of the other view.
+            mine: Answers of this view, shape ``(M, ny, nx)``.
+            its: Answers of the other one, shape ``(M', ny', nx')``.
+            powers: Variances of the ripples, shape ``(K, F, F)``, from
+                :func:`spread_power`.
+
+        Returns:
+            Shape ``(K, 2, 2, M, M')``: the real and imaginary parts of the first
+            answers with those of the second.
+        """
+        mine = jnp.stack((mine.real, mine.imag)).reshape(2, *mine.shape[:1], -1)
+        layout = jax.ShapeDtypeStruct(self.answer.shape[2:], self.answer.dtype)
+        gather = jax.linear_transpose(self.waves, layout)
+
+        @jax.checkpoint
+        def one(answer):
+            # The covariance of the errors at two samples depends on their distance.
+            waves = other.waves(answer)[::-1, ::-1]
+            errors = jax.lax.map(lambda power: gather(power * waves)[0], powers)
+            errors = jnp.stack((errors.real, errors.imag), axis=1)
+            errors = errors.reshape(len(powers), 2, mine.shape[-1])
+            return jnp.einsum("amp,kbp->kabm", mine, errors)
+
+        return jnp.moveaxis(jax.lax.map(one, its, batch_size=_AT_ONCE), 0, -1)
 
 
 def spread_power(power, axis) -> Array:
-    """Return the variance that a spectrum gives to each cosine and to each sine.
+    """Return the variance that a spectrum gives to each of two opposite frequencies.
 
-    A ripple and its opposite are one, so half of the plane of frequencies holds them
-    all. The error that is even over the pupil is none.
+    A ripple and its opposite are one cosine and one sine, and each of these has the sum
+    of the two. The error that is even over the pupil is none.
 
     Args:
         power: Takes cycles per meter, and returns the power per square of them with
@@ -135,12 +158,11 @@ def spread_power(power, axis) -> Array:
         axis: Cycles per meter along each axis.
 
     Returns:
-        Shape ``(..., R, F)``, in the order of :class:`Ripples`.
+        Shape ``(..., F, F)``, in the order of :class:`Ripples`.
     """
-    half = axis[len(axis) // 2 :]
-    first = (half[:, None] > 0) | (axis > 0)
+    cycles = jnp.hypot(axis[:, None], axis)
     cell = (axis[1] - axis[0]) ** 2
-    return jnp.where(first, 2 * cell * power(jnp.hypot(half[:, None], axis)), 0.0)
+    return jnp.where(cycles > 0, cell * power(cycles), 0.0)
 
 
 class Starlight(eqx.Module):
@@ -161,7 +183,7 @@ class Starlight(eqx.Module):
             ``(M, S, J)``.
         ripples: Its change for each ripple of a relative error.
         path_nm2: Variance of the path in each ripple for each unknown error, in nm^2,
-            shape ``(U, R, F)``. Zeros where an error does not reach the instrument.
+            shape ``(U, F, F)``. Zeros where an error does not reach the instrument.
         amplitude: Variance of the logarithm of the amplitude, same shape.
         wavelength_nm: Wavelength of each sample, shape ``(S,)``.
         read: Reads the points at each place in each pixel, shape ``(G, P, J)``.
@@ -198,33 +220,17 @@ class Starlight(eqx.Module):
 
     def unknown(self) -> Array:
         """Return the mean light of each unknown error in each pixel, ``(U, P)``."""
-        samples, points = self.known.shape
-        fade = (2 * jnp.pi / self.wavelength_nm[:, None]) ** 2
+        fade = (2 * jnp.pi / self.wavelength_nm) ** 2
 
-        def add(total, row):
-            turn_y, path, amplitude = row
-            waves = self.ripples.row(turn_y).reshape(2, -1, samples, points)
-            waves = waves.transpose(2, 0, 1, 3)  # (S, 2, 2 * F, J)
+        def of_sample(sample):
+            answer, fade = sample
+            powers = fade * self.path_nm2 + self.amplitude
+            parts = self.ripples.tie(self.ripples, answer, answer, powers)
+            return parts[:, 0, 0] + parts[:, 1, 1]
 
-            def of_error(powers):
-                path, amplitude = (jnp.tile(x, 2) for x in powers)
-                power = (fade * path + amplitude)[:, None, :, None]
-                return jnp.sum(jnp.swapaxes(waves, 2, 3) @ (power * waves), axis=1)
-
-            return total + jax.lax.map(of_error, (path, amplitude)), None
-
-        among, _ = jax.lax.scan(
-            jax.checkpoint(add),
-            jnp.zeros((len(self.path_nm2), samples, points, points)),
-            self._rows(self.path_nm2, self.amplitude),
-        )
-        near = jnp.sum(among, axis=1)[:, None]
+        among = jax.lax.map(of_sample, (self.ripples.answer, fade))
+        near = jnp.sum(among, axis=0)[:, None]
         return jnp.sum((self.read @ near) * self.read, axis=(1, 3))
-
-    def _rows(self, path, amplitude):
-        """Put the rows of ripples first."""
-        powers = (jnp.moveaxis(x, 1, 0) for x in (path, amplitude))
-        return self.ripples.turn_y, *powers
 
     def covariance(self, other: "Starlight") -> tuple[Array, Array, Array]:
         """Return how the light here varies together with the light of another view.
@@ -327,28 +333,17 @@ class Starlight(eqx.Module):
             jnp.repeat(2 * jnp.pi / self.wavelength_nm, points),
             jnp.repeat(2 * jnp.pi / other.wavelength_nm, far),
         )
+        # One power for each error and kind, of what reaches both views.
         kinds = (self.path_nm2 * other.path_nm2, self.amplitude * other.amplitude)
-
-        def add(total, row):
-            turn_y, there_y, *powers = row
-            here, there = self.ripples.row(turn_y), other.ripples.row(there_y)
-
-            def multiply(power):
-                """Real and imaginary parts of the one with those of the other."""
-                weighed = here * jnp.tile(power, 2)[:, None]
-                return weighed.transpose(0, 2, 1)[:, None] @ there
-
-            powers = jnp.stack(powers, axis=1)  # (U, 2, F)
-            each = jax.lax.map(lambda one: jax.lax.map(multiply, one), powers)
-            return total + each, None
-
-        shape = len(self.path_nm2), 2, 2, 2, samples * points, others * far
-        rows = self._rows(*(safe_sqrt(jnp.maximum(kind, 0)) for kind in kinds))
-        sums, _ = jax.lax.scan(
-            jax.checkpoint(add),
-            jnp.zeros(shape),
-            (rows[0], other.ripples.turn_y, *rows[1:]),
+        powers = safe_sqrt(jnp.maximum(jnp.stack(kinds, axis=1), 0))
+        mine, its = (
+            x.ripples.answer.reshape(-1, *x.ripples.answer.shape[2:])
+            for x in (self, other)
         )
+        sums = self.ripples.tie(
+            other.ripples, mine, its, powers.reshape(-1, *powers.shape[2:])
+        )
+        sums = sums.reshape(-1, 2, *sums.shape[1:])
 
         def of_error(both):
             # An error of path turns the field by a quarter, one of amplitude does not.
