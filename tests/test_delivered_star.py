@@ -149,7 +149,7 @@ def test_no_question_to_an_optic_gets_the_answer_of_the_base_class():
     These may stay as the base class has them: they refuse, or build on the others.
     """
     refuse = {"without_mask"}
-    build = {"accept_lattice", "mark_source", "varies_with_wavelength"}
+    build = {"accept_lattice", "drawing", "mark_source", "varies_with_wavelength"}
     asked = {name for name in vars(AbstractOptics) if not name.startswith("_")}
     own = set(vars(DeliveredStar)) | set(DeliveredStar.__annotations__)
     assert asked - own == refuse | build

@@ -21,6 +21,7 @@ Every optic keeps to these conventions:
 """
 
 from abc import abstractmethod
+from collections.abc import Callable
 from functools import partial
 
 import equinox as eqx
@@ -154,6 +155,31 @@ class AbstractOptics(eqx.Module):
             A density per square arcsec with a cutoff that holds at every node. Its
             axes are ``("node",)``, or ``()`` for the same image at every node.
         """
+
+    def drawing(
+        self,
+        offset_arcsec: ArrayLike,
+        diameter_arcsec: ArrayLike | None,
+        grid: PixelGrid,
+        wavefront: Wavefront | None = None,
+        pose: Pose | None = None,
+    ) -> tuple[Callable[[Array], Image], int]:
+        """Return :meth:`columns` of one source as a function of the nodes alone.
+
+        Whoever adds up many nodes a few at a time calls this once, before the loop. An
+        optic overrides it to do there, and once, what no wavelength changes. A compiled
+        loop on a GPU does not take that out of itself.
+
+        Returns:
+            The function, and how many nodes it takes side by side.
+        """
+
+        def draw(nodes_nm):
+            return self.columns(
+                offset_arcsec, diameter_arcsec, nodes_nm, grid, wavefront, pose
+            )
+
+        return draw, 1
 
     def fields(
         self,
