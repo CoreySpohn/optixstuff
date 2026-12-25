@@ -176,8 +176,17 @@ away from the light, or one for each name of an edge. In a segmented pupil the e
 along the gaps are named `"gap"` and the outer ones `"rim"`:
 
 ```python
+from optixstuff.grids import PixelGrid
+from optixstuff.pupil import SegmentedPupil
+
+segmented = SegmentedPupil(
+    n_rings=2, segment_point_to_point_m=1.5, segment_gap_m=0.01
+)
 wider = segmented.outline.shares(
-    grid, None, {"gap": -1e-3}, pupil_diameter_m=segmented.circumscribed_diameter_m
+    PixelGrid.pupil(64),
+    None,
+    {"gap": -1e-3},
+    pupil_diameter_m=segmented.circumscribed_diameter_m,
 )
 ```
 
