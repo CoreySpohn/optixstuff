@@ -455,15 +455,24 @@ class Outline(eqx.Module):
         points = np.concatenate((v, far))
         return np.stack([points.min(axis=0), points.max(axis=0)], axis=1)
 
-    def _angles(self, xp, vertices):
-        """Angle at which every arc starts, and the signed angle that it turns."""
+    def _angles(self, xp, vertices, radii=None):
+        """Angle at which every arc starts, and the signed angle that it turns.
+
+        With the ``radii`` of moved edges the angles go on from the drawn ones. So an
+        arc that an offset has shrunk through zero, in its angle or in its radius, turns
+        back a little and does not go all the way round.
+        """
         arcs = np.flatnonzero(self.kinds)
         _, after = self._neighbors()
         kinds = np.asarray(self.kinds)[arcs]
         c = xp.asarray(self.centers.values[arcs], dtype=vertices.dtype)
-        a, b = (vertices[at] - c for at in (arcs, after[arcs]))
+        side = 1.0 if radii is None else xp.where(radii[arcs] < 0, -1.0, 1.0)[:, None]
+        a, b = ((vertices[at] - c) * side for at in (arcs, after[arcs]))
         first, last = (xp.arctan2(arm[:, 1], arm[:, 0]) for arm in (a, b))
         turn = (kinds * (last - first)) % (2 * math.pi)
+        if radii is not None:
+            drawn = np.abs(self._angles(np, self.vertices.values)[1]) - math.pi
+            turn = drawn + (turn - drawn) % (2 * math.pi)
         return first, kinds * xp.where(after[arcs] == arcs, 2 * math.pi, turn)
 
     def _offset_geometry(self, d: Array):
@@ -534,13 +543,10 @@ class Outline(eqx.Module):
 
     def _on_arcs(self, vertices, radii, edge, fraction):
         """The radius from the center to a point at a fraction of each given arc."""
-        first, sweep = self._angles(jnp, vertices)
+        first, sweep = self._angles(jnp, vertices, radii)
         which = np.searchsorted(np.flatnonzero(self.kinds), edge)
         angle = first[which] + sweep[which] * jnp.asarray(fraction, vertices.dtype)
-        # An arc that turned around has a radius below zero, and its angles, which come
-        # from its moved ends, are half a turn on.
-        ring = jnp.stack((jnp.cos(angle), jnp.sin(angle)), axis=1)
-        return jnp.abs(radii[edge, None]) * ring
+        return radii[edge, None] * jnp.stack((jnp.cos(angle), jnp.sin(angle)), axis=1)
 
     def _check_place(self, placement: Placement | None):
         if placement is not None and (
@@ -708,7 +714,7 @@ def _drawn(outline: Outline, grid: PixelGrid, scale: float, placement, d) -> Arr
         if placement is not None:
             linear = linear @ placement.matrix()
         lean = lean @ linear.T
-        turn = outline._angles(jnp, vertices)[1]
+        turn = outline._angles(jnp, vertices, radii)[1]
         which = np.searchsorted(np.flatnonzero(outline.kinds), on)
         half = jnp.abs(turn)[which] * jnp.asarray(step / 2, dtype)
     found = shares(

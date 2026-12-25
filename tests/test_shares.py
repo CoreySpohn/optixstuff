@@ -333,6 +333,54 @@ def test_an_offset_beyond_the_radius_of_an_arc(precision):
 
 
 @vv.case("outline-shares", "code-verification", basis="exact-algebra")
+def test_an_arc_that_an_offset_turns_round(precision):
+    """Fails if an arc that an offset shrinks through zero goes all the way round.
+
+    Two struts of a pupil cover the edge of its central hole between them, and the arc
+    of that edge ends beyond its start. In a square with rounded corners the offset is
+    larger than their radius. The open area goes on as the smooth function of the
+    offset that it was, less the small loop that the edge makes.
+    """
+    center, outer, hole, side = (0.0, 0.0), 2.0, 0.5, 0.35
+
+    def across(radius, side):
+        """Area beside two lines at right angles, within a circle about the origin."""
+        far = np.sqrt(radius**2 - side**2)
+        turn = np.arcsin(far / radius) - np.arcsin(side / radius)
+        return side * (side - far) + radius**2 / 2 * turn
+
+    a, c = (np.sqrt(radius**2 - side**2) for radius in (outer, hole))
+    petal = [
+        Arc((a, side), (side, a), center),
+        Segment((side, a), (side, c)),
+        Arc((side, c), (c, side), center, ccw=False),
+        Segment((c, side), (a, side)),
+    ]
+    part = _outline(petal, names=("rim", "strut", "hole", "strut"))
+    grid = PixelGrid.regular((44, 44), 0.1, "meter")
+    tol = float(ulps(200, jnp.asarray(4.0, precision)))
+    for offset in (0.0, -0.002, -0.02, -0.05):
+        d = jnp.asarray(offset, precision)
+        found = part.shares(grid, None, {"strut": d}).sum() * 0.01
+        want = across(outer, side - offset) - across(hole, side - offset)
+        np.testing.assert_allclose(found, want, atol=tol, err_msg=str(offset))
+
+    way = [(1.0, -0.9), (1.0, 0.9), (0.9, 1.0), (-0.9, 1.0)]
+    way = way + [(-x, -y) for x, y in way]
+    middles = [(0.9, 0.9), (-0.9, 0.9), (-0.9, -0.9), (0.9, -0.9)]
+    edges = []
+    for i, middle in enumerate(middles):
+        p, q, r = way[2 * i], way[2 * i + 1], way[(2 * i + 2) % 8]
+        edges += [Segment(p, q), Arc(q, r, middle)]
+    for offset in (-0.05, -0.12, -0.15):
+        d = jnp.asarray(offset, precision)
+        found = _outline(edges).shares(grid, None, d).sum() * 0.01
+        round_, rim = 0.01 * np.pi, 7.2 + 0.2 * np.pi
+        want = 3.96 + round_ + (rim + np.pi * offset) * offset
+        np.testing.assert_allclose(found, want, atol=tol, err_msg=str(offset))
+
+
+@vv.case("outline-shares", "code-verification", basis="exact-algebra")
 def test_loops_that_an_offset_lets_overlap_add_up(precision):
     """Fails if overlapping loops are cut, or the closed ones leave light in a row.
 
