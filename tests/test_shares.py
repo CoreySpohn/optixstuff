@@ -349,6 +349,45 @@ def test_loops_that_an_offset_lets_overlap_add_up(precision):
     assert np.max(np.abs(shares[:, 12:])) <= tol
 
 
+@pytest.mark.float64_only(reason="the joints are off by the ninth decimal")
+def test_round_corners_of_a_rounded_drawing():
+    """Fails if joints that are smooth but for the digits of a drawing give no number.
+
+    A square of half width 8 with corners rounded by 1, turned by angles that no drawing
+    writes out, with coordinates to 8 to 10 decimals. The area is known on paper.
+    """
+    h, r, grid = 8.0, 1.0, PixelGrid.regular((26, 26), 1.0, "meter")
+    ways = np.array([(1, -1), (1, 1), (-1, 1), (-1, -1)])
+    for digits, turn in [(n, 0.3 + 0.01 * k) for n in (8, 9, 10) for k in range(4)]:
+        cos, sin = np.cos(turn), np.sin(turn)
+
+        def at(x, y):
+            return tuple(np.round((cos * x - sin * y, sin * x + cos * y), digits))  # noqa: B023
+
+        square = []
+        for k, (x, y) in enumerate(ways):
+            u, v = ways[k - 1], ways[(k + 1) % 4]
+            into, out = (x - u[0], y - u[1]), (v[0] - x, v[1] - y)
+            middle = (x * (h - r), y * (h - r))
+            ends = [
+                (middle[0] + r * way[1] / 2, middle[1] - r * way[0] / 2)
+                for way in (into, out)
+            ]
+            square.append((at(*ends[0]), at(*ends[1]), at(*middle)))
+        loop = []
+        for k, (a, b, center) in enumerate(square):
+            loop += [Arc(a, b, center, ccw=True), Segment(b, square[(k + 1) % 4][0])]
+        try:
+            part = _outline(loop)
+        except ValueError:
+            continue  # the ends of an arc are farther than allowed from one circle
+        for offset in (0.0, 0.4):
+            want = 4 * (h + offset) ** 2 - (4 - np.pi) * (r + offset) ** 2
+            np.testing.assert_allclose(
+                part.shares(grid, None, offset).sum(), want, atol=1e-6
+            )
+
+
 def test_a_mirrored_grid_and_what_lies_outside():
     """Fails if a grid that is mirrored, turned or too small for the part is misread.
 

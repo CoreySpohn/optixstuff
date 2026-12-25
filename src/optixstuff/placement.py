@@ -29,6 +29,9 @@ from optixstuff.grids import PixelGrid
 _SERIES_R2 = 1e-2
 _TANGENT_TOL = 1e-9  # tol: algorithm, sine of the tangent junction angle
 _CLOSE_TOL = 1e-9  # tol: algorithm, float64 slack of authored loop coordinates
+# Below this sine a joint of a curve is taken as smooth. The point where the curves
+# cross hangs there on the root of a square that rounding makes negative.
+_SMOOTH_TURN = 1e-6  # tol: algorithm, far above the root of 64-bit rounding
 _LEAST_TURN = 0.1  # tol: algorithm, sine of the turn between edges with two offsets
 
 
@@ -480,7 +483,7 @@ class Outline(eqx.Module):
         out, slide = (jnp.asarray(way, d.dtype) for way in (out, slide))
         points = jnp.asarray(v, d.dtype) + mean[:, None] * out + half[:, None] * slide
         curved = (kinds != 0) | (kinds[before] != 0)
-        for e in np.flatnonzero(curved & (np.abs(turn) >= _TANGENT_TOL)):
+        for e in np.flatnonzero(curved & (np.abs(turn) >= _SMOOTH_TURN)):
             pair = before[e], e
             still = self._roots(np, *pair, 0.0, 0.0, np.float64)
             nearest = int(np.argmin([np.hypot(*(root - v[e])) for root in still]))
