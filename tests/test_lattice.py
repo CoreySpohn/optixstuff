@@ -90,6 +90,9 @@ def test_the_worst_wave_is_read_as_well_as_stated(lattice, most):
         table = lattice.filtered(np.where(known, values, np.nan), known)
         missed = lattice.at(table, at)[0] - np.exp(2j * np.pi * waves @ at.T)
         assert np.abs(missed).max() < 2 * lattice.error
+    else:
+        # Solved reads use every sample even when asked for a small disk.
+        assert lattice.disk(0.045).all()
 
 
 @vv.case("image-registration", "code-verification")

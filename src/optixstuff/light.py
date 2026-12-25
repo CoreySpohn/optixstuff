@@ -571,6 +571,15 @@ class BandRule(eqx.Module):
         n = self._count(n)
         if n == self.nodes_nm.size:
             return self
+        # The moment matrix has rank at most the number of active nodes.
+        # Keep them all and fill any unused slots with zero-weight nodes.
+        active = np.flatnonzero(self.weights_nm)
+        if active.size <= n:
+            empty = np.flatnonzero(self.weights_nm == 0)
+            keep = np.sort(np.concatenate((active, empty[: n - active.size])))
+            shares = np.zeros((n, self.nodes_nm.size))
+            shares[np.arange(n), keep] = 1.0
+            return self._fewer(self.nodes_nm[keep], self.weights_nm[keep], shares)
         center, half = self.band.center_nm, self.band.width_nm / 2
         nodes, weights, shares = _gauss(self.nodes_nm, self.weights_nm, n, center, half)
         return self._fewer(nodes, weights, shares)
@@ -600,7 +609,9 @@ class BandRule(eqx.Module):
         for i, run in enumerate(np.array_split(np.arange(self.nodes_nm.size), n)):
             here, weight = self.nodes_nm[run], self.weights_nm[run]
             weights[i] = weight.sum()
-            share = weight / (weights[i] or 1.0)
+            share = (
+                weight / weights[i] if weights[i] else np.full(run.size, 1 / run.size)
+            )
             nodes[i] = here[np.argmin(np.abs(here - share @ here))]
             shares[i, run] = share
         return self._fewer(nodes, weights, shares)
@@ -807,11 +818,12 @@ class Passband(eqx.Module):
         Returns:
             The separation, at most that of the rule.
         """
-        rule = self.rule
-        operator = self._reduce(breaks_nm, degree)
+        rule, band = self.rule, self.rule.band
+        # The ring turns with the wavelength, however simple the light itself is.
+        cells = np.linspace(band.low_nm, band.high_nm, _SMOOTH_CELLS + 1)
+        nm = breaks_nm.nm if isinstance(breaks_nm, Knots) else np.ravel(breaks_nm)
+        operator = self._reduce(np.append(nm, cells), max(_SMOOTH, degree or 0))
         nm = operator.fine_nm
-        if nm is None:
-            return rule.held_lod()
         light = np.asarray(spectrum(nm))
         if self.curve is not None:
             light = light * np.asarray(self.curve(nm))
@@ -1125,7 +1137,8 @@ class Lattice(eqx.Module):
 
         It is that of the worst wave in the worst place, and ``values_error`` on top. No
         optic that only takes light away has a larger one. It is worked out from the
-        weights, and nobody has to state it. ``values_error`` counts once. What in the
+        weights, on places close enough together to find it to 0.2 percent of itself,
+        and nobody has to state it. ``values_error`` counts once. What in the
         values is no wave grows in the read, as the class says.
         """
         if self.points is not None:
@@ -1210,6 +1223,8 @@ class Lattice(eqx.Module):
 
         For values that cost much for each point, and for :meth:`filtered`.
         """
+        if self.points is None:
+            return np.ones(self.grid.shape, dtype=bool)
         grid, (rows, columns) = self.grid, np.indices(self.grid.shape)
         # On the host, for a program that is being traced.
         basis = np.asarray(grid.basis)

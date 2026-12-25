@@ -512,6 +512,11 @@ def test_a_subset_keeps_whole_nodes_and_the_whole_weight():
         np.testing.assert_array_equal(few.nodes_nm, nodes[places])
         _same(few.weights_nm, np.array(totals))
     np.testing.assert_array_equal(rule.subset(7).nodes_nm, nodes)
+    # Fails if runs of zero weight lose a constant or divide by zero.
+    sparse = BandRule(nodes, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 60.0], BAND)
+    for few in (sparse.subset(3), sparse.coarse(3)):
+        _same(few.condense(np.ones(7)), np.ones(3))
+        _same(few.weights_nm @ few.condense(nodes), 60.0 * nodes[-1])
 
 
 def test_a_rule_keeps_its_pieces():
@@ -803,6 +808,20 @@ def test_a_passband_keeps_the_light_of_spectrum_and_filter(order, breaks_nm):
         np.testing.assert_allclose(slope[i], one, rtol=1e-9)
 
 
+def test_a_filter_around_a_change_of_sign_gives_no_number():
+    """Fails if the light that a node loses to opposite signs is taken as none.
+
+    The polynomial of the first node is odd about the second one. A symmetric triangle
+    there leaves nothing of a flat spectrum, but something of one with a slope.
+    """
+    rule = BandRule.from_band(BAND, order=2)
+    center = rule.nodes_nm[1]
+    knots = [center - 10, center, center + 10]
+    seen = Passband(rule, Transmission(knots, [0.0, 1.0, 0.0]), knots)
+    found = seen.moments(lambda nm: 1 + (nm - center) / 100, degree=1)
+    assert np.isnan(found).any()
+
+
 def test_nodes_go_where_a_filter_passes_light():
     """Gauss nodes of the filter hold twice the degree for light without lines.
 
@@ -881,3 +900,22 @@ def test_a_line_shortens_the_reach(line_nm):
     np.testing.assert_allclose(reach, s[np.argmax(off) - 1, 0], rtol=1e-12)
     assert 0 < reach < 0.9 * rule.held_lod()
     assert seen.held_lod(lambda nm: jnp.where(nm > line_nm, jnp.nan, 1.0)) == 0
+
+
+def test_a_smooth_color_can_shorten_the_reach():
+    """Fails if an exactly integrated polynomial skips the ring check.
+
+    The ring has phase proportional to inverse wavelength. Compare the advertised
+    limit with a 64-point integral at the worst phase, within the stated 3.5%.
+    """
+    seen = Passband(BandRule.from_band(BAND, order=2))
+
+    def color(nm):
+        return ((nm - BAND.low_nm) / BAND.width_nm) ** 2
+
+    reach = seen.held_lod(color, degree=2)
+    x, w = BAND.mean_rule(64)
+    turn = 2j * np.pi * BAND.center_nm * reach
+    exact = (w * color(x)) @ np.exp(turn / x)
+    read = (seen.weights_nm * color(seen.nodes_nm)) @ np.exp(turn / seen.nodes_nm)
+    assert reach > 0 and abs(read / BAND.width_nm - exact) <= 0.035 * (w @ color(x))
