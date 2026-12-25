@@ -2,8 +2,9 @@
 
 An optic takes light from a square of the sky, the room of its lattice. The wings of an
 image fall as the third power of the distance, so an even sky beyond a square of half
-width R still gives a share of about ``0.1 / R`` of the light, with R in lambda/D: one
-percent at 10 and a third of a percent at 30. No square is wide enough to leave it out.
+width R still gives a share of about ``0.2 / R`` of the light in its middle, with R in
+lambda/D of the stop: two percent at 10 and 0.6 percent at 30. No square is wide enough
+to leave it out.
 
 What lies out there is smooth in nearly every sky, and its image is known: an optic
 draws an even sky without an edge (``AbstractOptics.uniform``). Less the image of an

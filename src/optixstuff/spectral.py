@@ -107,8 +107,8 @@ def merge_tolerance_nm(wavelength_nm):
 
     Four float32 ULPs of the wavelength, floored at 1e-9 nm, in x32 and in x64
     alike, so a quadrature layout and every digest built on it do not depend
-    on the precision flag: about 1.2e-4 nm at 450 nm, 4.8e-7 relative. Host
-    float64 arithmetic.
+    on the precision flag: about 1.2e-4 nm at 450 nm, and from 2.4e-7 to 4.8e-7 of
+    any wavelength. Host float64 arithmetic.
 
     Args:
         wavelength_nm: Wavelength [nm], scalar or array.
