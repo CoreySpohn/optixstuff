@@ -84,10 +84,10 @@ class Unmarked(ToySpectrograph):
 
 
 class Careless(ToySpectrograph):
-    """Lets a spectrum be a string of beads."""
+    """Lets a spectrum be a string of beads, of 2 percent of its height."""
 
     def largest_gap_nm(self, nm):
-        return 5 * super().largest_gap_nm(nm)
+        return 2.5 * super().largest_gap_nm(nm)
 
 
 class Stuck(ToySpectrograph):

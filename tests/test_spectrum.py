@@ -154,7 +154,7 @@ def test_the_arrays_hold_the_same_likelihood():
 
 
 def test_a_published_spectrum_says_what_it_does_not_know():
-    """Fails if the channels are not means, or the covariance is not the one given."""
+    """Fails if a channel is no mean, or the covariance or the evidence is wrong."""
     covariance = np.array([[0.04, -0.01], [-0.01, 0.09]])
     spectrum = Spectrum.from_channels("old", [600, 625, 640], [1.0, 2.0], covariance)
     model = line(624.0, 3.0)
@@ -168,6 +168,8 @@ def test_a_published_spectrum_says_what_it_does_not_know():
     belief = one.factor.gaussian()
     np.testing.assert_allclose(belief.mean, [1.0, 2.0], rtol=1e-12)
     np.testing.assert_allclose(belief.root @ belief.root.T, covariance, rtol=1e-12)
+    evidence = -np.log(2 * np.pi) - np.log(np.linalg.det(covariance)) / 2
+    np.testing.assert_allclose(one.factor.constant, evidence, rtol=1e-12)
     assert len(one.assumed) == 3 and np.isnan(one.star).all()
     assert np.isnan(one.windows_s).all()
 

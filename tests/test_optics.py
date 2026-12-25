@@ -400,6 +400,13 @@ class ReversedNodes(ToyColumns):
         return replace(image, data=image.data[::-1])
 
 
+class MakesLight(ToyColumns):
+    """Makes less light than the share of the image that may miss the grid."""
+
+    def change(self, image):
+        return replace(image, data=1.15 * image.data)
+
+
 class LowCutoff(ToyColumns):
     def change(self, image):
         return replace(image, cutoff=0.55 * image.cutoff)
@@ -502,6 +509,12 @@ class TakesAnyLattice(Bare):
         return self.lattice(grid) if lattice is None else lattice
 
 
+class ApplyCutoff(Bare):
+    def apply(self, *args):
+        image = super().apply(*args)
+        return replace(image, cutoff=0.9 * image.cutoff)
+
+
 class SkyTotals(Bare):
     def uniform(self, *args):
         return replace(super().uniform(*args), measure="total", cutoff=None)
@@ -538,11 +551,13 @@ class WrongSign(ToyColumns):
     [
         (SwappedCells, "apply is not the sum"),
         (ClipsLight, "not linear"),
+        (ApplyCutoff, "apply is not the sum of columns: cutoff"),
         (PointsNextToThose, "on the points of the lattice that it is given"),
         (TakesAnyLattice, "refuse a lattice with a lower cutoff"),
         (SkyPerSquareArcsec, "uniform is not apply"),
         (Flipped, "has its peak at"),
         (PerLod, "of the light"),
+        (MakesLight, "of the light"),
         (ReversedNodes, "depends on the other nodes"),
         (LowCutoff, "above its cutoff"),
         (NoMark, "marks of mark_source"),

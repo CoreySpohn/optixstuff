@@ -285,6 +285,19 @@ def test_rescale_preserves_bound_meaning():
     assert not high.rescaled(grid=changed.grid).remainder.bounded
     low = replace(response, remainder=replace(record, path_gain=limits.tiny))
     assert low.rescaled(input_energy=[4.0]).remainder.path_gain == limits.tiny
+    # The bound of two wavelengths holds for the one whose field grows more.
+    both = replace(record, wavelength_domain_nm=jnp.array([500.0, 600.0]))
+    two = ox.FocalResponse(
+        jnp.ones((2, 1, 1)),
+        1j * jnp.ones((2, 1, 1, 1)),
+        grid,
+        [1.0, 1.0],
+        wavelengths_nm=[500.0, 600.0],
+        wavelength_law=None,
+        remainder=both,
+    )
+    uneven = two.rescaled(input_energy=[4.0, 0.25]).remainder
+    assert uneven.path_gain == 2 * record.path_gain
     with pytest.raises(ValueError, match="remap"):
         response.rescaled(grid=replace(grid, center_x=1))
 

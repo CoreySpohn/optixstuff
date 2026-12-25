@@ -425,14 +425,18 @@ def test_a_delivery_that_does_not_fit_is_refused():
     """Fails if arrays of another shape, scale of the pupil or pitch are taken."""
     good = deliver(nms=[530.0])
     slow = replace(FOCAL, basis=((1.1, 0.0), (0.0, 1.1)))
-    other = PixelGrid.focal(48, 0.25, Frame(530.0, 8.0, "circumscribed"))
+    larger, smaller = (
+        PixelGrid.focal(48, 0.25, Frame(530.0, size, "circumscribed"))
+        for size in (8.0, 5.0)
+    )
     hole = good.field.at[0, 0, 3, 3].set(jnp.nan)
     for change, why in (
         (dict(field=good.field[:, 0]), "has the shape"),
         (dict(response=good.response[:2]), "have a response of the shape"),
         (dict(grid=FOCAL.to_arcsec(530.0)), "upright grid in lambda/D"),
         (dict(grid=slow), "a field needs 1 or less"),
-        (dict(grid=other), "pupil of 8 m, and all other light for one of 6 m"),
+        (dict(grid=larger), "pupil of 8 m, and all other light for one of 6 m"),
+        (dict(grid=smaller), "pupil of 5 m, and all other light for one of 6 m"),
         (dict(field=hole), "nobody worked out"),
         (dict(reach_nm=jnp.full(3, jnp.inf)), "reach_nm must be finite"),
         (dict(names=("tip", "tip", "astigmatism")), "repeat"),
@@ -462,7 +466,7 @@ def test_a_series_of_a_dark_hole_plays_back(held):
     """Fails if the known samples are put in other places, or taken for all there are.
 
     Only a part of the frame was worked out. There it is the star of the whole frame,
-    read with the same kernel, and elsewhere it is unknown.
+    read with the same kernel, and elsewhere it is unknown. A pose moves both.
     """
     x, y = map(np.asarray, FOCAL.coordinates())
     zone = (np.hypot(x, y) < 5.0) & (y > -1.0)
@@ -483,13 +487,13 @@ def test_a_series_of_a_dark_hole_plays_back(held):
             **{held: given},
         )
         wavefront = history.over(30.0, 160.0)
-        return optic.columns(AXIS, 0.0, RULE.nodes_nm, GRID, wavefront)
+        return optic.columns(AXIS, 0.0, RULE.nodes_nm, GRID, wavefront, POSE)
 
     part, every = played(zone), played(np.ones(FOCAL.shape, dtype=bool))
     known = np.asarray(part.status[0]) == 0
     x, y = (np.asarray(one) / LOD for one in GRID.coordinates())
     assert np.all(np.asarray(part.status[0])[~known] == PIXEL_UNKNOWN)
-    assert 60 < known.sum() < known.size - 40 and np.all(y[known] > -1.0)
+    assert 60 < known.sum() < known.size - 40 and np.all(y[known] > -1.2)
     np.testing.assert_allclose(part.data[:, known], every.data[:, known], rtol=1e-6)
     # What is unknown goes on from the last sample. A step to zero rings in a detector.
     edge = np.asarray(part.data)[0][~known]

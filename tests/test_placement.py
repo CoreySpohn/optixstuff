@@ -8,6 +8,7 @@ import pytest
 from hwoutils.testing import ulps
 
 from optixstuff import Arc, Outline, Placement, Segment
+from optixstuff.grids import Frame, PixelGrid
 from optixstuff.placement import COORDINATES
 
 PIVOT = (1.5, -0.5)
@@ -251,7 +252,8 @@ def test_outline_placement_and_frame_mismatch(precision):
 
     A square in meters, placed with a quarter-turn clock about the origin,
     lands on the rotated square to 4 ULP of its extent. A placement in another
-    frame, or an outline in mas, is refused.
+    frame, or of an outline in mas, is refused. A triangle in mas with legs of one
+    lambda/D has half a square lambda/D on a grid in that unit.
 
     Args:
         precision: Active floating-point dtype.
@@ -274,13 +276,18 @@ def test_outline_placement_and_frame_mismatch(precision):
     np.testing.assert_allclose(points, rotated, atol=tol, rtol=0)
     with pytest.raises(ValueError, match="does not match outline"):
         square.boundary(Placement(frame="other"))
+    lod = np.degrees(500e-9 / 0.5) * 3.6e6
+    a, b, c = (0, 0), (lod, 0), (0, lod)
     in_mas = Outline.from_loops(
-        [[Segment((0, 0), (1, 0)), Segment((1, 0), (0, 1)), Segment((0, 1), (0, 0))]],
+        [[Segment(a, b), Segment(b, c), Segment(c, a)]],
         unit="mas",
         frame="mask",
     )
     with pytest.raises(ValueError, match="does not match outline"):
         in_mas.boundary(Placement(frame="mask"))
+    focal = PixelGrid.focal(8, 0.25, Frame(500.0, 0.5, "circumscribed"))
+    area = np.sum(in_mas.shares(focal)) * focal.pixel_area
+    np.testing.assert_allclose(area, 0.5, rtol=1e-6)
 
 
 def test_outline_construction_refusals():
