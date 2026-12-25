@@ -274,6 +274,9 @@ class Starlight(eqx.Module):
         if not len(self.tau_s):  # nothing is unknown, so no light varies
             times = jnp.zeros((0, 2))
             return times, times, jnp.zeros((0, self.read.shape[1], other.read.shape[1]))
+        return _covariance(self, other)
+
+    def _covariance(self, other):
         known, modes = (
             jnp.einsum("...tl,hql->...thq", x, other.read)
             for x in (other.known, other.modes)
@@ -367,3 +370,8 @@ class Starlight(eqx.Module):
 
         pairs = jax.lax.map(of_error, sums)
         return tuple(jnp.moveaxis(pair, 0, 1) for pair in pairs)
+
+
+# A loop with a function made inside of the call is a new program at each call by hand.
+# Inside of another program nothing changes.
+_covariance = eqx.filter_jit(Starlight._covariance, inline=jax.Inline.JAX_EARLY)
