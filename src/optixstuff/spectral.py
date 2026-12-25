@@ -1531,7 +1531,7 @@ class Reduction(eqx.Module):
         if self.kind == "identity":
             if values.shape[:2] != slots.shape:
                 raise ValueError(f"values must have leading shape {slots.shape}")
-            flat = values.reshape((-1, *values.shape[2:]))
+            flat = values.reshape((math.prod(values.shape[:2]), *values.shape[2:]))
             return flat[slots]
         if self.kind == "table":
             if values.shape[:1] != (self.n_knots,):
@@ -1543,7 +1543,8 @@ class Reduction(eqx.Module):
             if values.shape[:2] != self.fine_nm.shape:
                 raise ValueError(f"values must have leading shape {self.fine_nm.shape}")
             per_piece = jnp.einsum("pqm,pm...->pq...", self.blocks, values)
-        flat = per_piece.reshape((-1, *per_piece.shape[2:]))
+        # A size of -1 cannot be worked out where another is zero, as without a planet.
+        flat = per_piece.reshape((math.prod(per_piece.shape[:2]), *per_piece.shape[2:]))
         return flat[slots]
 
 
