@@ -486,7 +486,13 @@ class Outline(eqx.Module):
             nearest = int(np.argmin([np.hypot(*(root - v[e])) for root in still]))
             moved = self._roots(jnp, *pair, d[pair[0]], d[e], d.dtype)[nearest]
             points = points.at[e].set(moved)
-        return points, jnp.asarray(self._radii(), d.dtype) + kinds * d
+        radii = jnp.asarray(self._radii(), d.dtype) + kinds * d
+        # A whole circle that its offset closes is gone, and does not open again.
+        whole = (kinds != 0) & (before == np.arange(len(kinds)))
+        gone = whole & (radii <= 0)
+        centers = jnp.asarray(self.centers.values, d.dtype)
+        points = jnp.where(gone[:, None], centers, points)
+        return points, jnp.where(gone, 0.0, radii)
 
     def _roots(self, xp, a: int, b: int, d_a, d_b, dtype):
         """The two points where the curves of two edges cross, moved by offsets."""
@@ -528,7 +534,10 @@ class Outline(eqx.Module):
         first, sweep = self._angles(jnp, vertices)
         which = np.searchsorted(np.flatnonzero(self.kinds), edge)
         angle = first[which] + sweep[which] * jnp.asarray(fraction, vertices.dtype)
-        return radii[edge, None] * jnp.stack((jnp.cos(angle), jnp.sin(angle)), axis=1)
+        # An arc that turned around has a radius below zero, and its angles, which come
+        # from its moved ends, are half a turn on.
+        ring = jnp.stack((jnp.cos(angle), jnp.sin(angle)), axis=1)
+        return jnp.abs(radii[edge, None]) * ring
 
     def _check_place(self, placement: Placement | None):
         if placement is not None and (

@@ -299,6 +299,40 @@ def test_an_offset_keeps_the_corners(precision):
 
 
 @vv.case("outline-shares", "code-verification", basis="exact-algebra")
+def test_an_offset_beyond_the_radius_of_an_arc(precision):
+    """Fails if an arc that turned around is drawn on the other side of its center.
+
+    A square of half width h with corners rounded by r opens ``4 h**2 - (4 - pi) r**2``.
+    An offset d adds to h and to r, also where the sum of r and d is negative. A round
+    hole that is closed by more than its radius does not open again.
+    """
+    h, r = 8.0, 1.0
+    grid = PixelGrid.regular((24, 24), 1.0, "meter")
+    ends = [(h, r - h), (h, h - r), (h - r, h), (r - h, h)]
+    ends += [(-x, -y) for x, y in ends]
+    centers = [(h - r, h - r), (r - h, h - r), (r - h, r - h), (h - r, r - h)]
+    square = []
+    for k, center in enumerate(centers):
+        a, b, c = ends[2 * k], ends[2 * k + 1], ends[(2 * k + 2) % 8]
+        square += [Segment(a, b), Arc(b, c, center, ccw=True)]
+    rounded, pierced = (
+        _outline(square),
+        _outline(square, _circle((0.2, 0.1), 0.5, ccw=False)),
+    )
+    tol = float(ulps(600, jnp.asarray(200.0, precision)))
+    for offset in (0.4, -0.6, -1.7):
+        want = 4 * (h + offset) ** 2 - (4 - np.pi) * (r + offset) ** 2
+        got = rounded.shares(grid, None, jnp.asarray(offset, precision)).sum()
+        np.testing.assert_allclose(got, want, atol=tol)
+    closed, slope = jax.value_and_grad(
+        lambda d: (
+            pierced.shares(grid, None, d).sum() - rounded.shares(grid, None, d).sum()
+        )
+    )(jnp.asarray(0.9, precision))
+    np.testing.assert_allclose([closed, slope], 0, atol=tol)
+
+
+@vv.case("outline-shares", "code-verification", basis="exact-algebra")
 def test_loops_that_an_offset_lets_overlap_add_up(precision):
     """Fails if overlapping loops are cut, or the closed ones leave light in a row.
 
