@@ -1209,9 +1209,13 @@ class Lattice(eqx.Module):
 
         For values that cost much for each point, and for :meth:`filtered`.
         """
-        x, y = (np.asarray(axis) for axis in self.grid.coordinates())
-        step = np.hypot(*np.asarray(self.grid.basis)).max()
-        return np.hypot(x, y) <= reach_arcsec + math.sqrt(2) * self._margin * step
+        grid, (rows, columns) = self.grid, np.indices(self.grid.shape)
+        # On the host, for a program that is being traced.
+        basis = np.asarray(grid.basis)
+        away = np.stack((columns - grid.center_x, rows - grid.center_y), axis=-1)
+        away = np.linalg.norm(away @ basis.T, axis=-1)
+        step = np.hypot(*basis).max()
+        return away <= reach_arcsec + math.sqrt(2) * self._margin * step
 
     def filtered(self, values: ArrayLike, known: np.ndarray | None = None) -> Array:
         """Return what :meth:`at` reads, for values that are read more than once.
