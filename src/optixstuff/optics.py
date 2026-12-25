@@ -263,10 +263,8 @@ class AbstractOptics(eqx.Module):
         It is :attr:`open_share` of a disk that is ``diameter_m`` wide. None for an
         optic that has no such pupil, and where the pupil is traced.
         """
-        if getattr(self, "entrance", None) is None or self.diameter_m is None:
-            return None
         share = self.open_share
-        if not is_concrete(share):
+        if share is None or self.diameter_m is None or not is_concrete(share):
             return None
         return float(share) * np.pi / 4 * self.diameter_m**2
 
