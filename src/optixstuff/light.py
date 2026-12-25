@@ -1334,9 +1334,9 @@ class Lattice(eqx.Module):
 
         Those of a place that the room does not hold are finite.
         """
-        at = jnp.where(self._holds(at, axis), at, float(self._margin))
         if self.points is not None:
             return self._short.weights(at, axis)
+        at = jnp.where(self._holds(at, axis), at, 0.0)
         return _solved(at, self.grid.shape[axis], self._cycles[axis])
 
 
