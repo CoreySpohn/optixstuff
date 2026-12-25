@@ -491,6 +491,40 @@ class AbstractOptics(eqx.Module):
         each = jnp.broadcast_to(each, (each.shape[0], *points.shape))
         return self.apply(each, nodes_nm, grid, wavefront, pose, lattice)
 
+    def apply_together(
+        self,
+        light: ArrayLike,
+        even: ArrayLike,
+        nodes_nm: ArrayLike,
+        grid: PixelGrid,
+        wavefront: Wavefront | None = None,
+        pose: Pose | None = None,
+        lattice: Lattice | None = None,
+    ) -> tuple[Image, Image]:
+        """Return the images of some maps of light and of some even skies.
+
+        They are those of :meth:`apply` and :meth:`uniform`. An optic in which these
+        share their work overrides this.
+
+        Args:
+            light: Maps of light, shape (L, Q, *lattice.grid.shape), each as for
+                :meth:`apply`.
+            even: Light per steradian, shape (E, Q), each as for :meth:`uniform`.
+            nodes_nm: Wavelengths in nm, shape (Q,).
+            grid: Points on which to sample the images, in arcsec.
+            wavefront: As for :meth:`columns`.
+            pose: As for :meth:`columns`.
+            lattice: The lattice that the maps are on, as for :meth:`apply`.
+
+        Returns:
+            The L images of the maps and the E images of the even skies, stacked.
+        """
+        rest = grid, wavefront, pose
+        return (
+            jax.vmap(lambda one: self.apply(one, nodes_nm, *rest, lattice))(light),
+            jax.vmap(lambda one: self.uniform(one, nodes_nm, *rest))(even),
+        )
+
     def coarse(self, rule: BandRule, n: int) -> BandRule:
         """Return a rule with fewer nodes, all of which this optic can apply.
 
