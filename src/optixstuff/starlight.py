@@ -271,6 +271,9 @@ class Starlight(eqx.Module):
             )
         ):
             raise ValueError("two views need the same modes, ripples and errors")
+        if not len(self.tau_s):  # nothing is unknown, so no light varies
+            times = jnp.zeros((0, 2))
+            return times, times, jnp.zeros((0, self.read.shape[1], other.read.shape[1]))
         known, modes = (
             jnp.einsum("...tl,hql->...thq", x, other.read)
             for x in (other.known, other.modes)
