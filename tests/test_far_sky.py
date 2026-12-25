@@ -44,6 +44,9 @@ def test_the_mean_is_the_integral_over_the_sky_beyond():
     mean, doubt = far.seen_from(grid, [np.ones(x.size), sky(x, y)])
     np.testing.assert_allclose(mean[0], 1.0, rtol=1e-13)
     np.testing.assert_allclose(doubt[0], 0.0, atol=1e-13)
+    # A mask that blocks every far point leaves no contribution or uncertainty.
+    blocked = far.seen_from(grid, [np.ones(x.size), sky(x, y)], passes=0.0)
+    np.testing.assert_array_equal(np.asarray(blocked), 0.0)
     end = np.inf
     parts = [(7, end, -end, end), (-end, -7, -end, end)]
     parts += [(-7, 7, 7, end), (-7, 7, -end, -7)]

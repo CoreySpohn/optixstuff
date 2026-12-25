@@ -110,6 +110,7 @@ class FarSky(eqx.Module):
             The mean and its doubt, each of shape (Q, *grid.shape). A sample closer to
             the end of the room than one lambda/D sees the sky beyond through the core
             of its image and not through the wings, and neither number holds there.
+            Both are zero when the mask blocks all the far light.
         """
         at, area = self._shells()
         radiance, area = jnp.asarray(radiance), jnp.asarray(area) * passes
@@ -130,7 +131,8 @@ class FarSky(eqx.Module):
         def one(place):
             square = (at[:, 0] - place[0]) ** 2 + (at[:, 1] - place[1]) ** 2
             weight = area * (square + self.lod_arcsec**2) ** -1.5
-            weight = weight / jnp.sum(weight)
+            total = jnp.sum(weight)
+            weight = weight / jnp.where(total == 0, 1.0, total)
             mean = radiance @ weight
             uneven = (radiance - mean[:, None]) * weight
             turn = 2j * jnp.pi * jnp.sqrt(square) / self.lod_arcsec

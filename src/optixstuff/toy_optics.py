@@ -99,7 +99,11 @@ class ToyCoronagraph(AbstractOptics):
 
     @property
     def reach_arcsec(self) -> float:
-        """Largest distance along an axis at which the sum over the stop converges."""
+        """Largest distance along an axis at which the sum over the stop converges.
+
+        From one corner of that square to the opposite one the wings are right to about
+        1e-5 of the peak.
+        """
         return (self.order - 12) / 3.5 * self.lod_arcsec(self.band.low_nm)
 
     @property
