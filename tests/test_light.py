@@ -822,6 +822,18 @@ def test_a_filter_around_a_change_of_sign_gives_no_number():
     assert np.isnan(found).any()
 
 
+def test_a_steep_filter_and_a_faint_wing_keep_their_light():
+    """Fails if a filter gets the rule of a flatter one, or a wing at 1e-4 no light."""
+    ends, rule = [500.0, 560.0], BandRule.from_band(BAND, order=3)
+    for power in (0, 20):
+        seen = Passband(rule, lambda nm, p=power: ((nm - 530) / 30) ** p, ends, power)
+        light = seen.weights_nm @ seen.response
+        np.testing.assert_allclose(light, 60 / (power + 1), rtol=1e-12)
+    rule = BandRule.from_band(BAND, order=3, breaks_nm=[540.0])
+    wing = Passband(rule, lambda nm: jnp.where(nm < 540, 1e-4, 1.0), [*ends, 540.0], 0)
+    np.testing.assert_allclose(wing.moments(jnp.ones_like), 1, rtol=1e-12)
+
+
 def test_nodes_go_where_a_filter_passes_light():
     """Gauss nodes of the filter hold twice the degree for light without lines.
 
