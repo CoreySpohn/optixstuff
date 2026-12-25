@@ -85,16 +85,16 @@ def test_split_quadrature_weights_and_piecewise_linear_integral():
     """Fails if kinks are unsplit or padding carries weight.
 
     Order one exactly integrates each linear segment.
-    The primitive is independent: integral(2+x+3*max(x-2,0)).
+    The primitive is independent: integral(2+x+3*max(x-2,0)), x in 100 nm.
 
     Floating-point basis. Allow 16 operations for linear evaluation,
     weighting, pairwise sums and division by the width. Weight sums allow four
     spacings in the dtype of the rule.
     """
-    bands = (Band(1, 6), Band(2, 3), Band(6, 7))
-    knots = np.array([1.0, 2.0, 4.0, 6.0])
+    bands = (Band(100, 600), Band(200, 300), Band(600, 700))
+    knots = np.array([100.0, 200.0, 400.0, 600.0])
     widths = np.array([b.width_nm for b in bands])
-    expected = np.array([51.5, 6.0, 22.0])
+    expected = np.array([5150.0, 600.0, 2200.0])
     for order in (1, 3):
         rule = Quadrature.build(bands, order=order, breaks_nm=knots)
         np.testing.assert_array_max_ulp(
@@ -109,7 +109,8 @@ def test_split_quadrature_weights_and_piecewise_linear_integral():
         np.testing.assert_array_equal(
             np.asarray(rule.nodes_nm)[padded], centers[padded]
         )
-        values = 2 + rule.nodes_nm + 3 * jnp.maximum(rule.nodes_nm - 2, 0)
+        x = rule.nodes_nm / 100
+        values = 2 + x + 3 * jnp.maximum(x - 2, 0)
         np.testing.assert_allclose(
             rule.integrate(values), expected, rtol=float(ulps(16, 1.0)), atol=0
         )
@@ -147,8 +148,8 @@ def test_smooth_integrand_converges_over_three_orders():
     errors = []
     exact = np.exp(2) - np.exp(1)
     for order in (1, 2, 4):
-        rule = Quadrature.build((Band(1, 2),), order=order)
-        value = rule.integrate(jnp.exp(rule.nodes_nm))[0]
+        rule = Quadrature.build((Band(100, 200),), order=order)
+        value = rule.integrate(jnp.exp(rule.nodes_nm / 100))[0] / 100
         errors.append(abs(float(value) - exact))
     assert errors[1] < errors[0] / 20
     assert errors[2] < errors[1] / 20
@@ -176,16 +177,16 @@ def test_polynomial_exactness_with_declared_breaks():
     Floating-point basis. Allow 32 operations for coordinate offsets amplified
     by the seventh power, weight products and the signed sum.
     """
-    band = Band(1.0, 6.0)
-    curve = Transmission([2, 4], [1, 1])
+    band = Band(100.0, 600.0)
+    curve = Transmission([200, 400], [1, 1])
     rule = Quadrature.build((band,), curve)
-    x = rule.nodes_nm
+    x = rule.nodes_nm / 100
     values = jnp.where(
         x < 2, (x - 1) ** 7, jnp.where(x < 4, 3 * (x - 2) ** 7, 1 - (x - 4) ** 7)
     )
     exact = 1 / 8 + 3 * 2**8 / 8 + 2 - 2**8 / 8
     np.testing.assert_allclose(
-        rule.integrate(values), [exact], rtol=float(ulps(32, 1.0)), atol=0
+        rule.integrate(values) / 100, [exact], rtol=float(ulps(32, 1.0)), atol=0
     )
 
 

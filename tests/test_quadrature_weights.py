@@ -297,12 +297,12 @@ def test_piece_without_cycles_keeps_its_order(order, precision):
     exactly ``order`` Gauss-Legendre nodes, typed here per piece, so a rule
     that rounds an odd order up fails at orders 1 and 3. A field raises the order.
     """
-    bands = (Band(1.0, 6.0), Band(2.0, 3.0), Band(6.0, 7.0))
-    knots = (1.0, 2.0, 4.0, 6.0)
+    bands = (Band(100.0, 600.0), Band(200.0, 300.0), Band(600.0, 700.0))
+    knots = (100.0, 200.0, 400.0, 600.0)
     pieces = (
-        ((1.0, 2.0, order), (2.0, 4.0, order), (4.0, 6.0, order)),
-        ((2.0, 3.0, order),),
-        ((6.0, 7.0, order),),
+        ((100.0, 200.0, order), (200.0, 400.0, order), (400.0, 600.0, order)),
+        ((200.0, 300.0, order),),
+        ((600.0, 700.0, order),),
     )
     for rule in (
         Quadrature.build(bands, order=order, breaks_nm=knots),

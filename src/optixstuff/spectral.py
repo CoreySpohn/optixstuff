@@ -99,6 +99,7 @@ MERGE_TOLERANCE_ULPS = 4
 """Float32 ULPs of a wavelength within which two wavelengths are one."""
 
 _TOLERANCE_FLOOR_NM = 1e-9
+_MICRONS = 30.0  # tol: physical, nm; a grid that ends below it was given in micrometres
 """Minimum wavelength separation [nm] that a spectral layout can resolve."""
 
 
@@ -180,6 +181,15 @@ def _band_membership(wavelength_nm, low_nm, high_nm, *, xp, register):
     return valid & above & below
 
 
+def _require_nm(last: float) -> None:
+    """Refuse wavelengths in micrometres, which make every photon count wrong."""
+    if last < _MICRONS:
+        raise ValueError(
+            f"wavelengths are in nm, and these end at {last:.6g} nm. Multiply "
+            "micrometres by 1000"
+        )
+
+
 class Knots(HostGrid):
     """The wavelength grid [nm] of a tabulated spectrum, static host data.
 
@@ -208,7 +218,7 @@ class Knots(HostGrid):
 
         Raises:
             TypeError: If the knots are traced.
-            ValueError: If the knots are not a valid grid.
+            ValueError: If the knots are not a valid grid, or in micrometres.
         """
         super().__init__(knots_nm)
         knots = self.values
@@ -217,6 +227,7 @@ class Knots(HostGrid):
                 "the knots of a spectral table must be a finite, positive, "
                 "strictly increasing 1D array of at least two wavelengths"
             )
+        _require_nm(float(knots[-1]))
         close = np.flatnonzero(same_wavelength(knots[:-1], knots[1:]))
         if close.size:
             a, b = knots[close[0]], knots[close[0] + 1]
@@ -329,6 +340,7 @@ class Band:
         object.__setattr__(self, "high_nm", float(self.high_nm))
         if not (0 < self.low_nm <= self.high_nm < float("inf")):
             raise ValueError("Band edges must be finite and satisfy 0 < lo <= hi")
+        _require_nm(self.high_nm)
 
     @property
     def center_nm(self) -> float:
