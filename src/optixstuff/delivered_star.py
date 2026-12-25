@@ -322,6 +322,10 @@ class DeliveredStar(AbstractOptics):
         """Return the open area of the pupil in m^2, as ``rest`` has it."""
         return self.rest.open_area_m2()
 
+    def quick(self) -> "DeliveredStar":
+        """Return the optic with the one for all other light as it is in 32 bits."""
+        return eqx.tree_at(lambda optic: optic.rest, self, self.rest.quick())
+
     def lod_arcsec(self, wavelength_nm: float) -> float | None:
         """Return one lambda/D in arcsec, as ``rest`` has it."""
         return self.rest.lod_arcsec(wavelength_nm)

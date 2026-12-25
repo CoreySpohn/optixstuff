@@ -574,6 +574,19 @@ class AbstractOptics(eqx.Module):
         """
         return rule.coarse(n)
 
+    def quick(self) -> "AbstractOptics":
+        """Return the optic for light that only steers, such as a product of a solve.
+
+        One that propagates does it in 32 bits. Its rounding is a share of the light of
+        the star, also in a dark hole. A solver that takes its values and slopes from
+        the optic itself ends at the same place with either. By default an optic returns
+        itself, so one that holds another optic has to hand this on.
+
+        Returns:
+            An optic of the same kind. Never report a number computed with it.
+        """
+        return self
+
     def mark_source(
         self,
         placed: ArrayLike,
