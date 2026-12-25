@@ -236,10 +236,9 @@ class Starlight(eqx.Module):
             alike = [average(a, b) for a, b in zip(memories_s, settle_s)]  # (E, E)
             covariance = jnp.einsum("tef,tpq->epfq", jnp.stack(alike), parts)
 
-        Here ``average`` is that of the product of the two correlations
-        (``priorities.correlation``) over two windows,
-        ``priorities.window_correlation`` of this product: a part where two errors meet
-        varies with both histories. Every term is there with its sign.
+        Here ``average`` is that of the product of the two correlations over two
+        windows, ``priorities.product_correlation``: a part where two errors meet varies
+        with both histories. Every term is there with its sign.
 
         Each error is a set of modes with real coefficients, whether they have names or
         not. So between two samples it has two covariances, of a field with another
