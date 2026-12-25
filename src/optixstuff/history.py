@@ -15,6 +15,7 @@ from collections.abc import Iterable
 from typing import Literal
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_float_leaf, is_concrete, require_range
@@ -190,7 +191,9 @@ class WavefrontHistory(eqx.Module):
             The mean of each mode, and a root of the scatter inside the window. All of
             it is NaN for a window that the table does not hold.
         """
-        start_s, stop_s = as_float_leaf(start_s), as_float_leaf(stop_s)
+        return _over(self, as_float_leaf(start_s), as_float_leaf(stop_s))
+
+    def _over(self, start_s, stop_s) -> Wavefront:
         share, table = self._shares(start_s, stop_s), self.nm
         mean = share @ table
         root = safe_sqrt(jnp.maximum(share, 0))
@@ -202,3 +205,8 @@ class WavefrontHistory(eqx.Module):
         known = self.covers(start_s, stop_s)
         mean, spread = (jnp.where(known, x, jnp.nan) for x in (mean, spread))
         return Wavefront(self.names, mean, spread)
+
+
+# By hand each operation is a program of its own, ninety for one window. Inside of
+# another program nothing changes.
+_over = eqx.filter_jit(WavefrontHistory._over, inline=jax.Inline.JAX_EARLY)
