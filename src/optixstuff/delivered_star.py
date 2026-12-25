@@ -443,6 +443,9 @@ class DeliveredStar(AbstractOptics):
             return self.rest.columns(offset_arcsec, None, nodes_nm, grid, None, pose)
         offset, diameter = as_float_leaf(offset_arcsec), as_float_leaf(diameter_arcsec)
         nodes = self._check_nodes(nodes_nm, grid)
+        return _columns(self, offset, diameter, nodes, grid, wavefront, pose)
+
+    def _columns(self, offset, diameter, nodes, grid, wavefront, pose) -> Image:
         ways = self._expand(wavefront)
 
         def at_node(nm):
@@ -637,6 +640,11 @@ class DeliveredStar(AbstractOptics):
         )
         more = jnp.broadcast_to(wide.data - made_for.data, shape)
         return more, jnp.broadcast_to(wide.status | made_for.status, shape)
+
+
+# By hand each operation is a program of its own, a hundred for one image. Inside of
+# another program nothing changes.
+_columns = eqx.filter_jit(DeliveredStar._columns, inline=jax.Inline.JAX_EARLY)
 
 
 def _nearest_known(known) -> Array:
