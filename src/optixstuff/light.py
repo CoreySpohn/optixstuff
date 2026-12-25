@@ -51,6 +51,7 @@ from optixstuff.spectral import (
     Quadrature,
     Reduction,
     SpectralBreaks,
+    _merge_breaks,
     gauss_legendre_cells,
 )
 
@@ -845,7 +846,7 @@ class Passband(eqx.Module):
                 # Still a table with ends, and a band beyond them is refused.
                 nm = breaks_nm.nm
                 cells = cells[(cells > nm[0]) & (cells < nm[-1])]
-                breaks_nm = Knots(np.union1d(nm, cells))
+                breaks_nm = Knots(_merge_breaks(nm, cells))
             else:
                 breaks_nm = np.append(np.ravel(breaks_nm), cells)
             degree = _SMOOTH

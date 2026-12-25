@@ -850,6 +850,9 @@ def test_the_rule_of_an_instrument_is_no_passband():
     with pytest.raises(ValueError, match="leaves the table"):
         ideal.moments(lambda nm: nm, Knots([510.0, 560.0]))
     _same(ideal.moments(lambda nm: nm, Knots([490.0, 560.0])), rule.nodes_nm, 64)
+    # Steps of 0.1 nm miss the edge of the band by rounding, and are still a table.
+    fine = Knots(np.arange(450.0, 600.0, 0.1))
+    _same(ideal.moments(lambda nm: nm, fine), rule.nodes_nm, 64)
     # Nobody knows the light behind a filter whose curve is not a number.
     hole = Passband(rule.owned(), lambda nm: jnp.where(nm < 505.0, jnp.nan, 1.0))
     assert np.all(np.isnan(hole.moments(lambda nm: nm)))
