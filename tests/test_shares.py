@@ -239,6 +239,35 @@ def test_the_slopes_are_those_of_differences():
 
 
 @vv.case("outline-shares", "code-verification", basis="exact-algebra")
+def test_an_edge_on_a_side_has_the_mean_of_both_slopes(precision):
+    """Fails if the slope of an edge on the side of a sample is that of one neighbor.
+
+    A square of 3 by 3 whole samples, also on places that rounding puts beside the
+    side. Moved by a small x, its right edge opens the column behind it, and moved back
+    it shuts the last open one. The slope counts half of each, and so does an offset.
+    The contour of a raster of zeros and ones lies like this.
+    """
+    corners = np.array([(-1.5, -1.5), (1.5, -1.5), (1.5, 1.5), (-1.5, 1.5)])
+    grid = PixelGrid.regular((7, 7), 1.0, "meter")
+    column = np.array([0, -0.5, -0.5, 0, 0.5, 0.5, 0])
+    row = np.array([0, 0, 1, 1, 1, 0, 0])
+    beside = float(ulps(4, jnp.asarray(1.5, precision)))
+    for off in (0.0, beside, -beside):
+        square = _outline(_loop(corners + off))
+
+        def moved(x):
+            place = Placement(shift_m=jnp.stack((x, 0 * x)), frame="stop")
+            return square.shares(grid, place)  # noqa: B023
+
+        zero = jnp.zeros((), precision)
+        slope = jax.jacfwd(moved)(zero)
+        atol = float(ulps(64, jnp.ones((), precision)))
+        np.testing.assert_allclose(slope, row[:, None] * column, atol=atol)
+        grown = jax.jacfwd(lambda d: square.shares(grid, None, d))(zero)  # noqa: B023
+        np.testing.assert_allclose(grown.sum(), 12.0, atol=20 * atol)
+
+
+@vv.case("outline-shares", "code-verification", basis="exact-algebra")
 def test_an_offset_keeps_the_corners(precision):
     """Fails if corners are rounded, or an offset by name moves another edge.
 

@@ -10,8 +10,11 @@ which a running sum along the row carries, so the cost is that of the pieces.
 **Slopes.** A share changes by the velocity of the edge across itself, integrated along
 the part of the edge inside the sample. This is the derivative that the rule below
 gives. It has no part from the ends of a piece, because the next piece starts there, and
-it stays finite where an arc touches the side of a sample. Where an edge lies along a
-side, the slope is that of the sample at larger coordinates.
+it stays finite where an arc touches the side of a sample. An edge that lies on a side
+has another slope to its left than to its right. It then counts half in each of the two
+samples, which is the mean of the two slopes and the limit of a central difference. The
+contour of a raster of zeros and ones lies on the sides everywhere, so this is where a
+fit of such a stop starts.
 """
 
 import math
@@ -144,15 +147,18 @@ def _bulge(start, end, lean, half):
 
 def _line_slope(start, end, v0, v1):
     """Velocity of a line across itself, integrated within the sample."""
-    enter, leave = 0.0, 1.0
+    enter, leave, weight = 0.0, 1.0, 1.0
+    near = jnp.finfo(start.dtype).eps ** 0.5  # tol: algorithm, samples from a side
     for p, d in zip(start, end - start, strict=True):
-        within = (p >= -0.5) & (p < 0.5)
-        a, b = _over(-0.5 - p, d), _over(0.5 - p, d)
-        enter = jnp.maximum(enter, jnp.where(d == 0, 0.0, jnp.minimum(a, b)))
-        leave = jnp.minimum(
-            leave, jnp.where(d == 0, jnp.where(within, 1.0, -1.0), jnp.maximum(a, b))
-        )
-    share = jnp.maximum(leave - enter, 0.0)
+        along = jnp.abs(d) <= near
+        way = jnp.where(along, 1.0, d)
+        a, b = (-0.5 - p) / way, (0.5 - p) / way
+        enter = jnp.maximum(enter, jnp.where(along, 0.0, jnp.minimum(a, b)))
+        leave = jnp.minimum(leave, jnp.where(along, 1.0, jnp.maximum(a, b)))
+        # Within on both sides of the edge, or on one of them if it lies on a side.
+        inside = (jnp.abs(p) < 0.5 + near) + (jnp.abs(p) < 0.5 - near).astype(int)
+        weight = weight * jnp.where(along, inside / 2, 1.0)
+    share = weight * jnp.maximum(leave - enter, 0.0)
     velocity = v0 + (v1 - v0) * (enter + leave) / 2
     return share * _cross(velocity, end - start)
 
