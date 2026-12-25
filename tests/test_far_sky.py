@@ -21,11 +21,11 @@ LOD = float(lambda_d_to_arcsec(1.0, NM, D))
 
 def points(room_lod, turn=0.0):
     """Points a quarter of a lambda/D apart, with this much room."""
-    count = 2 * (round(4 * room_lod) + 9) + 1
+    count = 2 * (round(4 * room_lod) + Lattice.margin) + 1
     c, s = LOD / 4 * np.cos(turn), LOD / 4 * np.sin(turn)
     middle = (count - 1) / 2
     grid = PixelGrid((count, count), middle, middle, ((c, -s), (s, c)), "arcsec")
-    return Lattice(grid, 1 / LOD, half=10)
+    return Lattice(grid, 1 / LOD)
 
 
 def test_the_mean_is_the_integral_over_the_sky_beyond():

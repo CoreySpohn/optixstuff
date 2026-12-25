@@ -157,7 +157,7 @@ def test_the_toy_adds_a_wavefront_to_its_own():
 def test_light_on_another_lattice_is_summed_at_its_points():
     """Fails if ``apply`` puts the light on the lattice of the optic instead."""
     points = PixelGrid.regular((1, 2), 0.3 * LOD, "arcsec", center=(-9.0, 4.0))
-    other = Lattice(points, 1 / LOD, half=None)
+    other = Lattice(points, 1 / LOD, points=None)
     x, y = (np.asarray(axis)[0] for axis in points.coordinates())
     light = np.array([[[2.0, 0.5]], [[1.0, 3.0]]])
     image = TOY.apply(light, RULE.nodes_nm, GRID, None, POSE, other)
@@ -174,7 +174,7 @@ def test_light_on_another_lattice_is_summed_at_its_points():
 def few_points(optic, grid):
     """A lattice of 81 points, so that a sum of columns over it is cheap."""
     points = PixelGrid.regular((9, 9), 0.45 * LOD, "arcsec")
-    return Lattice(points, 1 / LOD, half=None)
+    return Lattice(points, 1 / LOD, points=None)
 
 
 class Delivered(AbstractOptics):
@@ -231,7 +231,7 @@ def test_the_base_apply_streams_over_the_points():
     own = optics.lattice(GRID)
 
     def temporary(split, function):
-        other = Lattice(own.grid.refined(split), own.cutoff, own.half)
+        other = replace(own, grid=own.grid.refined(split))
         light = jnp.ones((2, *other.grid.shape))
         compiled = jax.jit(lambda *args: function(other, *args)).lower(light, POSE)
         return compiled.compile().memory_analysis().temp_size_in_bytes, light.nbytes
@@ -493,7 +493,7 @@ class PointsNextToThose(Bare):
     def apply(self, light, nodes_nm, grid, wavefront=None, pose=None, lattice=None):
         if lattice is not None:
             points = replace(lattice.grid, center_x=lattice.grid.center_x + 1)
-            lattice = Lattice(points, lattice.cutoff, lattice.half)
+            lattice = replace(lattice, grid=points)
         return super().apply(light, nodes_nm, grid, wavefront, pose, lattice)
 
 
