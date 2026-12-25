@@ -352,7 +352,7 @@ def _check_refusals(case, diameter, refused_nm) -> None:
             rest = replace(case, **change).rest
             call = partial(_values, case.optics, method, *light, *rest)
             _require_refusal(name, method, call)
-    coarser = Lattice(own.grid, 0.99 * own.cutoff, own.half, own.values_error)
+    coarser = replace(own, cutoff=0.99 * own.cutoff)
     call = partial(_values, case.optics, "apply", dark, *case.rest, coarser)
     _require_refusal("a lattice with a lower cutoff", "apply", call)
     if diameter is None:
@@ -557,7 +557,7 @@ def _check_light(case, sky_rtol) -> None:
         center_x=half.center_x - left,
         center_y=half.center_y - down,
     )
-    other = Lattice(few, own.cutoff, half=None)
+    other = Lattice(few, own.cutoff, points=None)
     light = jnp.asarray(rng.uniform(0.0, 1.0, (count, 2, 3)))
     _require_same(
         _image(optics, "apply", light, *rest, other),
