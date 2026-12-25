@@ -500,7 +500,11 @@ class Outline(eqx.Module):
             points = points.at[e].set(moved)
         radii = jnp.asarray(self._radii(), d.dtype) + kinds * d
         # A whole circle that its offset closes is gone, and does not open again.
-        whole = (kinds != 0) & (before == np.arange(len(kinds)))
+        # An author can split a circle into several concentric arcs.
+        same = (kinds != 0) & (kinds == kinds[before])
+        same &= np.all(self.centers.values == self.centers.values[before], axis=1)
+        circles = np.logical_and.reduceat(same, self._loop_starts())
+        whole = np.repeat(circles, self.loop_sizes)
         gone = whole & (radii <= 0)
         centers = jnp.asarray(self.centers.values, d.dtype)
         points = jnp.where(gone[:, None], centers, points)

@@ -330,6 +330,13 @@ def test_an_offset_beyond_the_radius_of_an_arc(precision):
         )
     )(jnp.asarray(0.9, precision))
     np.testing.assert_allclose([closed, slope], 0, atol=tol)
+    # Dividing the same hole into semicircles cannot make it open again.
+    a, b, c = (0.7, 0.1), (-0.3, 0.1), (0.2, 0.1)
+    split = _outline(square, [Arc(a, b, c, False), Arc(b, a, c, False)])
+    d = jnp.asarray(0.9, precision)
+    np.testing.assert_allclose(
+        split.shares(grid, None, d), rounded.shares(grid, None, d), atol=tol
+    )
 
 
 @vv.case("outline-shares", "code-verification", basis="exact-algebra")
