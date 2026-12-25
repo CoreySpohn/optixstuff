@@ -410,6 +410,21 @@ class DeliveredStar(AbstractOptics):
         self._match(wavefront)
         return self.rest.uniform(light, nodes_nm, grid, None, pose)
 
+    def apply_together(
+        self,
+        light: ArrayLike,
+        even: ArrayLike,
+        nodes_nm: ArrayLike,
+        grid: PixelGrid,
+        wavefront: Wavefront | None = None,
+        pose: Pose | None = None,
+        lattice: Lattice | None = None,
+    ) -> tuple[Image, Image]:
+        """Return the images of maps of light and of even skies, from ``rest``."""
+        self._match(wavefront)
+        rest = nodes_nm, grid, None, pose, lattice
+        return self.rest.apply_together(light, even, *rest)
+
     def columns(
         self,
         offset_arcsec: ArrayLike,

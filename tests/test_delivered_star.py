@@ -131,6 +131,8 @@ def test_other_light_is_that_of_the_table(star):
         [optic.apply(light, nodes, GRID, w) for optic, w in both],
         [optic.uniform(sky, nodes, GRID, w) for optic, w in both],
     ]
+    given = light[None], sky[None], nodes, GRID
+    pairs += zip(*(optic.apply_together(*given, w) for optic, w in both), strict=True)
     for mine, its in pairs:
         np.testing.assert_array_equal(mine.data, its.data)
     np.testing.assert_array_equal(
