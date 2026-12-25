@@ -1315,7 +1315,7 @@ class Lattice(eqx.Module):
         it, and these are made once, on the host.
 
         Args:
-            light: Real or complex light of each cell, shape (..., *cells.shape).
+            light: Real or complex light of each cell, shape ``(..., *cells.shape)``.
             cells: Cells in arcsec, on the axes of the points and with the same origin,
                 all of them in the room. Their size is free.
 

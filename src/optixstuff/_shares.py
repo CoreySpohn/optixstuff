@@ -71,7 +71,7 @@ def _cross(a, b):
 
 
 def _line(start, end):
-    """Integral of clip(x) dy along a line within |y| < 1/2, and that of dy."""
+    """Integral of clip(x) dy along a line within ``|y| < 1/2``, and that of dy."""
     rise = end[1] - start[1]
     low, high = jnp.clip(start[1], -0.5, 0.5), jnp.clip(end[1], -0.5, 0.5)
     run = end[0] - start[0]

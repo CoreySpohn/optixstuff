@@ -108,10 +108,10 @@ class FarSky(eqx.Module):
             shift_arcsec: What the image is displaced by on the grid, (x, y).
 
         Returns:
-            The mean and its doubt, each of shape (Q, *grid.shape). A sample closer to
-            the end of the room than one lambda/D sees the sky beyond through the core
-            of its image and not through the wings, and neither number holds there.
-            Both are zero when the mask blocks all the far light.
+            The mean and its doubt, each of shape ``(Q, *grid.shape)``. A sample closer
+            to the end of the room than one lambda/D sees the sky beyond through the core of
+            its image and not through the wings, and neither number holds there. Both are
+            zero when the mask blocks all the far light.
         """
         at, area = self._shells()
         radiance, area = jnp.asarray(radiance), jnp.asarray(area) * passes

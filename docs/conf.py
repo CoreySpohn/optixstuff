@@ -34,6 +34,8 @@ exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
 language = "en"
 
 autoapi_dirs = ["../src"]
+# Names that a module takes from another library and hands on are not in these sources.
+suppress_warnings = ["autoapi.python_import_resolution"]
 # Parse the generated version module so AutoAPI can resolve __version__.
 autodoc_typehints = "description"
 # AutoAPI already indexes fields; Napoleon should render their descriptions only.
