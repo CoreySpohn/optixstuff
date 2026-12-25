@@ -587,9 +587,10 @@ def test_a_wrong_optic_fails(wrong, message):
 
 
 def test_the_open_share_is_that_of_the_entrance_pupil():
-    """Fails if a pupil with a hole is taken for a full disk."""
+    """Fails if a pupil with a hole is taken for a full disk, or a disk for a square."""
 
     class Pierced(Delivered):
+        diameter_m: float = eqx.field(static=True, default=6.0)
         entrance: object = None
 
     grid = PixelGrid.pupil(400)
@@ -597,8 +598,22 @@ def test_the_open_share_is_that_of_the_entrance_pupil():
     pupil = SimpleNamespace(data=((r < 0.5) & (r > 0.1)).astype(complex), grid=grid)
     optic = Pierced(TOY, jnp.zeros(1), None, entrance=pupil)
     np.testing.assert_allclose(optic.open_share, 1 - 0.2**2, rtol=2e-3)
+    np.testing.assert_allclose(optic.open_area_m2(), np.pi * (3**2 - 0.6**2), rtol=2e-3)
     assert Delivered(TOY, jnp.zeros(1), None).open_share is None
     assert TOY.open_share == 1.0
+
+
+def test_a_reverse_slope_that_is_not_the_transpose_fails():
+    """Fails if a slope that a fit follows may be one percent off the true one."""
+
+    def doubled(at):
+        return jax.custom_derivatives.linear_call(
+            lambda _, x: 2 * x, lambda _, y: 2.02 * y, None, at["x"]
+        )
+
+    start = {"x": jnp.ones(3)}
+    with pytest.raises(AssertionError, match="not the transpose"):
+        _check_slope(doubled, start, start, 1e-6, 1e-10, "apply")
 
 
 def test_constant_optic_has_zero_slope():
