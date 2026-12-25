@@ -191,14 +191,14 @@ class WavefrontHistory(eqx.Module):
             it is NaN for a window that the table does not hold.
         """
         start_s, stop_s = as_float_leaf(start_s), as_float_leaf(stop_s)
-        share, table = self._shares(start_s, stop_s), self.scale * self.nm
+        share, table = self._shares(start_s, stop_s), self.nm
         mean = share @ table
         root = safe_sqrt(jnp.maximum(share, 0))
         around = Gaussian(self.names, mean, (root[:, None] * (table - mean)).T)
-        # An optic pays for each column.
-        spread = around.select(self.names).root
+        # Compress before scaling. At zero scale a factorization of the
+        # scaled table loses the curvature of the light in that scale.
+        spread = self.scale * around.select(self.names).root
+        mean = self.offset_nm + self.scale * mean
         known = self.covers(start_s, stop_s)
-        mean, spread = (
-            jnp.where(known, x, jnp.nan) for x in (self.offset_nm + mean, spread)
-        )
+        mean, spread = (jnp.where(known, x, jnp.nan) for x in (mean, spread))
         return Wavefront(self.names, mean, spread)

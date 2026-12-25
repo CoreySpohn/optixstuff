@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+from hwoutils.testing import ulps
 
 from optixstuff.wavefront_error import WavefrontError, changing_light
 
@@ -74,6 +75,11 @@ def test_an_error_that_settles_changes_less_between_two_images():
     left = np.sqrt(light**2 - change**2 / 2)
     expected = change**2 / 2 / (light + left) / (1 - kept)
     np.testing.assert_allclose(smooth, expected, rtol=1e-12)
+    # A short lag has lost u^2/2 - u^3/3, which one less the correlation rounds away.
+    u = 1e-9
+    lost = u**2 * (0.5 - u / 3)
+    tiny = changing_light(np.sqrt(lost), 1.0, u, 1.0, settle_s=1.0)
+    np.testing.assert_allclose(tiny, 0.25, rtol=0, atol=ulps(16, tiny.dtype.type(0.25)))
     assert WavefrontError(1.0, 0.0, tau_s, settle_s=90.0).settle_s == 90.0
     with pytest.raises(ValueError, match="settle_s"):
         WavefrontError(1.0, 0.0, tau_s, settle_s=0.0)

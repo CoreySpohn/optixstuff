@@ -117,6 +117,16 @@ def test_a_fit_can_move_the_whole_table():
         light_over(moved, 100.0, 800.0), light_over(by_hand, 100.0, 800.0), rtol=1e-12
     )
 
+    # Fails if compressing a zero spread drops curvature in the fitted scale.
+    # These two bins have unit mean square and no mean.
+    def power(scale):
+        history = WavefrontHistory(
+            ["focus"], [0.0, 1.0, 2.0], [[-1.0], [1.0]], "bins", scale=scale
+        )
+        return jnp.sum(history.over(0.0, 2.0).spread_nm ** 2)
+
+    np.testing.assert_array_max_ulp(jax.hessian(power)(0.0), 2.0, maxulp=16)
+
 
 @pytest.mark.parametrize("window", [(130.0, 910.0), (110.0, 140.0)])
 def test_the_slopes_of_a_window_are_those_of_its_light(window):

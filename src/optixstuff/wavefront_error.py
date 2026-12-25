@@ -26,7 +26,7 @@ from hwoutils.leaves import (
     require_range,
 )
 from jaxtyping import Array, ArrayLike
-from priorities import correlation
+from priorities import forgotten
 
 from optixstuff.optics import AbstractOptics
 from optixstuff.starlight import Ripples, spread_power, turned_grid, wave_axis
@@ -178,13 +178,10 @@ def changing_light(
         Light in the same unit, such as a contrast for :func:`fit_contrast`.
     """
     change, light = as_float_leaf(change), as_float_leaf(light)
-    if settle_s is None:
-        forgotten = -jnp.expm1(-as_float_leaf(lag_s) / tau_s)
-    else:
-        forgotten = 1 - correlation(lag_s, tau_s, settle_s)
+    lost = forgotten(lag_s, tau_s, settle_s)
     left = light**2 - change**2 / 2
     slack = 1e-9 * light  # tol: roundoff, where all of the light changes
-    least = light * (1 - forgotten) - slack
+    least = light * (1 - lost) - slack
     left = eqx.error_if(
         left,
         (left < -slack * light) | (jnp.sqrt(jnp.maximum(left, 0.0)) < least),
@@ -192,7 +189,7 @@ def changing_light(
     )
     both = light + jnp.sqrt(jnp.maximum(left, 0.0))
     dark = both == 0  # where no light is, none changes
-    return change**2 / 2 / jnp.where(dark, 1.0, both) / forgotten
+    return change**2 / 2 / jnp.where(dark, 1.0, both) / lost
 
 
 def fit_contrast(

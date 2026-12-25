@@ -280,7 +280,11 @@ class FocalResponse(eqx.Module):
             interpolated = interp_linear(
                 wave[None], nodes, values, axis=0, tail="clamp"
             ).astype(values.dtype)
-            return jnp.where(hit, values[index][None], interpolated)
+            # The interpolant carries the wavelength slope even at a knot.
+            # Only a nonfinite neighbor can spoil the exact sample there.
+            return jnp.where(
+                hit & ~jnp.isfinite(interpolated), values[index][None], interpolated
+            )
 
         return replace(
             self,

@@ -3,6 +3,7 @@
 from dataclasses import replace
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -218,6 +219,16 @@ def test_response_nodes():
     value, word = evaluate(middle, eps)
     np.testing.assert_array_equal(value, [[[1]]])
     assert not middle.exact_node and word[0] == OUT_OF_LINEAR_RANGE
+    # A knot on a straight line retains the slope of the line.
+    linear = replace(
+        response,
+        wavelengths_nm=[500.0, 600.0, 700.0],
+        e_nom=jnp.array([1j, 0j, -1j])[:, None, None],
+        G=jnp.array([1.0, 2.0, 3.0])[:, None, None, None],
+        input_energy=[1.0, 2.0, 3.0],
+    )
+    slope = jax.grad(lambda nm: linear.at_wavelength(nm).e_nom.imag.sum())(600.0)
+    np.testing.assert_array_max_ulp(slope, slope.dtype.type(-0.01), maxulp=2)
     for wave, expected in ((500.0, 0), (600.0, OUT_OF_LINEAR_RANGE), (700.0, 0)):
         _, word = evaluate(response, eps, wavelength_nm=jnp.asarray(wave))
         assert word[0] == expected
