@@ -129,7 +129,14 @@ def _arc_parts(conic):
     """The parts of an arc between its cuts: their ends, and the point within each."""
     s = conic.cuts()
     low, high = s[:-1], s[1:]
-    return low, high, conic.at((low + high) / 2)
+    middle = conic.at((low + high) / 2)
+    # A tangency is not a crossing. If it falls at the midpoint, classify
+    # the interval at another interior point, for both area and velocity.
+    beside = conic.at((3 * low + high) / 4)
+    inside = tuple(
+        jnp.where(jnp.abs(m) == 0.5, b, m) for m, b in zip(middle, beside, strict=True)
+    )
+    return low, high, inside
 
 
 def _bulge(start, end, lean, half):

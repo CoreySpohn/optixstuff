@@ -118,8 +118,20 @@ def _wave(points, k):
 @pytest.mark.float64_only(reason="the bound is that of 64 bits")
 @pytest.mark.parametrize(
     ("center", "radius"),
-    [((0.0, 0.0), 5.0), ((0.13, 0.4), 12.3), ((0.3, -0.2), 0.02), ((0.5, 0.5), 0.5)],
-    ids=["through corners", "large", "inside one sample", "touches four sides"],
+    [
+        ((0.0, 0.0), 5.0),
+        ((0.13, 0.4), 12.3),
+        ((0.3, -0.2), 0.02),
+        ((0.5, 0.5), 0.5),
+        ((0.0, 0.0), 0.5),
+    ],
+    ids=[
+        "through corners",
+        "large",
+        "inside one sample",
+        "touches four sides",
+        "midpoint",
+    ],
 )
 def test_a_circle_has_its_closed_form(center, radius):
     """Fails if an arc is taken as its chord or loses a crossing with a sample's side.
@@ -130,8 +142,14 @@ def test_a_circle_has_its_closed_form(center, radius):
     chord behind that side is a root, so a slope has half of the digits.
     """
     grid = PixelGrid.regular((29, 30), 1.0, "meter", center=(14.5, 14.5))
-    rows, columns = (np.arange(n) - 14.5 for n in grid.shape)
-    circle = _outline(_circle(center, radius))
+    if center == (0.0, 0.0) and radius == 0.5:
+        # Put each tangency halfway along a quarter circle.
+        grid = PixelGrid.regular((5, 5), 1.0, "meter")
+        start = (radius * np.cos(-np.pi / 4), radius * np.sin(-np.pi / 4))
+        circle = _outline([Arc(start, start, center)])
+    else:
+        circle = _outline(_circle(center, radius))
+    columns, rows = grid.regular_axes()
     want = _circle_square_weights(
         rows[:, None] - center[1], columns[None] - center[0], jnp.asarray(radius)
     )
