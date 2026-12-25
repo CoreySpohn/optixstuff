@@ -29,7 +29,7 @@ from jaxtyping import Array, ArrayLike
 from priorities import Factor
 
 from optixstuff.light import BandRule, Image, Passband, as_passband
-from optixstuff.spectral import Band
+from optixstuff.spectral import Band, same_wavelength
 
 __all__ = ["Measurement", "SourceResponse", "Spectrum", "at_nodes"]
 
@@ -301,6 +301,8 @@ class Spectrum(eqx.Module):
         count = edges.size - 1
         if flux.shape != (count,) or covariance.shape != (count, count):
             raise ValueError(f"{count} channels need flux ({count},) and ({count},) sq")
+        if np.any(same_wavelength(edges[:-1], edges[1:])):
+            raise ValueError("a channel is so narrow that its two edges are one")
         rows = np.linalg.inv(np.linalg.cholesky(covariance))
         constant = np.sum(np.log(np.diag(rows))) - count / 2 * math.log(2 * math.pi)
         names = tuple(f"{name}.flux[{i}]" for i in range(count))

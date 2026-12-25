@@ -1493,12 +1493,18 @@ class Reduction(eqx.Module):
 
         Returns:
             An operator of the fine kind. A node that gets nothing gives zero, and one
-            whose factor is not a number gives none.
+            whose factor is not a number gives none. A node where light of both signs
+            cancels, as that of a narrow filter around the place where its polynomial
+            changes sign, gives NaN: put the nodes where the filter is
+            (:meth:`~optixstuff.light.BandRule.following`).
         """
         blocks = self.blocks * factor(self.fine_nm)[:, None, :]
         whole = blocks.sum(axis=-1, keepdims=True)
-        dark = jnp.abs(whole) <= _DARK * jnp.max(jnp.abs(whole))
-        blocks = jnp.where(dark, 0.0, blocks / jnp.where(dark, 1.0, whole))
+        size = jnp.abs(blocks).sum(axis=-1, keepdims=True)
+        dark = size <= _DARK * jnp.max(size)
+        lost = ~dark & (jnp.abs(whole) <= _DARK * size)
+        whole = jnp.where(lost, jnp.nan, jnp.where(dark, 1.0, whole))
+        blocks = jnp.where(dark, 0.0, blocks / whole)
         return eqx.tree_at(lambda rule: rule.blocks, self, blocks)
 
     @property

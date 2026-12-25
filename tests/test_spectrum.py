@@ -172,6 +172,12 @@ def test_a_published_spectrum_says_what_it_does_not_know():
     assert np.isnan(one.windows_s).all()
 
 
+def test_a_channel_without_a_width_is_refused():
+    """Fails if a channel whose edges count as one wavelength gets no light."""
+    with pytest.raises(ValueError, match="two edges are one"):
+        Spectrum.from_channels("x", [600, 600.0001, 601], [1.0, 1.0], np.eye(2))
+
+
 def test_parts_that_do_not_belong_together_are_refused():
     """Fails if a response, a level or a star of another size is stored."""
     grid = PixelGrid.regular((3, 4), 1.0, "arcsec")
