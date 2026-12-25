@@ -602,6 +602,14 @@ def test_the_open_share_is_that_of_the_entrance_pupil():
     assert Delivered(TOY, jnp.zeros(1), None).open_share is None
     assert TOY.open_share == 1.0
 
+    class Stated(Delivered):
+        diameter_m: float = eqx.field(static=True, default=6.0)
+        open_share: float = eqx.field(static=True, default=0.8)
+
+    # A table knows its open share without a drawn pupil.
+    stated = Stated(TOY, jnp.zeros(1), None).open_area_m2()
+    np.testing.assert_allclose(stated, 0.8 * np.pi * 9)
+
 
 def test_a_reverse_slope_that_is_not_the_transpose_fails():
     """Fails if a slope that a fit follows may be one percent off the true one."""

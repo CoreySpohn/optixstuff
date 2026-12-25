@@ -97,6 +97,10 @@ class ToyCoronagraph(AbstractOptics):
         """The pupil is a whole disk."""
         return 1.0
 
+    def open_area_m2(self) -> None:
+        """Return None: a toy stands in for any mirror of its width, gaps and all."""
+        return None
+
     @property
     def reach_arcsec(self) -> float:
         """Largest distance along an axis at which the sum over the stop converges.
