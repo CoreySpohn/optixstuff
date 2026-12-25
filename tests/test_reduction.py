@@ -220,6 +220,9 @@ def test_fine_kind_integrates_a_product_of_two_tables():
         errors[degree] = band_sums(rule, node_values, cubic(band))[0] / truth - 1
     assert abs(errors[2]) < 1e-13
     assert abs(errors[0]) > 1e-7
+    # A scene without planets has a trailing axis of length zero.
+    none = jnp.zeros((*reduction.fine_nm.shape, 0))
+    assert reduction.apply(none).shape == (*rule.nodes_nm.shape, 0)
 
 
 def test_build_refuses_a_plain_host_grid_that_knots_refuse():
