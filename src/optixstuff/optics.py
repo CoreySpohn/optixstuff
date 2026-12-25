@@ -438,7 +438,7 @@ class AbstractOptics(eqx.Module):
             images = dataclasses.replace(images, axes=("node",))
 
         Args:
-            light: Light on each point, shape (Q, *lattice.grid.shape), with the
+            light: Light on each point, shape ``(Q, *lattice.grid.shape)``, with the
                 weights of the wavelength rule in it.
             nodes_nm: Wavelengths in nm, shape (Q,).
             grid: Points on which to sample the image, in arcsec.
@@ -533,7 +533,7 @@ class AbstractOptics(eqx.Module):
         share their work overrides this.
 
         Args:
-            light: Maps of light, shape (L, Q, *lattice.grid.shape), each as for
+            light: Maps of light, shape ``(L, Q, *lattice.grid.shape)``, each as for
                 :meth:`apply`.
             even: Light per steradian, shape (E, Q), each as for :meth:`uniform`.
             nodes_nm: Wavelengths in nm, shape (Q,).

@@ -241,7 +241,7 @@ def mark_spots(
         grid: Upright samples of the detector.
 
     Returns:
-        Words of shape (..., *grid.shape).
+        Words of shape ``(..., *grid.shape)``.
     """
     words = jnp.asarray(words)
     lead, (ny, nx) = words.shape[:-1], grid.shape

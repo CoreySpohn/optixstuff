@@ -86,7 +86,7 @@ class ApertureTable(eqx.Module):
         offsets_arcsec: Lattice of places on the detector's axes, in arcsec. Its frame
             defines the lambda/D of the aperture. The outermost points only serve the
             interpolation: :meth:`at` reads from the second one inward.
-        throughput: The sums, shape (2, *P[, Q]) for a lattice of shape P. Without
+        throughput: The sums, shape ``(2, *P[, Q])`` for a lattice of shape P. Without
             the last axis they are the same at every node.
         status: Status words of each place, shape P.
         aperture: The weights: a circle on the pixels or an ideal one.
