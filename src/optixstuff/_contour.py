@@ -120,11 +120,14 @@ def straightened(loop, within):
     out = []
     for i, k in enumerate(at):
         (p, u), (q, v) = (middles[i - 1], ways[i - 1]), (middles[i], ways[i])
+        # A point of the loop lies up to half a sample beside the edges, and those that
+        # are kept lie outside. So a corner is on the lines: where they meet, or between
+        # the nearest points of two that run on nearly straight and can meet far away.
+        meet = sum(m + w * (w @ (loop[k] - m)) for m, w in ((p, u), (q, v))) / 2
         turn = u[0] * v[1] - u[1] * v[0]
-        meet = loop[k]
         if turn != 0:
             gap = q - p
-            meet = p + u * (gap[0] * v[1] - gap[1] * v[0]) / turn
-        # Two lines that run on nearly straight can meet far away.
-        out.append(meet if np.hypot(*(meet - loop[k])) <= 2 * within else loop[k])
+            cross = p + u * (gap[0] * v[1] - gap[1] * v[0]) / turn
+            meet = cross if np.hypot(*(cross - loop[k])) <= 2 * within else meet
+        out.append(meet)
     return np.array(out)

@@ -435,3 +435,21 @@ def test_the_edge_of_a_raster_moves_by_its_offset(gray, straight):
     assert away.sum() < (45 if gray == 1 else 2.5)
     if gray == 1:
         assert gain(0.0) / want - 1 > 0.04
+
+
+def test_straight_edges_lie_along_their_staircase():
+    """Fails if a corner is left on an outer point of the staircase, and not on a line.
+
+    Hexagons of 200 samples, turned by six angles. Their rasters of zeros and ones open
+    as much as they do, so straight edges have to as well. With a corner on a point of
+    the raster the edges lie 0.06 samples too far out on average, and 0.02 without.
+    """
+    n, out = 430, []
+    grid = PixelGrid.regular((n, n), 1.0, "meter")
+    for turn in 0.1 + 0.15 * np.arange(6):
+        angles = turn + np.arange(6) * np.pi / 3
+        points = 200.0 * np.stack((np.cos(angles), np.sin(angles)), axis=1)
+        raster = _raster(points, n)
+        edge = Outline.from_sampled(raster, grid, frame="stop", straight_px=1.0)
+        out.append((_area(edge.vertices.values) - raster.sum()) / (6 * 200))
+    assert abs(np.mean(out)) < 0.04
