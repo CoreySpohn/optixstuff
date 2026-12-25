@@ -105,6 +105,23 @@ def test_every_term_and_sign():
     np.testing.assert_allclose(here.unknown(), light.sum((1, 3)).T, rtol=1e-11)
 
 
+def test_a_star_that_is_known_does_not_vary():
+    """Fails if exact optics that hold still have no covariance."""
+    light = view(np.random.default_rng(0), 4, 3, [500.0, 550.0], PUPILS[0])
+    known = Starlight(
+        light.known,
+        light.modes[:0],
+        Ripples.none(SAMPLES, 3),
+        *jnp.zeros((2, 0, 1, 1)),
+        light.wavelength_nm,
+        light.read,
+        jnp.zeros(0),
+    )
+    memories_s, settle_s, parts = known.covariance(known)
+    assert memories_s.shape == settle_s.shape == (0, 2)
+    assert parts.shape == (0, 4, 4)
+
+
 def test_an_error_that_is_not_there_has_a_slope():
     """Fails if a power of zero makes the derivatives of all others unknown."""
     rng = np.random.default_rng(0)
