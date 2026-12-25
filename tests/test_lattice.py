@@ -18,8 +18,10 @@ from optixstuff.light import SOURCE_LEFT_OUT, SOURCE_UNKNOWN, Lattice
 
 LOD = 0.016
 """One lambda/D in arcsec, about that of a 6.5 m telescope at 500 nm."""
-LIGHT = Lattice(PixelGrid((41, 47), 21.3, 18.0, ((0.006, 0), (0, 0.006)), "arcsec"), 62)
-"""Points 0.372 of the shortest wave apart, off the middle and not square."""
+LIGHT = Lattice(
+    PixelGrid((41, 47), 21.3, 18.0, ((0.006, 0), (0, 0.0045)), "arcsec"), 62
+)
+"""Points 0.372 of the shortest wave apart along x and 0.279 along y, off the middle."""
 CLOCK = 0.3
 _CANCELS = 20_000
 """How far the rounding of light on the points grows: the sum of the sizes of the
@@ -112,7 +114,8 @@ def test_a_gaussian_is_read_with_its_slope():
     Its waves beyond the cutoff hold 1e-9 of it, so the error of the lattice bounds
     that of the read, and 2 pi times the cutoff times it that of the slope, to a factor
     of three for the slope of the kernel itself (spike: 1.1). Fails if x and y change
-    places, or if the derivative in the place is not that of the value.
+    places, if the derivative in the place is not that of the value, or if a table over
+    a disk uses a point beside it.
     """
     middle, width = np.array([0.011, -0.007]), np.array([1.6, 1.0]) * LOD
 
@@ -133,6 +136,10 @@ def test_a_gaussian_is_read_with_its_slope():
         rtol=0,
         atol=3 * 2 * np.pi * LIGHT.cutoff * LIGHT.error,
     )
+    known, inside = LIGHT.disk(0.045), np.hypot(*at.T) <= 0.045
+    table = LIGHT.filtered(jnp.where(known, values, jnp.nan), known)
+    some, _ = LIGHT.at(table, at[inside])
+    np.testing.assert_allclose(some, truth[inside], rtol=0, atol=2 * LIGHT.error)
 
 
 @vv.case("image-registration", "code-verification")
@@ -265,7 +272,7 @@ def test_a_place_outside_the_room_is_marked(points):
     lattice = replace(LIGHT, points=points)
     # The narrower side, 41 points, sets the square, and 7 on each side are margin.
     room = 20 if points is None else 13
-    np.testing.assert_allclose(lattice.room_arcsec, room * 0.006)
+    np.testing.assert_allclose(lattice.room_arcsec, room * 0.0045)
     corner = _places(lattice)[3]
     inside = [corner * (1 - 1e-12), corner * (1 + 1e-12), [0.0, 0.0]]
     outside = [corner * [1.01, 1], corner * [1, 1.01], [np.nan, 0], [0, -np.inf]]
