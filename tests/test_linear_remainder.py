@@ -289,7 +289,7 @@ def test_propagated_residual_is_bounded(pure_phase, precision):
         _assert_ulps(
             bound,
             jnp.asarray(path_gain / 2 * max_z**2 * worst_exp, dtype=precision),
-            16,
+            16 if pure_phase else 16 + 4 * max_z,  # exp(z) makes an error of z larger
         )
         assert np.all(actual <= np.asarray(pointwise + ulps(16, bound)))
         assert jnp.all(pointwise <= bound + ulps(16, bound))
