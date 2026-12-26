@@ -366,6 +366,12 @@ def test_an_offset_beyond_the_radius_of_an_arc(precision):
     np.testing.assert_allclose(
         split.shares(grid, None, d), rounded.shares(grid, None, d), atol=tol
     )
+    # Two arcs of radius 5 about (-3, 0) and (3, 0) close at radius 3 on one point.
+    low, high = (0.0, -4.0), (0.0, 4.0)
+    lens = _outline([Arc(low, high, (-3.0, 0.0)), Arc(high, low, (3.0, 0.0))])
+    shut = jnp.asarray(-2.0, precision)
+    for slope in (jax.grad, jax.jacfwd):
+        assert slope(lambda d: lens.shares(grid, None, d).sum())(shut) == 0
     a, b = (1.0, 0.0), (-1.0, 0.0)
     cap = _outline([Arc(a, b, (0.0, 0.0)), Segment(b, a)], names=("rim", "base"))
 

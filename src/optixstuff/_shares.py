@@ -97,7 +97,7 @@ class _Conic(NamedTuple):
     @classmethod
     def of(cls, start, end, lean, half):
         middle = (start + end) / 2 + lean * 2 * jnp.sin(half / 2) ** 2
-        return cls(middle, (end - start) / (2 * jnp.sin(half)), lean, half)
+        return cls(middle, _over(end - start, 2 * jnp.sin(half)), lean, half)
 
     def at(self, s):
         """The points at ``s = tan(t / 2)``, x and y in front."""
