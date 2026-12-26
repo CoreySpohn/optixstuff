@@ -880,6 +880,10 @@ def test_the_rule_of_an_instrument_is_no_passband():
         ideal.moments(lambda nm: nm, Knots([510.0, 560.0]), 1)
     with pytest.raises(ValueError, match="leaves the table"):
         ideal.moments(lambda nm: nm, Knots([510.0, 560.0]))
+    # Flat light fills the band even when every smooth cell is a whole piece.
+    pieces = BandRule.from_band(BAND, breaks_nm=np.linspace(500, 560, 17), order=4)
+    reach = Passband(pieces).held_lod(jnp.ones_like, Knots([500.0, 560.0]))
+    assert reach == pieces.held_lod()
     # And there is no reach of light that nobody knows.
     with pytest.raises(ValueError, match="leaves the table"):
         ideal.held_lod(lambda nm: nm, Knots([510.0, 560.0]))

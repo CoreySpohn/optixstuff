@@ -819,13 +819,16 @@ class Passband(eqx.Module):
             The separation, at most that of the rule.
         """
         rule = self.rule
-        # The ring turns with the wavelength, however simple the light itself is.
-        operator = self._reduce(self._in_cells(breaks_nm), max(_SMOOTH, degree or 0))
+        # The ring must be sampled more finely than the rule it tests, even when
+        # a piece integrates the spectrum exactly.
+        orders = [n for *_, n in rule.pieces or ()]
+        degree = max(_SMOOTH, degree or 0, max(orders, default=0) + 1)
+        operator = self._reduce(self._in_cells(breaks_nm), degree)
         nm = operator.fine_nm
         light = np.asarray(spectrum(nm))
         if self.curve is not None:
             light = light * np.asarray(self.curve(nm))
-        ends = np.cumsum([n for *_, n in rule.pieces])[:-1]
+        ends = np.cumsum(orders)[:-1]
         weights, nodes = np.split(self.weights_nm, ends), np.split(self.nodes_nm, ends)
         reach = rule.held_lod()
         ring = 2j * np.pi * rule.band.center_nm * np.linspace(0, reach, 65)[1:, None]
