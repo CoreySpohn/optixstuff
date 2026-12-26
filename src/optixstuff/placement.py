@@ -466,8 +466,18 @@ class Outline(eqx.Module):
         _, after = self._neighbors()
         kinds = np.asarray(self.kinds)[arcs]
         c = xp.asarray(self.centers.values[arcs], dtype=vertices.dtype)
-        side = 1.0 if radii is None else xp.where(radii[arcs] < 0, -1.0, 1.0)[:, None]
-        a, b = ((vertices[at] - c) * side for at in (arcs, after[arcs]))
+        arms = [vertices[at] - c for at in (arcs, after[arcs])]
+        if radii is not None:
+            # An arc that is closed to a point keeps the angles that were drawn, since
+            # those of a point have no slope.
+            closed = (radii[arcs] == 0)[:, None]
+            side = xp.where(radii[arcs] < 0, -1.0, 1.0)[:, None]
+            drawn = [self.vertices.values[at] for at in (arcs, after[arcs])]
+            arms = [
+                xp.where(closed, point - c, arm * side)
+                for point, arm in zip(drawn, arms, strict=True)
+            ]
+        a, b = arms
         first, last = (xp.arctan2(arm[:, 1], arm[:, 0]) for arm in (a, b))
         turn = (kinds * (last - first)) % (2 * math.pi)
         if radii is not None:

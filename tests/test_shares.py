@@ -326,6 +326,8 @@ def test_an_offset_keeps_the_corners(precision):
 def test_an_offset_beyond_the_radius_of_an_arc(precision):
     """Fails if an arc that turned around is drawn on the other side of its center.
 
+    Or if one that is closed to a point has no slope.
+
     A square of half width h with corners rounded by r opens ``4 h**2 - (4 - pi) r**2``.
     An offset d adds to h and to r, also where the sum of r and d is negative. A round
     hole that is closed by more than its radius does not open again.
@@ -344,10 +346,12 @@ def test_an_offset_beyond_the_radius_of_an_arc(precision):
         _outline(square, _circle((0.2, 0.1), 0.5, ccw=False)),
     )
     tol = float(ulps(600, jnp.asarray(200.0, precision)))
-    for offset in (0.4, -0.6, -1.7):
-        want = 4 * (h + offset) ** 2 - (4 - np.pi) * (r + offset) ** 2
-        got = rounded.shares(grid, None, jnp.asarray(offset, precision)).sum()
-        np.testing.assert_allclose(got, want, atol=tol)
+    opened = jax.value_and_grad(lambda d: rounded.shares(grid, None, d).sum())
+    for offset in (0.4, -0.6, -1.0, -1.7):  # at -1 the corners are just sharp
+        area = 4 * (h + offset) ** 2 - (4 - np.pi) * (r + offset) ** 2
+        rate = 8 * (h + offset) - 2 * (4 - np.pi) * (r + offset)
+        got = opened(jnp.asarray(offset, precision))
+        np.testing.assert_allclose(got, (area, rate), atol=tol)
     closed, slope = jax.value_and_grad(
         lambda d: (
             pierced.shares(grid, None, d).sum() - rounded.shares(grid, None, d).sum()
