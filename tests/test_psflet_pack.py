@@ -192,8 +192,14 @@ def test_loader_rejects_unsupported_format(tmp_path, pack_data, version, message
 
 
 def test_loader_requires_template_origin(tmp_path, pack_data):
-    """Earlier format-2 archives must be regenerated with a declaration."""
+    """Earlier format-2 archives must be regenerated with a declaration.
+
+    Fails too if a file without its spots ends in a bare KeyError.
+    """
     path = tmp_path / "pack.npz"
+    np.savez(path, **{k: v for k, v in pack_data.items() if k != "templates"})
+    with pytest.raises(ValueError, match=r"lacks \['templates'\]"):
+        load_psflet_pack(path)
     del pack_data["template_origin"]
     np.savez(path, **pack_data)
     with pytest.raises(ValueError, match=r"declares no template origin.*regenerate"):

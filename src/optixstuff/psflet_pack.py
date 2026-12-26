@@ -194,6 +194,9 @@ def load_psflet_pack(path):
             raise ValueError(
                 "PSFlet pack declares no template origin. Please regenerate the pack"
             )
+        needed = {"templates", "offsets", "wavelengths_nm", "field_xy"}
+        if lost := sorted(needed - set(data.files)):
+            raise ValueError(f"PSFlet pack lacks {lost}. Please regenerate the pack")
         return PsfletPack(
             templates=data["templates"],
             offsets=data["offsets"],
