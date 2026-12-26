@@ -17,6 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import arcsec2mas
 from hwoutils.leaves import HostTable, as_float_leaf
+from hwoutils.numerics import safe_sqrt
 from hwoutils.precision import float_dtype
 from hwoutils.provenance import stamp_tree
 from jax.typing import ArrayLike
@@ -780,12 +781,18 @@ def _c(xp, value, dtype):
     return xp.asarray(value, dtype=dtype)
 
 
+def _half_chord(xp, radius, distance):
+    """Half the chord at a given distance from the center, flat at closure."""
+    square = radius * radius - distance * distance
+    return np.sqrt(square) if xp is np else safe_sqrt(square)
+
+
 def _line_circle(xp, line, circle, dtype):
     n, k = _c(xp, line[1], dtype), line[2]
     center, radius = _c(xp, circle[1], dtype), circle[2]
     s = n @ center - k
     foot = center - s * n
-    half = xp.sqrt(radius * radius - s * s)
+    half = _half_chord(xp, radius, s)
     t = xp.stack([-n[1], n[0]])
     return foot + half * t, foot - half * t
 
@@ -797,7 +804,7 @@ def _circle_circle(xp, first, second, dtype):
     dist = xp.sqrt(sep @ sep)
     e = sep / dist
     a = (r1 * r1 - r2 * r2 + dist * dist) / (2 * dist)
-    h = xp.sqrt(r1 * r1 - a * a)
+    h = _half_chord(xp, r1, a)
     base = c1 + a * e
     t = xp.stack([-e[1], e[0]])
     return base + h * t, base - h * t

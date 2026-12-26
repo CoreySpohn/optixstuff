@@ -326,7 +326,8 @@ def test_an_offset_keeps_the_corners(precision):
 def test_an_offset_beyond_the_radius_of_an_arc(precision):
     """Fails if an arc that turned around is drawn on the other side of its center.
 
-    Or if one that is closed to a point has no slope.
+    Or if closing an arc on its chord gives a singular slope. The area of
+    a semicircle is pi r^2 / 2, so its slope vanishes at zero radius.
 
     A square of half width h with corners rounded by r opens ``4 h**2 - (4 - pi) r**2``.
     An offset d adds to h and to r, also where the sum of r and d is negative. A round
@@ -365,6 +366,15 @@ def test_an_offset_beyond_the_radius_of_an_arc(precision):
     np.testing.assert_allclose(
         split.shares(grid, None, d), rounded.shares(grid, None, d), atol=tol
     )
+    a, b = (1.0, 0.0), (-1.0, 0.0)
+    cap = _outline([Arc(a, b, (0.0, 0.0)), Segment(b, a)], names=("rim", "base"))
+
+    def area(d):
+        return cap.shares(grid, edge_offset={"rim": d}).sum()
+
+    offsets = jnp.asarray([-0.75, -1.0], precision)
+    slopes = jax.jit(jax.vmap(jax.grad(area)))(offsets)
+    np.testing.assert_allclose(slopes, np.pi * (1 + offsets), atol=ulps(32, 1.0))
 
 
 @vv.case("outline-shares", "code-verification", basis="exact-algebra")
