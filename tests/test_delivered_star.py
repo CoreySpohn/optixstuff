@@ -146,13 +146,14 @@ def test_other_light_is_that_of_the_table(star):
 def test_no_question_to_an_optic_gets_the_answer_of_the_base_class():
     """Fails if an optic learns to say more, and this one does not ask ``rest`` for it.
 
-    These may stay as the base class has them: they refuse, or build on the others.
+    These may stay as the base class has them: they refuse, or build on the others, or
+    name fields of its own, and it has none that only say how light is computed.
     """
-    refuse = {"without_mask"}
+    refuse, own_fields = {"without_mask"}, {"options"}
     build = {"accept_lattice", "drawing", "mark_source", "varies_with_wavelength"}
     asked = {name for name in vars(AbstractOptics) if not name.startswith("_")}
     own = set(vars(DeliveredStar)) | set(DeliveredStar.__annotations__)
-    assert asked - own == refuse | build
+    assert asked - own == refuse | build | own_fields
 
 
 def test_an_error_without_a_name_is_refused_with_what_would_hold_it(star):

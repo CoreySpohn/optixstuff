@@ -23,6 +23,7 @@ Every optic keeps to these conventions:
 from abc import abstractmethod
 from collections.abc import Callable
 from functools import partial
+from typing import ClassVar
 
 import equinox as eqx
 import jax
@@ -114,8 +115,12 @@ class AbstractOptics(eqx.Module):
             fixed number, or None for an optic that does not say. Its masks, grids and
             tables are in units of it.
         support: How far the light of a source that cannot be placed reaches.
+        options: Names of the static fields that say how the light is computed, such as
+            the number of wavelengths side by side, and not what the optic is. A setting
+            of an observatory still holds after such a field is changed.
     """
 
+    options: ClassVar[tuple[str, ...]] = ()
     diameter_m: eqx.AbstractVar[float | None]
     support: eqx.AbstractVar[Support]
 
