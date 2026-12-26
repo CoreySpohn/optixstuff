@@ -818,11 +818,9 @@ class Passband(eqx.Module):
         Returns:
             The separation, at most that of the rule.
         """
-        rule, band = self.rule, self.rule.band
+        rule = self.rule
         # The ring turns with the wavelength, however simple the light itself is.
-        cells = np.linspace(band.low_nm, band.high_nm, _SMOOTH_CELLS + 1)
-        nm = breaks_nm.nm if isinstance(breaks_nm, Knots) else np.ravel(breaks_nm)
-        operator = self._reduce(np.append(nm, cells), max(_SMOOTH, degree or 0))
+        operator = self._reduce(self._in_cells(breaks_nm), max(_SMOOTH, degree or 0))
         nm = operator.fine_nm
         light = np.asarray(spectrum(nm))
         if self.curve is not None:
@@ -849,19 +847,22 @@ class Passband(eqx.Module):
         beyond = np.flatnonzero(~(np.abs(missed) <= _RING_ERROR * abs(whole)))
         return reach if not beyond.size else float(reach * beyond[0] / 64)
 
+    def _in_cells(self, breaks_nm):
+        """Return the breaks with those of cells that make smooth light simple."""
+        band = self.rule.band
+        cells = np.linspace(band.low_nm, band.high_nm, _SMOOTH_CELLS + 1)
+        if not isinstance(breaks_nm, Knots):
+            return np.append(np.ravel(breaks_nm), cells)
+        # Still a table with ends, and a band beyond them is refused.
+        nm = breaks_nm.nm
+        cells = cells[(cells > nm[0]) & (cells < nm[-1])]
+        return Knots(_merge_breaks(nm, cells))
+
     def _reduce(self, breaks_nm, degree) -> Reduction:
         """Return the operator of a spectrum, without breaks beyond the band."""
         quadrature, band = self.quadrature(), self.rule.band
         if degree is None:
-            cells = np.linspace(band.low_nm, band.high_nm, _SMOOTH_CELLS + 1)
-            if isinstance(breaks_nm, Knots):
-                # Still a table with ends, and a band beyond them is refused.
-                nm = breaks_nm.nm
-                cells = cells[(cells > nm[0]) & (cells < nm[-1])]
-                breaks_nm = Knots(_merge_breaks(nm, cells))
-            else:
-                breaks_nm = np.append(np.ravel(breaks_nm), cells)
-            degree = _SMOOTH
+            breaks_nm, degree = self._in_cells(breaks_nm), _SMOOTH
         if isinstance(breaks_nm, Knots):
             return Reduction.build(quadrature, breaks_nm, degree=degree)
         knots = np.unique([band.low_nm, band.high_nm, *np.ravel(breaks_nm)])

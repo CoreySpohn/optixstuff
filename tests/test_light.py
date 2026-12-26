@@ -880,6 +880,9 @@ def test_the_rule_of_an_instrument_is_no_passband():
         ideal.moments(lambda nm: nm, Knots([510.0, 560.0]), 1)
     with pytest.raises(ValueError, match="leaves the table"):
         ideal.moments(lambda nm: nm, Knots([510.0, 560.0]))
+    # And there is no reach of light that nobody knows.
+    with pytest.raises(ValueError, match="leaves the table"):
+        ideal.held_lod(lambda nm: nm, Knots([510.0, 560.0]))
     _same(ideal.moments(lambda nm: nm, Knots([490.0, 560.0])), rule.nodes_nm, 64)
     # Steps of 0.1 nm miss the edge of the band by rounding, and are still a table.
     fine = Knots(np.arange(450.0, 600.0, 0.1))
