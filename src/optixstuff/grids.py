@@ -652,7 +652,10 @@ class PixelGrid:
         """Positive scalar spacing; raise for rotated or anisotropic bases."""
         (a, b), (c, d) = self.basis
         if b != 0 or c != 0 or a != d or a <= 0:
-            raise ValueError("step requires a positive isotropic axis-aligned basis")
+            raise ValueError(
+                "this needs a grid of square cells along its axes, and here a step "
+                f"along each is ({a:g}, {b:g}) and ({c:g}, {d:g})"
+            )
         return a
 
     @property
