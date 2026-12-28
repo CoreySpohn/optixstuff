@@ -67,6 +67,7 @@ def test_a_model_counts_by_its_moments_and_not_by_its_values_at_the_nodes():
         table = at_nodes(RULE, (fine, model(fine)))
         np.testing.assert_allclose(table, values, rtol=1e-3)
     one = measurement("a", ("x",))
+    np.testing.assert_array_equal(one.centers_nm, [610.0, 630.0])
     expected = Spectrum((one,)).expected(line(611.0))
     np.testing.assert_allclose(expected, one._responses @ at_nodes(RULE, line(611.0)))
 
