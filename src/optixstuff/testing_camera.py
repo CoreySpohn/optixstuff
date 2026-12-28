@@ -17,7 +17,7 @@ from jaxtyping import ArrayLike
 
 from optixstuff.camera import AbstractCamera
 from optixstuff.grids import PixelGrid
-from optixstuff.light import BandRule, Image
+from optixstuff.light import BandRule, FocalField, Image
 from optixstuff.spectral import Band
 from optixstuff.testing_optics import (
     _check_slope,
@@ -45,12 +45,12 @@ def _values(camera, light, nm, grid):
     return _disperse(camera, light, nm, grid).data
 
 
-def _blob(cells, at, width) -> Image:
+def _blob(cells, at, width) -> FocalField:
     """Return a round Gaussian that holds one photon, as an optic would sample it."""
     x, y = cells.coordinates()
     away = ((x - at[0]) ** 2 + (y - at[1]) ** 2) / width**2
-    data = jnp.exp(-away / 2) / (two_pi * width**2)
-    return Image(data, 0, cells, (), "density", 0.683 / width)
+    amplitude = jnp.exp(-away / 4 + 0j) / (jnp.sqrt(two_pi) * width)
+    return FocalField(amplitude[None], [1.0], 0, cells, 0.683 / width)
 
 
 def check_camera(
@@ -146,30 +146,19 @@ def check_camera(
 
 
 def _check_sums(camera, light, grid, tries) -> None:
-    """It is linear, keeps the axes, and a map over wavelengths is the loop."""
+    """Independent intensities add with signed weights, also in a wavelength map."""
     nm = tries[1]
     one = _disperse(camera, light, nm, grid)
-    flipped = replace(light, data=light.data[::-1])
+    flipped = replace(light, data=1j * light.data[:, ::-1])
     other = _disperse(camera, flipped, nm, grid)
-    pair = Image(
-        jnp.stack([light.data - 2 * flipped.data, flipped.data]),
-        0,
-        light.grid,
-        ("component",),
-        "density",
-        light.cutoff,
+    pair = replace(
+        light,
+        data=jnp.concatenate([light.data, flipped.data]),
+        weights=jnp.array([1.0, -2.0]),
     )
     both = _disperse(camera, pair, nm, grid)
-    _require(both.axes == ("component",), "disperse must keep the axes of the light")
-    expected = Image(
-        jnp.stack([one.data - 2 * other.data, other.data]),
-        0,
-        grid,
-        ("component",),
-        "density",
-        one.cutoff,
-    )
-    _require_same(both, expected, _RTOL, "disperse is not linear")
+    expected = replace(one, data=one.data - 2 * other.data)
+    _require_same(both, expected, _RTOL, "disperse is not linear in the weights")
     _require_same(
         camera.disperse(light, nm, grid), one, _RTOL, "disperse changes when compiled"
     )
@@ -224,7 +213,8 @@ def _check_marks(camera, light, grid, source, nm) -> None:
     x, y = cells.coordinates()
     apart = jnp.hypot(x - source[0], y - source[1])
     at = np.unravel_index(int(jnp.argmin(apart)), cells.shape)
-    lone = replace(light, data=jnp.zeros(cells.shape).at[at].set(1.0))
+    sample = (0, *at)
+    lone = replace(light, data=jnp.zeros_like(light.data).at[sample].set(1.0))
     reached = np.abs(np.asarray(_disperse(camera, lone, nm, grid).data))
     for word in (PIXEL_UNKNOWN, SOURCE_LEFT_OUT):
         marked = replace(light, status=light.status.at[at].set(word))
@@ -237,9 +227,9 @@ def _check_marks(camera, light, grid, source, nm) -> None:
         _require(np.any(clear), "one marked sample marks the whole detector")
         message = "light of a marked sample falls where there is no mark"
         _require(np.max(reached[clear]) <= 1e-4 * np.max(reached), message)
-    bad = Image(light.data.at[at].set(jnp.nan), 0, cells, (), "density", light.cutoff)
+    bad = replace(light, data=light.data.at[sample].set(jnp.nan))
     image = _disperse(camera, bad, nm, grid)
-    dark = replace(light, data=light.data.at[at].set(0.0))
+    dark = replace(light, data=light.data.at[sample].set(0.0))
     _require_close(
         image.data,
         _disperse(camera, dark, nm, grid).data,
@@ -253,11 +243,11 @@ def _check_slopes(camera, light, grid, nm) -> None:
     """The slopes in the light and the wavelength, forward and reverse."""
 
     def disperse(at):
-        lit = replace(light, data=at["light"])
+        lit = replace(light, data=at["light"] + 0j)
         return _disperse(camera, lit, at["wavelength"], grid).data
 
-    start = {"light": light.data, "wavelength": jnp.asarray(nm, light.data.dtype)}
-    along = {"light": light.data, "wavelength": start["wavelength"] / 100}
+    start = {"light": light.data.real, "wavelength": jnp.asarray(nm)}
+    along = {"light": light.data.real, "wavelength": start["wavelength"] / 100}
     _check_slope(disperse, start, along, _SLOPE_RTOL, _RTOL, "disperse")
 
 
@@ -266,8 +256,6 @@ def _check_refusals(camera, light, grid, nm, refused_nm) -> None:
     other = replace(light.grid, center_x=light.grid.center_x + 1)
     wrong = {
         "light on another grid": (replace(light, grid=other), nm),
-        "a total": (replace(light, measure="total", cutoff=None), nm),
-        "light without a cutoff": (replace(light, cutoff=None), nm),
         "light finer than its samples": (
             replace(light, cutoff=1.01 / light.grid.step),
             nm,

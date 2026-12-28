@@ -17,9 +17,9 @@ from hwoutils.conversions import arcsec_to_lambda_d
 from hwoutils.leaves import as_float64, is_concrete, require_range
 from jaxtyping import Array
 
-from optixstuff.camera import AbstractCamera, mark_spots, require_on_detector
+from optixstuff.camera import IndependentSpots, mark_spots, require_on_detector
 from optixstuff.grids import PixelGrid
-from optixstuff.light import PIXEL_UNKNOWN, Image, Lattice, Wavefront
+from optixstuff.light import PIXEL_UNKNOWN, FocalField, Image, Lattice, Wavefront
 from optixstuff.optics import AbstractOptics, Support
 from optixstuff.spectral import Band
 
@@ -258,6 +258,33 @@ class ToyCoronagraph(AbstractOptics):
         points = radius * np.stack([across.ravel(), up.ravel()], axis=-1)
         return radius, points, weights.ravel()
 
+    def focal_field(
+        self, offset_arcsec, diameter_arcsec, nm, grid, wavefront=None, pose=None
+    ) -> FocalField:
+        """Return each point of the star for each draw of the wavefront."""
+        nm, wavefront = self._accept(nm, grid, wavefront)
+        shift, status = self._place(grid, pose)
+        offset = as_float64(offset_arcsec)
+        radius, points, chances = self._disk(diameter_arcsec)
+        placed = jnp.all(jnp.abs(offset) + radius <= self.reach_arcsec)
+        offset = jnp.where(placed, offset, 0.0)
+        mean, draws, odds = self._drift(wavefront)
+
+        def one(point, draw):
+            focal, scale = self._focal(offset + point, mean + draw, nm, grid, shift)
+            return jnp.sqrt(scale) * focal
+
+        each = jax.vmap(jax.vmap(one, (None, 0)), (0, None))(points, draws)
+        data = jnp.where(placed, each, 0.0).reshape(-1, *grid.shape)
+        words = self.mark_source(placed, offset_arcsec, diameter_arcsec, grid, pose)
+        return FocalField(
+            data,
+            np.outer(chances, odds).ravel(),
+            status | words,
+            grid,
+            1 / self.lod_arcsec(self.band.low_nm),
+        )
+
     def fields(
         self, offset_arcsec, diameter_arcsec, nodes_nm, grid, wavefront=None, pose=None
     ) -> Array:
@@ -383,7 +410,7 @@ def _normal_rule(order: int, count: int) -> tuple[np.ndarray, np.ndarray]:
     return points, np.array(list(itertools.product(weight, repeat=count))).prod(axis=1)
 
 
-class ToySpectrograph(AbstractCamera):
+class ToySpectrograph(IndependentSpots):
     """An upright array of lenslets that each read the light at one point.
 
     Light of wavelength ``nm`` in the lenslet at ``p`` falls on a round Gaussian spot at
@@ -427,7 +454,7 @@ class ToySpectrograph(AbstractCamera):
         x, y = jnp.broadcast_arrays(x + moves[:, None], y)
         require_on_detector(x, y, 5 * self._width(self.band.high_nm), grid)
 
-    def disperse(self, light, nm, grid) -> Image:
+    def _spots(self, light, nm, grid) -> Image:
         """Return the spots of one wavelength."""
         data, nm = self._accept(light, nm, grid, self.band, 0.5)
         data = data * light.grid.pixel_area

@@ -12,7 +12,7 @@ from hwoutils.status import BLUR_LEFT_OUT, PIXEL_UNKNOWN, SOURCE_LEFT_OUT
 
 from optixstuff.camera import mark_spots
 from optixstuff.grids import PixelGrid
-from optixstuff.light import BandRule
+from optixstuff.light import BandRule, FocalField, Image
 from optixstuff.spectral import Band
 from optixstuff.testing_camera import check_camera
 from optixstuff.toy_optics import ToySpectrograph
@@ -122,6 +122,19 @@ def test_a_wrong_camera_does_not_pass(kind, words):
     wrong = kind(*(getattr(TOY, name) for name in TOY.__dataclass_fields__))
     with pytest.raises(AssertionError, match=words):
         check(wrong)
+
+
+def test_brightness_cannot_stand_in_for_a_wave():
+    """A measured density leaves the phase undetermined even for one source."""
+    cells = TOY.cells()
+    density = jnp.ones(cells.shape)
+    image = Image(density, 0, cells, (), "density", 1.0)
+    with pytest.raises(TypeError, match="complex"):
+        TOY.disperse(image, BAND.center_nm, GRID)
+    with pytest.raises(TypeError, match="complex"):
+        FocalField(density[None], [1.0], 0, cells, 1.0)
+    with pytest.raises(ValueError, match="one weight"):
+        FocalField(density[None] + 0j, [1.0, 2.0], 0, cells, 1.0)
 
 
 def test_a_rule_with_gaps_is_refused_with_its_place():

@@ -38,6 +38,7 @@ from optixstuff.light import (
     SOURCE_LEFT_OUT,
     SOURCE_UNKNOWN,
     BandRule,
+    FocalField,
     Image,
     Lattice,
     Pose,
@@ -185,6 +186,24 @@ class AbstractOptics(eqx.Module):
             )
 
         return draw, 1
+
+    def focal_field(
+        self,
+        offset_arcsec: ArrayLike,
+        diameter_arcsec: ArrayLike | None,
+        nm: ArrayLike,
+        grid: PixelGrid,
+        wavefront: Wavefront | None = None,
+        pose: Pose | None = None,
+    ) -> FocalField:
+        """Return one source's waves on a spectrograph entrance at one wavelength.
+
+        Arguments follow ``columns``, with scalar ``nm``. The weighted sum of the
+        squares must give that column, including its marks. Give separate
+        copies for a spread. A field across several slits must retain their
+        relative phase. Leave this method out for an intensity table.
+        """
+        raise NotImplementedError(f"{type(self).__name__} has no focal field")
 
     def fields(
         self,

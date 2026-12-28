@@ -29,7 +29,7 @@ from hwoutils.leaves import (
     require_range,
 )
 from hwoutils.numerics import same
-from hwoutils.precision import require_float64
+from hwoutils.precision import complex_of, require_float64
 from hwoutils.short_read import ShortRead
 from hwoutils.status import (
     LEFT_OUT_BITS,
@@ -61,6 +61,7 @@ __all__ = [
     "SOURCE_LEFT_OUT",
     "SOURCE_UNKNOWN",
     "BandRule",
+    "FocalField",
     "Image",
     "Lattice",
     "Passband",
@@ -102,6 +103,63 @@ def _ending_in(shape, name, values) -> Array:
     if values.shape[-len(shape) :] != shape:
         raise ValueError(f"{name} of shape {values.shape} must end in {shape}")
     return values
+
+
+class FocalField(eqx.Module):
+    """Complex amplitudes at one wavelength just before a spectrograph.
+
+    Each row of the leading axis is one wave across the whole focal plane.
+    Relay it through all illuminated apertures together. Different rows
+    (points on a resolved star, polarizations or pointing draws) have no
+    mutual phase. Add their powers with the signed quadrature weights.
+
+    Attributes:
+        data: Complex amplitudes of shape (copies, y, x), in inverse arcsec
+            for unit light incident on the entrance pupil.
+        weights: One real weight per copy. A flux multiplies these weights.
+        status: Status words on (y, x), shared by the copies.
+        grid: Samples in arcsec from the optical axis.
+        cutoff: Upper frequency of the intensity in cycles per arcsec.
+    """
+
+    data: Array
+    weights: Array
+    status: Array
+    grid: PixelGrid = eqx.field(static=True)
+    cutoff: float = eqx.field(static=True)
+
+    def __init__(self, data, weights, status, grid, cutoff):
+        """Check the sampling and replace nonfinite amplitudes by marked zeros."""
+        data = jnp.asarray(data)
+        weights = as_float64(weights)
+        if not jnp.iscomplexobj(data):
+            raise TypeError("a focal field needs complex amplitudes")
+        if grid.unit != "arcsec" or not 0 < cutoff < math.inf:
+            raise ValueError(
+                "a focal field needs an arcsec grid and a finite positive cutoff"
+            )
+        if (
+            weights.ndim != 1
+            or not weights.size
+            or data.shape != (weights.size, *grid.shape)
+        ):
+            raise ValueError(
+                "expected (copies, y, x) on the grid and one weight per copy"
+            )
+        words = jnp.bitwise_or.reduce(nonfinite_status(data), axis=0)
+        self.status = jnp.broadcast_to(as_status(status), grid.shape) | words
+        self.data = jnp.where(jnp.isfinite(data), data, 0).astype(
+            complex_of(weights.dtype)
+        )
+        self.weights = weights
+        self.grid = grid
+        self.cutoff = float(cutoff)
+
+    def intensity(self) -> "Image":
+        """Return the density seen by a camera insensitive to entrance phase."""
+        power = self.data.real**2 + self.data.imag**2
+        density = jnp.einsum("c,cyx->yx", self.weights, power)
+        return Image(density, self.status, self.grid, (), "density", self.cutoff)
 
 
 class Image(eqx.Module):

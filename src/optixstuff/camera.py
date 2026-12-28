@@ -1,4 +1,4 @@
-"""The contract of a camera that disperses: one linear map from focal plane to detector.
+"""A spectrograph carries the focal field to a density on the detector.
 
 ``AbstractCamera`` is what stands between an optic and a detector when a spectrograph
 is in the way: lenslets, slicers or a prism without a slit. An imaging camera needs
@@ -6,17 +6,15 @@ none, because there the optics put their light on the detector themselves.
 
 Every camera keeps to these conventions:
 
-- Light arrives and leaves as a density per square arcsec with a cutoff, one wavelength
-  at a time. The detector integrates it over pixels, never the camera.
+- Each source supplies its complex field at one wavelength. The detector integrates
+  the outgoing density over pixels.
 - **An arcsec on the detector is a unit of length and no place on the sky.** The camera
   says how long it is there, and the pixel scale of the detector follows from that.
 - The transmission of mirrors, prisms and lenses belongs to the gain of the instrument.
   A camera loses light that misses its entrance or its detector, and what one entrance
   passes less than another, such as a lenslet of an uneven array.
-- **It sees intensity and not field.** Behind a lenslet a spot is an image of the pupil,
-  and its shape depends on the phase of the light in the lenslet. A spot of one shape is
-  right to a few percent of its light where a lenslet is bright, and wrong where it
-  straddles a dark ring.
+- Paths from the same point can interfere. Add them before squaring. Different
+  points, wavelengths and independent polarizations add in power.
 """
 
 from abc import abstractmethod
@@ -32,14 +30,14 @@ from hwoutils.numerics import same
 from jaxtyping import Array, ArrayLike
 
 from optixstuff.grids import PixelGrid
-from optixstuff.light import BandRule, Image
+from optixstuff.light import BandRule, FocalField, Image
 from optixstuff.spectral import Band, SpectralBreaks
 
-__all__ = ["AbstractCamera", "mark_spots", "require_on_detector"]
+__all__ = ["AbstractCamera", "IndependentSpots", "mark_spots", "require_on_detector"]
 
 
 class AbstractCamera(eqx.Module):
-    """One linear map at each wavelength from a focal plane to a detector.
+    """One optical train from the focal plane to the detector.
 
     An implementation writes ``cells``, ``largest_gap_nm``, ``check_detector`` and
     ``disperse``. ``optixstuff.testing_camera.check_camera`` compares them with this
@@ -85,31 +83,21 @@ class AbstractCamera(eqx.Module):
         """
 
     @abstractmethod
-    def disperse(self, light: Image, nm: ArrayLike, grid: PixelGrid) -> Image:
-        """Return where the light of one wavelength falls on the detector.
-
-        The caller loops over wavelengths and sums. A frame then never takes more memory
-        than the images of one node, forward or in reverse::
-
-            def add(total, node):
-                nm, weight = node
-                image = optics.columns(offset, None, nm[None], camera.cells())
-                spots = camera.disperse(image.weigh("node", weight[None]), nm, grid)
-                return total + spots, None
-
-        A value that is not finite counts as no light and is marked. Whatever stops a
-        read of a sample stops it for all samples that the light of this one reaches.
-        A mark that only reports goes with the light as well.
+    def disperse(self, field: FocalField, nm: ArrayLike, grid: PixelGrid) -> Image:
+        """Return the detector density due to one source at one wavelength.
 
         Args:
-            light: A density per square arcsec on ``cells()`` with a cutoff. Any axes to
-                the left of (y, x) are kept.
-            nm: The wavelength in nm. It may be traced.
-            grid: Samples on the detector in arcsec, such as ``detector.cells()``.
+            field: Complex copies on ``cells()``. Each copy illuminates the
+                whole entrance. Add the amplitudes from its different paths
+                before taking the square. Sum those squares with its weights.
+                Carry each status bit to every sample that the marked light
+                reaches.
+            nm: Wavelength in nm, a possibly traced scalar.
+            grid: Detector samples in arcsec.
 
         Returns:
-            A density per square arcsec on ``grid`` with a cutoff, and the axes of
-            ``light``.
+            A density per square arcsec on ``grid`` with a cutoff. The caller
+            sums over sources and wavelengths and the detector gathers pixels.
         """
 
     def rule(self, band: Band, *models: SpectralBreaks, order: int = 4) -> BandRule:
@@ -160,6 +148,34 @@ class AbstractCamera(eqx.Module):
                 "dispersion has to be finite and must not stop within the band"
             )
         return np.diff(stops) / allowed
+
+
+class IndependentSpots(AbstractCamera):
+    """Lenslets with a fixed spot shape, insensitive to phase within each lenslet.
+
+    In this approximation the first operation is a square at every entrance
+    sample. A sum over independent sources can therefore share one spread.
+    """
+
+    def disperse(self, field: FocalField, nm: ArrayLike, grid: PixelGrid) -> Image:
+        """Square independent waves and spread the collected light once."""
+        if not isinstance(field, FocalField):
+            raise TypeError("disperse needs a FocalField of complex amplitudes")
+        return self._spots(field.intensity(), nm, grid)
+
+    def sum_fields(self, draw, nm: ArrayLike, grid: PixelGrid):
+        """Spread a sum of independent waves, keeping the caller's bookkeeping.
+
+        ``draw(power)`` applies power to each FocalField and returns their
+        weighted sum and any auxiliary result. For diffuse sources it can
+        evaluate that same sum directly with the optic's lattice integrals.
+        """
+        light, extra = draw(FocalField.intensity)
+        return self._spots(light, nm, grid), extra
+
+    @abstractmethod
+    def _spots(self, light: Image, nm: ArrayLike, grid: PixelGrid) -> Image:
+        """Spread a density after the incoherent sum."""
 
     def _accept(self, light: Image, nm, grid: PixelGrid, band: Band, cycles: float):
         """Return the finite light and the wavelength, or refuse what does not fit.
