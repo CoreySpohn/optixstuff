@@ -104,11 +104,15 @@ class WavefrontError(AbstractWavefrontError):
     per meter of the pupil.
 
     **Path and amplitude.** An error of path fades with the wavelength. An error of
-    amplitude, such as a coating that is uneven, does not. Path alone puts the same
-    speckle on both sides of the star, and amplitude alone its negative. A law that
-    takes all of it as path uses one side to clean the other, so with rolls 180 degrees
-    apart it quotes up to six times too little if half of the light is amplitude. Equal
-    light from both is safe whatever the truth, within one percent.
+    amplitude, such as a coating that is uneven, does not. Behind a pupil and a mask
+    that are real, as a Lyot spot is, either of them alone puts the same light on both
+    sides of the star, and both together need not. A law that takes all of it as path
+    cleans one side of an image with the other. If half of the light is amplitude, that
+    quotes errors 5 to 18 times too small for a planet, where the errors change between
+    two rolls 180 degrees apart. Equal light from both quotes what is there to 1
+    percent, and too much by up to 16 percent if one of them is alone. Errors that stay
+    are compared at one place of the pupil's image in both rolls, so there the share
+    does not matter.
 
     **How long.** Errors that stay and errors that change are two of these.
 
@@ -309,15 +313,19 @@ class PowerLawWavefrontError(AbstractWavefrontError):
         low, high = _check_ends(cycles_per_m)
         span, slope = np.log(high / low), as_float_leaf(slope)
         # Under a power law of one at the middle: the flat part, and the ring beyond it.
-        bend = (1 - slope / 2) * span
-        even = bend == 0
-        away = jnp.where(even, 1.0, bend)
-        ring = 2 * np.pi * low * high * span * jnp.where(even, 1, jnp.sinh(away) / away)
+        ring = 2 * np.pi * low * high * span * _sinhc((1 - slope / 2) * span)
         whole = np.pi * low**2 * jnp.exp(slope * span / 2) + ring
         path, log_amplitude = (
             as_float_leaf(x) ** 2 / whole for x in (path_rms_nm, amplitude_rms)
         )
         return cls(path, log_amplitude, slope, tau_s, (low, high), settle_s=settle_s)
+
+
+def _sinhc(x: Array) -> Array:
+    """Return ``sinh(x) / x``, with its slopes at 0 too."""
+    small = jnp.abs(x) < 0.03  # tol: algorithm, where the next term is 1e-13
+    away = jnp.where(small, 1.0, x)
+    return jnp.where(small, 1 + x**2 / 6 + x**4 / 120, jnp.sinh(away) / away)
 
 
 def _check_ends(cycles_per_m) -> tuple[float, float]:

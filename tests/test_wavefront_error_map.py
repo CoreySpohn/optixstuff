@@ -32,6 +32,23 @@ def test_the_rms_of_a_power_law_is_the_power_under_it(slope):
     assert error.at(high * 1.001)[0] == 0
 
 
+def test_the_strength_of_a_power_law_bends_with_its_slope():
+    """Fails if the curvature is lost at the slope of 2, where the ring is a logarithm.
+
+    The central differences of a step of 1e-3 are good to 1e-6.
+    """
+    power = lambda slope: power_law(slope).path_nm2  # noqa: E731
+    step = 1e-3
+    ends = [power(2.0 + side * step) for side in (-1, 0, 1)]
+    slope, bend = (ends[2] - ends[0]) / (2 * step), np.diff(ends, 2)[0] / step**2
+    found = jax.grad(power)(2.0), jax.grad(jax.grad(power))(2.0)
+    np.testing.assert_allclose(found, (slope, bend), rtol=1e-4)
+    # The two ways to write the ring meet.
+    span = np.log(80.0)
+    ends = [float(power(2 - 2 * 0.03 * side / span)) for side in (0.9999, 1.0001)]
+    np.testing.assert_allclose(ends[1] / ends[0], 1, atol=2e-5)
+
+
 def test_a_table_and_a_power_law_give_a_mirror_the_same_errors():
     """Fails if a map reads its statistic other than by ``at``."""
     law = power_law()
@@ -41,19 +58,56 @@ def test_a_table_and_a_power_law_give_a_mirror_the_same_errors():
     np.testing.assert_allclose(one, other, rtol=1e-5)
 
 
-def test_the_ripples_hold_the_power_of_the_errors():
-    """The variances of all ripples add to the power under the square they fill.
+def sees(waves):
+    """Return the share of the power of waves along x that a round pupil sees."""
+    x, y = np.meshgrid(*2 * [(np.arange(400) + 0.5) / 400 - 0.5])
+    open_, waves = np.hypot(x, y) < 0.5, np.asarray(waves)
+    columns, columns_x = open_.sum(axis=0), x[0]
+    mean = np.exp(2j * np.pi * waves[:, None] * columns_x) @ columns / open_.sum()
+    return 1 - np.abs(mean) ** 2
 
-    Fails if a cell, or the opposite frequency, is counted twice or not at all.
+
+@pytest.mark.parametrize(
+    ("core", "slope", "last", "within"),
+    [
+        (1e-3, 0.0, 7.0, 0.01),
+        (0.05, 2.5, 7.0, 0.01),
+        (1.0, 4.0, 7.0, 0.01),
+        (0.1, 2.5, 0.3, 0.05),
+        (0.1, 0.0, 0.2, 0.15),
+    ],
+)
+def test_the_ripples_hold_what_a_pupil_sees_of_the_errors(core, slope, last, within):
+    """The rms over a round pupil, its mean taken off, is that under the spectrum.
+
+    The spectrum is flat to ``core`` waves over the pupil and ends at ``last``. Fails if
+    a cell or the opposite frequency is counted twice or not at all, if a sharp end
+    falls between the ripples, or if waves much longer than the pupil count in full.
     """
-    even = WavefrontError(2.0, 3e-4, jnp.inf)
-    unknown = WavefrontErrorMap.zeros(even, 6.0, 8)
-    # Cosine and sine of variance s^2 make a map of variance s^2.
+    law = PowerLawWavefrontError(2.0, 3e-4, slope, jnp.inf, (core / 6, last / 6))
+    unknown = WavefrontErrorMap.zeros(law, 6.0, 8)
+    waves = 6 * np.hypot(*unknown.cycles_per_m.T)
+    found = np.sum(np.square(unknown.deviations) * sees(waves), axis=1)
+    f = np.geomspace(1e-3, last, 4001)
+    power = np.stack(law.at(f / 6)) * 2 * np.pi * f / 36
+    wanted = np.trapezoid(power * sees(f), f)
+    np.testing.assert_allclose(np.sqrt(found / wanted), 1.0, atol=within)
+
+
+def test_drawn_maps_have_the_sizes_of_their_ripples():
+    """Fails if a cosine and a sine of variance s^2 make a map of another variance."""
+    unknown = WavefrontErrorMap.zeros(WavefrontError(2.0, 3e-4, jnp.inf), 6.0, 8)
     whole = np.sum(np.square(unknown.deviations), axis=1)
-    np.testing.assert_allclose(whole, np.array([2.0, 3e-4]) * (16 / 6.0) ** 2, 1e-12)
     maps = [np.stack(unknown.draw(jax.random.key(i)).on(AXES)) for i in range(200)]
     # 200 maps of some hundred independent values each.
     np.testing.assert_allclose(np.mean(np.square(maps), axis=(0, 2, 3)), whole, 0.02)
+    # A cell far out holds the power at its own frequency, and of the opposite one.
+    at = 6 * unknown.cycles_per_m
+    (one,) = np.flatnonzero(np.all(np.isclose(at, (4.5, 0.5)), axis=1))
+    law = power_law()
+    here = WavefrontErrorMap.zeros(law, 6.0, 8).deviations[0, one] ** 2
+    wanted = 2 * law.at(np.hypot(4.5, 0.5) / 6.0)[0] / 36
+    np.testing.assert_allclose(here, wanted, rtol=0.03)
 
 
 def test_a_map_is_the_sum_of_its_waves():
@@ -116,6 +170,11 @@ def test_wrong_shapes_and_ranges_are_refused():
         WavefrontErrorMap.zeros(law, 6.0, 3)
     with pytest.raises(ValueError, match="diameter_m"):
         WavefrontErrorMap.zeros(law, 0.0, 8)
+    for law_, only in ((power_law(amplitude_rms=0), False), (law, True)):
+        WavefrontErrorMap.zeros(law_, 6.0, 8, path_only=only)
+    for none in (WavefrontError(0.0, 1e-4, jnp.inf), law.moved(path=-np.inf)):
+        with pytest.raises(ValueError, match="has any power"):
+            WavefrontErrorMap.zeros(none, 6.0, 8, path_only=True)
     with pytest.raises(ValueError, match="errors that stay"):
         WavefrontErrorMap.zeros(WavefrontError(1.0, 0.0, 3e4), 6.0, 8)
     with pytest.raises(ValueError, match="lower one first"):

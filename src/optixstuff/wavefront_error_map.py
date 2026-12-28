@@ -13,12 +13,13 @@ That is what a fit frees::
     unknown = WavefrontErrorMap.zeros(errors, diameter_m=6.0, waves=16)
     truth = unknown.draw(jax.random.key(0))  # one mirror of this kind
 
-**Path and amplitude.** An error of path fades with the wavelength and puts the same
-speckle on both sides of the star, where it stands alone. One of the amplitude does not
-fade, and puts the negative there.
+**Path and amplitude.** An error of path fades with the wavelength, and one of the
+amplitude does not. Behind a pupil that is real, either of them alone puts the same
+light on both sides of the star. Both together can put it on one side, as a planet does.
 """
 
 from dataclasses import replace
+from functools import lru_cache
 
 import equinox as eqx
 import jax
@@ -27,6 +28,7 @@ import numpy as np
 from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.numerics import safe_sqrt
 from jaxtyping import Array
+from scipy.special import j1
 
 from optixstuff.wavefront_error import AbstractWavefrontError
 
@@ -34,6 +36,7 @@ __all__ = ["WavefrontErrorMap"]
 
 _CLOSE = 4
 """Waves over the pupil up to which ripples lie half a wave apart."""
+_ASKED = 8  # tol: algorithm, frequencies along each side of a cell that are asked
 
 
 class WavefrontErrorMap(eqx.Module):
@@ -47,7 +50,9 @@ class WavefrontErrorMap(eqx.Module):
 
     **How close.** Errors are strongest at long scales, and whole waves over the pupil
     would tie one edge of it to the other. So up to 4 waves the ripples lie half a wave
-    apart in each direction, and one wave apart beyond.
+    apart in each direction, and one wave apart beyond. A ripple stands for all errors
+    of the cell of frequencies around it, each by what a round pupil sees of it. That is
+    little for one much longer than the pupil, which is a piston and a tilt there.
 
     **They hold still.** The errors of a mirror that moves are a drift, or a statistic
     with a memory. So the statistic of a map has an infinite one.
@@ -117,7 +122,16 @@ class WavefrontErrorMap(eqx.Module):
                 not show it.
         """
         count = len(_lay(waves)[0])
-        return cls(statistic, jnp.zeros((2 - path_only, 2, count)), diameter_m, waves)
+        blank = jnp.zeros((2 - path_only, 2, count))
+        errors = cls(statistic, blank, diameter_m, waves)
+        sizes = errors.deviations
+        if is_concrete(sizes) and not np.any(np.asarray(sizes)):
+            raise ValueError(
+                f"no ripple of up to {waves} waves over {diameter_m:g} m has any power "
+                "under this statistic, so the mirror would have no errors whatever the "
+                "frames say. Look at its powers and at its cycles_per_m"
+            )
+        return errors
 
     @property
     def numbers(self) -> tuple[str, ...]:
@@ -142,7 +156,7 @@ class WavefrontErrorMap(eqx.Module):
         return replace(self, ripples=jax.random.normal(key, self.ripples.shape))
 
     @property
-    def _waves(self) -> tuple[np.ndarray, np.ndarray]:
+    def _waves(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         return _lay(self.waves)
 
     @property
@@ -157,10 +171,11 @@ class WavefrontErrorMap(eqx.Module):
         First that of the path in nm, and then that of the logarithm of the amplitude.
         Cosine and sine have the same.
         """
-        power = self.statistic.at(jnp.asarray(np.hypot(*self.cycles_per_m.T)))
-        # A ripple holds the power of its own frequency and of the opposite one.
-        cell = jnp.asarray(2 * self._waves[1] / self.diameter_m**2)
-        return safe_sqrt(cell * jnp.stack(power[: len(self.ripples)]))
+        _, asked, cell = self._waves
+        power = self.statistic.at(jnp.asarray(asked / self.diameter_m))
+        power = jnp.stack(power[: len(self.ripples)])
+        # A ripple holds the power of its own frequencies and of the opposite ones.
+        return safe_sqrt(jnp.sum(2 * cell / self.diameter_m**2 * power, axis=-1))
 
     def on(self, axes_m) -> tuple[Array, Array]:
         """Return the errors at each sample of a pupil.
@@ -188,13 +203,35 @@ class WavefrontErrorMap(eqx.Module):
         return maps[0], maps[1] if len(maps) == 2 else jnp.zeros_like(maps[0])
 
 
-def _lay(waves: int) -> tuple[np.ndarray, np.ndarray]:
-    """Return waves over the pupil along x and y in half a plane, and their cells."""
+@lru_cache(maxsize=16)
+def _lay(waves: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the ripples in half a plane, and the errors that each of them stands for.
+
+    Returns:
+        Waves over the pupil along x and y, ``(F, 2)``, and for each ripple waves over
+        the pupil at which its cell is asked, with the part of the cell that each of
+        them stands for, both ``(F, K)``.
+    """
+    inside = (np.arange(_ASKED) + 0.5) / _ASKED - 0.5
+    inside = np.stack(np.meshgrid(inside, inside), axis=-1).reshape(-1, 2)
     parts = []
     for most, step in ((_CLOSE, 0.5), (waves, 1.0)):
         count = round(most / step)
         along = (np.arange(-count, count) + 0.5) * step
         x, y = (part.ravel() for part in np.meshgrid(along, along))
         kept = (y > 0) & ((step < 1) | (np.maximum(abs(x), abs(y)) > _CLOSE))
-        parts.append((np.stack((x, y), axis=-1)[kept], np.full(kept.sum(), step**2)))
-    return tuple(np.concatenate(both) for both in zip(*parts, strict=True))
+        middle = np.stack((x, y), axis=-1)[kept]
+        asked = np.hypot(*np.moveaxis(middle[:, None] + step * inside, -1, 0))
+        # A long wave counts by the light that it makes, not by its height.
+        seen = _seen(asked) / _seen(np.hypot(*middle.T))[:, None]
+        parts.append((middle, asked, step**2 / len(inside) * seen))
+    return tuple(np.concatenate(each) for each in zip(*parts, strict=True))
+
+
+def _seen(waves: np.ndarray) -> np.ndarray:
+    """Return the share of the power of a wave that a round pupil sees.
+
+    Its mean over the pupil is a piston, which makes no light.
+    """
+    x = np.pi * waves
+    return 1 - (2 * j1(x) / x) ** 2
