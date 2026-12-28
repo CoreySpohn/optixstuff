@@ -127,10 +127,14 @@ class WavefrontHistory(eqx.Module):
             raise ValueError("the times of a history have to grow")
 
     def covers(self, start_s: ArrayLike, stop_s: ArrayLike) -> Array:
-        """Say whether the table holds all of a window, up to rounding."""
+        """Say whether the table holds all of a window, up to rounding.
+
+        It holds none that ends before it starts.
+        """
         first, last = self.times_s[0] + self.shift_s, self.times_s[-1] + self.shift_s
         room = roundoff(jnp.maximum(jnp.abs(first), jnp.abs(last)), n_ops=4)
-        return (start_s >= first - room) & (stop_s <= last + room)
+        inside = (start_s >= first - room) & (stop_s <= last + room)
+        return inside & (start_s <= stop_s)
 
     def require_covers(self, start_s: ArrayLike, stop_s: ArrayLike, what: str) -> None:
         """Refuse a window that the table does not hold, where the times are known.

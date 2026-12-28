@@ -157,10 +157,13 @@ def test_the_slopes_of_a_window_are_those_of_its_light(window):
 
 
 def test_a_window_that_the_table_does_not_hold_is_no_number():
-    """Fails if the history goes on beyond its end, in a program or before it."""
+    """Fails if the history goes on beyond its end, in a program or before it.
+
+    Or if a window that ends before it starts passes for the instant of its start.
+    """
     history = WavefrontHistory(NAMES, TIMES_S, TABLE, "linear", shift_s=50.0)
     over = eqx.filter_jit(history.over)
-    for window in ((40.0, 100.0), (900.0, 1060.0)):
+    for window in ((40.0, 100.0), (900.0, 1060.0), (700.0, 500.0), (1100.0, 0.0)):
         assert np.all(np.isnan(over(*window).mean_nm))
         with pytest.raises(
             ValueError, match="history of the wavefront from 50 to 1050"
