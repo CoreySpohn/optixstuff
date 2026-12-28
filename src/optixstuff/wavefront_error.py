@@ -18,6 +18,8 @@ errors of one mirror are in :mod:`optixstuff.wavefront_error_map`.
 """
 
 from abc import abstractmethod
+from dataclasses import replace
+from typing import ClassVar
 
 import equinox as eqx
 import jax
@@ -58,6 +60,9 @@ class AbstractWavefrontError(eqx.Module):
             one that follows at once.
     """
 
+    numbers: ClassVar[tuple[str, ...]] = ("path", "amplitude")
+    """What the light of one mirror can tell of it: the arguments of :meth:`moved`."""
+
     tau_s: eqx.AbstractVar[Array]
     settle_s: eqx.AbstractVar[Array | None]
 
@@ -67,6 +72,15 @@ class AbstractWavefrontError(eqx.Module):
 
         Path is in nm^2 and the logarithm of the amplitude has no unit, both per square
         of a cycle per meter over the whole plane of frequencies.
+        """
+
+    @abstractmethod
+    def moved(self, path: ArrayLike = 0.0, amplitude: ArrayLike = 0.0):
+        """Return errors of another size.
+
+        Args:
+            path: Natural logarithm of a factor on the rms of the optical path.
+            amplitude: The same for the amplitude.
         """
 
 
@@ -148,6 +162,12 @@ class WavefrontError(AbstractWavefrontError):
             for power in (self.path_nm2, self.amplitude)
         )
 
+    def moved(self, path=0.0, amplitude=0.0) -> "WavefrontError":
+        """Return the same spectrum with a factor ``exp(path)`` on the rms."""
+        path_nm2 = self.path_nm2 * jnp.exp(2 * path)
+        factor = jnp.exp(2 * amplitude)
+        return replace(self, path_nm2=path_nm2, amplitude=self.amplitude * factor)
+
     @classmethod
     def from_rms(
         cls,
@@ -208,6 +228,8 @@ class PowerLawWavefrontError(AbstractWavefrontError):
         settle_s: Settling time in seconds, or None.
     """
 
+    numbers: ClassVar[tuple[str, ...]] = ("path", "amplitude", "slope")
+
     path_nm2: Array = eqx.field(converter=as_float_leaf)
     amplitude: Array = eqx.field(converter=as_float_leaf)
     slope: Array = eqx.field(converter=as_float_leaf)
@@ -244,6 +266,22 @@ class PowerLawWavefrontError(AbstractWavefrontError):
         held = jnp.clip(f, low, high) / self.at_cycles_per_m
         shape = jnp.where(f <= high, held**-self.slope, 0.0)
         return self.path_nm2 * shape, self.amplitude * shape
+
+    def moved(self, path=0.0, amplitude=0.0, slope=0.0) -> "PowerLawWavefrontError":
+        """Return a power law with other numbers.
+
+        Args:
+            path: Natural logarithm of a factor on the rms of the path at the frequency
+                ``at_cycles_per_m``.
+            amplitude: The same for the amplitude.
+            slope: What is added to the slope.
+        """
+        return replace(
+            self,
+            path_nm2=self.path_nm2 * jnp.exp(2 * path),
+            amplitude=self.amplitude * jnp.exp(2 * amplitude),
+            slope=self.slope + slope,
+        )
 
     @classmethod
     def from_rms(

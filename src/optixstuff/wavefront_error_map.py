@@ -59,12 +59,23 @@ class WavefrontErrorMap(eqx.Module):
             ``(1, 2, F)`` all errors are of the path.
         diameter_m: Width of the pupil that the frequencies are laid for.
         waves: Highest number of waves over that width, along each axis of the pupil.
+        learned_from: Identities of the exposures whose frames gave the numbers of the
+            statistic. Empty for numbers that somebody stated.
+        left_out: Places whose light did not count in that, as ``(east, north, radius)``
+            from the star in arcsec. A law refuses a planet of the same exposures
+            elsewhere, because its light would be in the numbers that are to judge it.
     """
 
     statistic: AbstractWavefrontError
     ripples: Array = eqx.field(converter=as_float_leaf)
     diameter_m: float = eqx.field(static=True, converter=float)
     waves: int = eqx.field(static=True)
+    learned_from: tuple[str, ...] = eqx.field(
+        static=True, default=(), kw_only=True, converter=tuple
+    )
+    left_out: tuple[tuple[float, float, float], ...] = eqx.field(
+        static=True, default=(), kw_only=True, converter=tuple
+    )
 
     def __check_init__(self):
         """Refuse a shape that does not belong to the frequencies."""
@@ -107,6 +118,24 @@ class WavefrontErrorMap(eqx.Module):
         """
         count = len(_lay(waves)[0])
         return cls(statistic, jnp.zeros((2 - path_only, 2, count)), diameter_m, waves)
+
+    @property
+    def numbers(self) -> tuple[str, ...]:
+        """Which numbers of the statistic these errors depend on, by name."""
+        both = len(self.ripples) == 2
+        return tuple(x for x in self.statistic.numbers if both or x != "amplitude")
+
+    def under(self, statistic: AbstractWavefrontError) -> "WavefrontErrorMap":
+        """Return the same mirror as one of another kind.
+
+        Its path and amplitude stay, and the ripples count them in other units. One
+        whose standard deviation is zero under either kind becomes zero.
+        """
+        there = replace(self, statistic=statistic)
+        old, new = self.deviations, there.deviations
+        some = new > 0
+        ratio = jnp.where(some, old / jnp.where(some, new, 1.0), 0.0)
+        return replace(there, ripples=self.ripples * ratio[:, None])
 
     def draw(self, key: Array) -> "WavefrontErrorMap":
         """Return a mirror of this kind, drawn at random."""

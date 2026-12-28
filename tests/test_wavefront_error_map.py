@@ -70,6 +70,29 @@ def test_a_map_is_the_sum_of_its_waves():
     assert not np.any(alone.draw(jax.random.key(1)).on(AXES)[1])
 
 
+@pytest.mark.parametrize("path_only", [False, True])
+def test_the_numbers_of_a_kind_move_and_the_mirror_stays(path_only):
+    """Fails if a logarithm counts for the power, or a mirror changes with its kind."""
+    law = power_law()
+    other = law.moved(path=np.log(2.0), amplitude=np.log(3.0), slope=-0.5)
+    middle = law.at_cycles_per_m
+    before, after = (np.asarray(x.at(middle)) for x in (law, other))
+    np.testing.assert_allclose(after / before, (4.0, 9.0), rtol=1e-12)
+    np.testing.assert_allclose(other.slope, 2.0)
+    table = WavefrontError([1.0, 2.0], [3.0, 4.0], jnp.inf, [0.1, 9.0])
+    more = table.moved(path=np.log(2.0))
+    np.testing.assert_allclose(more.path_nm2, (4.0, 8.0), rtol=1e-12)
+    np.testing.assert_allclose(more.amplitude, table.amplitude)
+
+    blank = WavefrontErrorMap.zeros(law, 6.0, 8, path_only=path_only)
+    assert blank.numbers == (("path", "slope") if path_only else law.numbers)
+    one = blank.draw(jax.random.key(2))
+    same = one.under(other)
+    assert same.statistic is other
+    size = np.max(np.abs(one.on(AXES)[0]))
+    np.testing.assert_allclose(same.on(AXES), one.on(AXES), atol=1e-12 * size)
+
+
 def test_a_compiled_function_makes_a_map_and_a_law():
     """Fails if a check of a known number asks a traced one."""
 
