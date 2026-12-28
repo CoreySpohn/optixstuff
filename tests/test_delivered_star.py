@@ -149,7 +149,7 @@ def test_no_question_to_an_optic_gets_the_answer_of_the_base_class():
     These may stay as the base class has them: they refuse, or build on the others, or
     name fields of its own, and it has none that only say how light is computed.
     """
-    refuse, own_fields = {"without_mask"}, {"options"}
+    refuse, own_fields = {"without_mask", "with_errors"}, {"options"}
     build = {"accept_lattice", "drawing", "mark_source", "varies_with_wavelength"}
     asked = {name for name in vars(AbstractOptics) if not name.startswith("_")}
     own = set(vars(DeliveredStar)) | set(DeliveredStar.__annotations__)
