@@ -236,26 +236,24 @@ def test_span_under_transforms_when_the_read_overlaps():
 
 
 @pytest.mark.parametrize(
-    ("roll_deg", "east_pixels", "north_pixels", "offset_x_pixels", "dx", "dy"),
+    ("roll_deg", "east_pixels", "north_pixels", "offset_pixels", "dx", "dy"),
     [
-        (0, 0, 0, 1, 1, 0),
+        (0, 0, 0, (1, 2), 1, 2),
         (0, 1, 0, None, -1, 0),
         (0, 0, 1, None, 0, 1),
-        (90, 0, 0, 1, 1, 0),
+        (90, 0, 0, (1, 2), 1, 2),
     ],
 )
 def test_pointing_detector_pixel_sign(
-    roll_deg, east_pixels, north_pixels, offset_x_pixels, dx, dy
+    roll_deg, east_pixels, north_pixels, offset_pixels, dx, dy
 ):
-    """Sky rotation precedes translation along the detector axes."""
+    """Sky rotation precedes translation along the detector axes, each its own step."""
     scale_arcsec = 0.05
     cx, cy = 4.5, 3.0
     grid = PixelGrid.regular((7, 10), scale_arcsec, "arcsec", center=(cx, cy))
-    offset_mas = (
-        None
-        if offset_x_pixels is None
-        else (arcsec_to_mas(offset_x_pixels * scale_arcsec), 0.0)
-    )
+    offset_mas = None
+    if offset_pixels is not None:
+        offset_mas = [arcsec_to_mas(step * scale_arcsec) for step in offset_pixels]
     pointing = ox.Pointing(roll_deg, offset_mas)
     x, y = jax.jit(
         lambda p: p.detector_offsets_arcsec(

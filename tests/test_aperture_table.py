@@ -68,7 +68,10 @@ def test_the_read_says_what_it_does_not_know():
     words[1, 1] = SOURCE_LEFT_OUT
     bad = sums()
     bad[1, 0, 0, 1] = np.nan
-    read = eqx.filter_jit(table(status=words, source=bad).at)
+    bad[0, 4, 6] = 1e3  # brighter than all, and unknown
+    built = table(status=words, source=bad)
+    np.testing.assert_array_equal(built.peak_throughput, sums()[0].max((0, 1)))
+    read = eqx.filter_jit(built.at)
     for place, status in (
         ((-0.05, 0.0), SOURCE_LEFT_OUT),
         ((0.15, 0.05), PIXEL_UNKNOWN),
