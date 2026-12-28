@@ -44,7 +44,7 @@ from optixstuff.focal_response import FocalResponse
 from optixstuff.grids import Image as NativeImage
 from optixstuff.grids import Measure, PixelGrid, can_reconstruct, coverage, resample
 from optixstuff.history import WavefrontHistory
-from optixstuff.light import BandRule, Image, Lattice, Pose, Wavefront
+from optixstuff.light import BandRule, FocalField, Image, Lattice, Pose, Wavefront
 from optixstuff.optics import AbstractOptics, Support
 from optixstuff.placement import Placement
 from optixstuff.spectral import Band, within_band
@@ -459,64 +459,61 @@ class DeliveredStar(AbstractOptics):
             return seen.reshape(grid.shape), held
 
         light, held = jax.lax.map(at_node, nodes)
-        words = jnp.where(held, 0, PIXEL_UNKNOWN)
         same = self._is_delivered_size(diameter)
         more, marks = jax.lax.cond(
             same,
             lambda: (jnp.zeros(light.shape), jnp.zeros(light.shape, jnp.int32)),
             lambda: self._grow(offset, diameter, nodes, grid, pose),
         )
-        placed = self._is_delivered_place(offset)
+        words = self._mark(held, offset, diameter, grid, wavefront, pose)
         words = words | marks | jnp.where(same, 0, BLUR_LEFT_OUT)
-        words = words | jnp.where(self._is_beyond(wavefront), OUT_OF_LINEAR_RANGE, 0)
-        words = words | self.mark_source(placed, offset, diameter, grid, pose)
-        data = jnp.where(placed, light + more, 0.0)
+        data = jnp.where(self._is_delivered_place(offset), light + more, 0.0)
         shortest = self.grid.frame.lod_to_arcsec(self.band.low_nm)
         return Image(data, words, grid, ("node",), "density", 1 / shortest)
 
-    def fields(
+    def focal_field(
         self,
         offset_arcsec: ArrayLike,
         diameter_arcsec: ArrayLike | None,
-        nodes_nm: ArrayLike,
+        nm: ArrayLike,
         grid: PixelGrid,
         wavefront: Wavefront | None = None,
         pose: Pose | None = None,
-    ) -> Array:
-        """Return the star's field, shape ``(Q, C, y, x)``, for a control loop or a law.
+    ) -> FocalField:
+        """Return the delivered waves of the star, or those of a point in ``rest``.
 
-        What :meth:`columns` would mark is an error here, and so is a star of another
-        size.
+        Each delivered copy comes once for the mean wavefront and once for each column
+        of its spread. A star of another size is an error, because what :meth:`columns`
+        adds for it is light and no wave.
         """
+        wavefront = self._match(wavefront)
         if diameter_arcsec is None:
-            self._match(wavefront)
-            return self.rest.fields(offset_arcsec, None, nodes_nm, grid, None, pose)
+            return self.rest.focal_field(offset_arcsec, None, nm, grid, None, pose)
         if self.is_light:
             raise ValueError(
                 "this star was delivered as images, and they do not say what its field "
-                "is. A loop and a law of unknown starlight need the field"
+                "is. A loop, a law of unknown starlight and a camera that reads the "
+                "phase need the field"
             )
-        if wavefront is not None and wavefront.spread_nm is not None:
-            raise ValueError("a field belongs to one wavefront, without a spread")
-        wavefront = self._match(wavefront)
-        good = self._is_delivered_place(as_float_leaf(offset_arcsec))
-        good = good & self._is_delivered_size(as_float_leaf(diameter_arcsec))
-        nodes = eqx.error_if(
-            self._check_nodes(nodes_nm, grid),
-            ~good | self._is_beyond(wavefront),
-            "the field was delivered for a star of another size or place, or for a "
-            "smaller wavefront",
+        offset, diameter = as_float_leaf(offset_arcsec), as_float_leaf(diameter_arcsec)
+        nm = eqx.error_if(
+            self._check_nodes(nm, grid),
+            ~self._is_delivered_size(diameter),
+            "the field was delivered for a star of another size",
         )
-        ways = self._expand(wavefront)
+        seen, held = self._read(self._expand(wavefront), nm, grid, pose)
+        words = self._mark(held, offset, diameter, grid, wavefront, pose)
+        waves = jnp.where(self._is_delivered_place(offset), seen, 0.0)
+        waves = waves.reshape(-1, *grid.shape)
+        cutoff = 1 / self.grid.frame.lod_to_arcsec(self.band.low_nm)
+        return FocalField(waves, np.ones(len(waves)), words, grid, cutoff)
 
-        def at_node(nm):
-            seen, held = self._read(ways, nm, grid, pose)
-            return seen[0], jnp.all(held)
-
-        seen, held = jax.lax.map(at_node, nodes)
-        return eqx.error_if(
-            seen, ~jnp.all(held), "the delivered field ends on the grid"
-        )
+    def _mark(self, held, offset, diameter, grid, wavefront, pose) -> Array:
+        """Return the words of a star whose samples reach as far as ``held`` says."""
+        placed = self._is_delivered_place(offset)
+        words = jnp.where(held, 0, PIXEL_UNKNOWN)
+        words = words | jnp.where(self._is_beyond(wavefront), OUT_OF_LINEAR_RANGE, 0)
+        return words | self.mark_source(placed, offset, diameter, grid, pose)
 
     def compare(
         self, wavefront: Wavefront | None = None, nm: float | None = None

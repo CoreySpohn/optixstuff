@@ -150,7 +150,8 @@ def test_no_question_to_an_optic_gets_the_answer_of_the_base_class():
     name fields of its own, and it has none that only say how light is computed.
     """
     refuse, own_fields = {"without_mask", "with_errors"}, {"options"}
-    build = {"accept_lattice", "drawing", "mark_source", "varies_with_wavelength"}
+    build = {"accept_lattice", "drawing", "fields", "mark_source"}
+    build |= {"varies_with_wavelength"}
     asked = {name for name in vars(AbstractOptics) if not name.startswith("_")}
     own = set(vars(DeliveredStar)) | set(DeliveredStar.__annotations__)
     assert asked - own == refuse | build | own_fields
@@ -220,12 +221,6 @@ def test_the_field_is_the_root_of_the_light(star):
     light = jnp.sum(abs(star.fields(AXIS, 0.0, nodes, GRID, drift)) ** 2, axis=1)
     image = star.columns(AXIS, 0.0, nodes, GRID, drift).data
     np.testing.assert_allclose(light, image, rtol=1e-12)
-    refused = [
-        dict(diameter_arcsec=0.1 * LOD),
-        dict(offset_arcsec=jnp.array([0.1 * LOD, 0.0])),
-        dict(wavefront=Wavefront(("tip",), [6.0])),
-        dict(grid=PixelGrid.regular((41, 41), 0.45 * LOD, "arcsec")),
-    ]
     given = dict(
         offset_arcsec=AXIS,
         diameter_arcsec=0.0,
@@ -233,8 +228,13 @@ def test_the_field_is_the_root_of_the_light(star):
         grid=GRID,
         wavefront=drift,
     )
-    for change in refused:
-        with pytest.raises(RuntimeError, match="deliver"):
+    for change, words in (
+        (dict(diameter_arcsec=0.1 * LOD), "delivered for a star of another size"),
+        (dict(offset_arcsec=jnp.array([0.1 * LOD, 0.0])), "source lies too far out"),
+        (dict(wavefront=Wavefront(("tip",), [6.0])), "beyond what this optic"),
+        (dict(grid=PixelGrid.regular((41, 41), 0.45 * LOD, "arcsec")), "too far from"),
+    ):
+        with pytest.raises(RuntimeError, match=words):
             jax.block_until_ready(star.fields(**{**given, **change}))
     with pytest.raises(ValueError, match="without a spread"):
         star.fields(AXIS, 0.0, nodes, GRID, Wavefront(("tip",), [1.0], [[1.0]]))

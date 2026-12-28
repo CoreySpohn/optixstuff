@@ -236,8 +236,9 @@ class AbstractOptics(eqx.Module):
             data = eqx.error_if(
                 field.data,
                 jnp.any(field.status != 0),
-                "the source lies too far out, or a sample of the grid too far from the "
-                "source or from the axis",
+                "the source lies too far out, the wavefront is beyond what this optic "
+                "holds, or a sample of the grid is too far from the source or from the "
+                "axis: the marks of columns say which",
             )
             return jnp.sqrt(field.weights)[:, None, None] * data
 
