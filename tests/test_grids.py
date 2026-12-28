@@ -49,6 +49,8 @@ def test_worked_pixel_and_corner_count(frame):
     assert (grid.center_x, grid.center_y) == (127.5, 127.5)
     header = PixelGrid.from_corner_count((256, 256), 128, 128, grid.basis, "lod", frame)
     assert header == grid
+    oblong = PixelGrid.from_corner_count((4, 6), 3, 2, grid.basis, "lod", frame)
+    assert (oblong.center_x, oblong.center_y) == (2.5, 1.5)
     point = grid.unit_to_pixel(0.125, -0.125)
     assert (point.x, point.y) == (128, 127)
     pupil = PixelGrid.pupil(256)
