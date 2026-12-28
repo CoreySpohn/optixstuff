@@ -190,3 +190,15 @@ def test_a_table_says_what_its_rows_are():
         WavefrontHistory(("a", "a", "b"), TIMES_S, TABLE, "linear")
     with pytest.raises(ValueError, match="one number each"):
         WavefrontHistory(NAMES, TIMES_S, TABLE, "linear", scale=[1.0, 2.0, 3.0])
+
+
+def test_short_window_on_a_long_linear_ramp():
+    """The mean of a linear ramp is its midpoint, even late in the ramp."""
+    history = WavefrontHistory(["tilt"], [0.0, 1e6], [[0.0], [1.0]], "linear")
+    start, stop = 900000.0, 900000.000001
+    result = history.over(start, stop)
+    mean = (start + stop) / 2e6
+    np.testing.assert_allclose(result.mean_nm, [mean], rtol=1e-13)
+    np.testing.assert_allclose(
+        np.sum(result.spread_nm**2), mean * (1 - mean), rtol=1e-13
+    )

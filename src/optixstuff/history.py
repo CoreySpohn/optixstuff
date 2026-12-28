@@ -159,14 +159,6 @@ class WavefrontHistory(eqx.Module):
         times, gaps = self.times_s, jnp.diff(self.times_s)
         rows = jnp.zeros(len(self.nm))
 
-        def until(time_s):
-            """Integrate the weight of each row up to a time."""
-            part = jnp.clip((time_s - self.shift_s - times[:-1]) / gaps, 0.0, 1.0)
-            if self.held == "bins":
-                return gaps * part
-            falls = rows.at[:-1].set(gaps * (part - part**2 / 2))
-            return falls.at[1:].add(gaps * part**2 / 2)
-
         time_s = jnp.clip(start_s - self.shift_s, times[0], times[-1])
         k = jnp.clip(
             jnp.searchsorted(times, time_s, side="right") - 1, 0, gaps.size - 1
@@ -175,10 +167,19 @@ class WavefrontHistory(eqx.Module):
         now = rows.at[k].set(1.0 - way)
         if self.held == "linear":
             now = now.at[k + 1].set(way)
-        part = until(stop_s) - until(start_s)
-        length_s = jnp.sum(part)  # what the table holds of it, so the shares add to one
+        # Integrate each linear weight at the midpoint of the overlap. Subtracting
+        # two large cumulative integrals loses short exposures late in a gap.
+        left = jnp.clip(start_s - self.shift_s, times[:-1], times[1:])
+        right = jnp.clip(stop_s - self.shift_s, times[:-1], times[1:])
+        length = right - left
+        length_s = jnp.sum(length)
         some = length_s > 0
-        return jnp.where(some, part / jnp.where(some, length_s, 1.0), now)
+        part = length / jnp.where(some, length_s, 1.0)
+        if self.held == "linear":
+            way = ((left - times[:-1]) + (right - times[:-1])) / (2 * gaps)
+            falls = rows.at[:-1].set(part * (1 - way))
+            part = falls.at[1:].add(part * way)
+        return jnp.where(some, part, now)
 
     def over(self, start_s: ArrayLike, stop_s: ArrayLike) -> Wavefront:
         """Return the wavefront of a window of time, as an optic takes it.
