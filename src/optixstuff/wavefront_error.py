@@ -11,7 +11,13 @@ People quote other things. Three ways lead here::
     WavefrontError.from_rms(8.0, 2.5, (0.15, 3.0), tau_s, amplitude_rms=0.0)
     error, made = fit_contrast(curve, optics, 4440.0, tau_s, separation_arcsec)
     fit_contrast(changing_light(change, light, lag_s, tau_s), optics, 4440.0, tau_s)
+
+:class:`PowerLawWavefrontError` says the same with one strength and one slope, which is
+little enough for frames to tell. These are statistics, which many mirrors share. The
+errors of one mirror are in :mod:`optixstuff.wavefront_error_map`.
 """
+
+from abc import abstractmethod
 
 import equinox as eqx
 import jax
@@ -31,12 +37,52 @@ from priorities import forgotten
 from optixstuff.optics import AbstractOptics
 from optixstuff.starlight import Ripples, spread_power, turned_grid, wave_axis
 
-__all__ = ["WavefrontError", "changing_light", "fit_contrast"]
+__all__ = [
+    "AbstractWavefrontError",
+    "PowerLawWavefrontError",
+    "WavefrontError",
+    "changing_light",
+    "fit_contrast",
+]
 
 _EDGE = 1e-6  # tol: algorithm, width of the end of a range, several float32 spacings
 
 
-class WavefrontError(eqx.Module):
+class AbstractWavefrontError(eqx.Module):
+    """How strong the errors on an entrance pupil are at each scale, and how long.
+
+    Attributes:
+        tau_s: Memory in seconds: an error forgets as ``exp(-lag / tau_s)``. Infinite
+            for errors that stay.
+        settle_s: Time in seconds in which an error follows what drives it, or None for
+            one that follows at once.
+    """
+
+    tau_s: eqx.AbstractVar[Array]
+    settle_s: eqx.AbstractVar[Array | None]
+
+    @abstractmethod
+    def at(self, cycles_per_m: Array) -> tuple[Array, Array]:
+        """Return the power of path and of amplitude at some frequencies.
+
+        Path is in nm^2 and the logarithm of the amplitude has no unit, both per square
+        of a cycle per meter over the whole plane of frequencies.
+        """
+
+
+def _check_times(tau_s, settle_s) -> None:
+    """Refuse a memory or a settling time that cannot be."""
+    if tau_s.shape or (settle_s is not None and settle_s.shape):
+        raise ValueError("expected one memory, and one settling time or None")
+    # As NumPy arrays, which stay numbers inside a compiled function.
+    if settle_s is not None and is_concrete(settle_s):
+        if not 0 < np.asarray(settle_s) < np.inf:
+            raise ValueError(f"settle_s must be above 0 and finite, got {settle_s}")
+    if is_concrete(tau_s) and not np.asarray(tau_s) > 0:
+        raise ValueError(f"tau_s must be above 0, got {tau_s}")
+
+
+class WavefrontError(AbstractWavefrontError):
     """A power spectrum of errors on the entrance pupil, and how long they last.
 
     A ripple of ``f`` cycles per meter sends light to an angle of ``f`` wavelengths per
@@ -84,13 +130,7 @@ class WavefrontError(eqx.Module):
         wanted = () if places is None else places.shape
         if self.path_nm2.shape != wanted or self.amplitude.shape != wanted:
             raise ValueError("expected one power, or one for each frequency")
-        settle = self.settle_s
-        if self.tau_s.shape or (settle is not None and settle.shape):
-            raise ValueError("expected one memory, and one settling time or None")
-        if settle is not None and is_concrete(settle) and not 0 < settle < jnp.inf:
-            raise ValueError(f"settle_s must be above 0 and finite, got {settle}")
-        if is_concrete(self.tau_s) and not self.tau_s > 0:
-            raise ValueError(f"tau_s must be above 0, got {self.tau_s}")
+        _check_times(self.tau_s, self.settle_s)
         if places is not None:
             require_increasing("cycles_per_m", places)
             require_range("cycles_per_m", places, 0.0)
@@ -133,9 +173,7 @@ class WavefrontError(eqx.Module):
                 the two where it is ``2 * pi * path_rms_nm / wavelength_nm``.
             settle_s: Settling time of these errors, or None.
         """
-        low, high = map(float, cycles_per_m)
-        if not 0 < low < high:
-            raise ValueError("expected two frequencies above 0, the lower one first")
+        low, high = _check_ends(cycles_per_m)
         inside = np.geomspace(low, high, 65)
         f = np.concatenate(([low * (1 - _EDGE)], inside, [high * (1 + _EDGE)]))
         power = np.concatenate(([0.0], (inside / low) ** -float(slope), [0.0]))
@@ -149,6 +187,107 @@ class WavefrontError(eqx.Module):
             as_float_leaf(x) ** 2 for x in (path_rms_nm, amplitude_rms)
         )
         return cls(path * power, log_amplitude * power, tau_s, f, settle_s=settle_s)
+
+
+class PowerLawWavefrontError(AbstractWavefrontError):
+    """Errors on the entrance pupil whose power falls as a power of the frequency.
+
+    It has few enough numbers that the frames of a star can tell them. Where a budget
+    or a measurement gives the power at many frequencies, take :class:`WavefrontError`.
+
+    Below the lowest frequency the power is as large as there, and above the highest
+    there is none.
+
+    Attributes:
+        path_nm2: Power of the optical path in nm^2 per square of a cycle per meter, at
+            the frequency ``at_cycles_per_m``.
+        amplitude: Power of the logarithm of the amplitude there.
+        slope: The power falls as the frequency to minus this.
+        tau_s: Memory in seconds, as for :class:`WavefrontError`.
+        cycles_per_m: Lowest and highest frequency of the power law.
+        settle_s: Settling time in seconds, or None.
+    """
+
+    path_nm2: Array = eqx.field(converter=as_float_leaf)
+    amplitude: Array = eqx.field(converter=as_float_leaf)
+    slope: Array = eqx.field(converter=as_float_leaf)
+    tau_s: Array = eqx.field(converter=as_float_leaf)
+    cycles_per_m: tuple[float, float] = eqx.field(
+        static=True, converter=lambda ends: tuple(map(float, ends))
+    )
+    settle_s: Array | None = eqx.field(
+        default=None, converter=optional(as_float_leaf), kw_only=True
+    )
+
+    def __check_init__(self):
+        """Refuse negative power and frequencies in the wrong order."""
+        require_range("path_nm2", self.path_nm2, 0.0)
+        require_range("amplitude", self.amplitude, 0.0)
+        if self.path_nm2.shape or self.amplitude.shape or self.slope.shape:
+            raise ValueError("a power law has one number for each power and one slope")
+        _check_ends(self.cycles_per_m)
+        _check_times(self.tau_s, self.settle_s)
+
+    @property
+    def at_cycles_per_m(self) -> float:
+        """Frequency at which the powers are stated: the geometric mean of the ends.
+
+        There a power and the slope hardly depend on each other.
+        """
+        low, high = self.cycles_per_m
+        return (low * high) ** 0.5
+
+    def at(self, cycles_per_m: Array) -> tuple[Array, Array]:
+        """Return the power of path and of amplitude at some frequencies."""
+        low, high = self.cycles_per_m
+        f = jnp.asarray(cycles_per_m)
+        held = jnp.clip(f, low, high) / self.at_cycles_per_m
+        shape = jnp.where(f <= high, held**-self.slope, 0.0)
+        return self.path_nm2 * shape, self.amplitude * shape
+
+    @classmethod
+    def from_rms(
+        cls,
+        path_rms_nm: ArrayLike,
+        slope: float,
+        cycles_per_m: tuple[float, float],
+        tau_s: ArrayLike,
+        *,
+        amplitude_rms: ArrayLike,
+        settle_s: ArrayLike | None = None,
+    ) -> "PowerLawWavefrontError":
+        """State the rms of the errors, as :meth:`WavefrontError.from_rms` does.
+
+        Args:
+            path_rms_nm: Optical path, rms over a large sheet. An error of a mirror's
+                surface counts twice.
+            slope: The power falls as the frequency to minus this, 2.5 for example.
+            cycles_per_m: Lowest and highest frequency.
+            tau_s: Memory of these errors.
+            amplitude_rms: Rms of the logarithm of the amplitude. The light is even
+                between the two where it is ``2 * pi * path_rms_nm / wavelength_nm``.
+            settle_s: Settling time of these errors, or None.
+        """
+        low, high = _check_ends(cycles_per_m)
+        span, slope = np.log(high / low), as_float_leaf(slope)
+        # Under a power law of one at the middle: the flat part, and the ring beyond it.
+        bend = (1 - slope / 2) * span
+        even = bend == 0
+        away = jnp.where(even, 1.0, bend)
+        ring = 2 * np.pi * low * high * span * jnp.where(even, 1, jnp.sinh(away) / away)
+        whole = np.pi * low**2 * jnp.exp(slope * span / 2) + ring
+        path, log_amplitude = (
+            as_float_leaf(x) ** 2 / whole for x in (path_rms_nm, amplitude_rms)
+        )
+        return cls(path, log_amplitude, slope, tau_s, (low, high), settle_s=settle_s)
+
+
+def _check_ends(cycles_per_m) -> tuple[float, float]:
+    """Return the ends of a range of frequencies, or refuse them."""
+    low, high = map(float, cycles_per_m)
+    if not 0 < low < high:
+        raise ValueError("expected two frequencies above 0, the lower one first")
+    return low, high
 
 
 def changing_light(

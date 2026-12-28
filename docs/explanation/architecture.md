@@ -42,7 +42,9 @@ neutral = ep.style.neutral
 | `delivered_star.DeliveredStar` | starlight that somebody else worked out, in front of an optic for all other light | `star_of`, `star_from_series` |
 | `grids.PixelGrid`, `grids.Image`, `light.Image` | where samples are, in which unit, and which of them are unknown | everybody |
 | `light.BandRule`, `light.Passband`, `spectral.Band`, `spectral.Transmission` | a band, its wavelength nodes, and what an instrument makes of light between them | the instrument of coronagraphoto |
-| `light.Wavefront`, `history.WavefrontHistory`, `wavefront_error.WavefrontError` | what an exposure adds to the wavefront of an optic, by mode, against time, or as a spectrum | tiptilt, physicaloptix, you |
+| `light.Wavefront`, `history.WavefrontHistory` | what an exposure adds to the wavefront of an optic, by mode or against time | tiptilt, physicaloptix, you |
+| `wavefront_error.WavefrontError`, `PowerLawWavefrontError` | how large the errors of such a mirror are at each scale, and how long they last | you, from a budget or a measured curve |
+| `wavefront_error_map.WavefrontErrorMap` | the errors of this one mirror | a fit of photomancy, or a draw |
 | `light.Pose`, `Pointing`, `FramePlan` | where the detector sits, where the telescope points, and which frames are taken | you |
 | `aperture_table.ApertureTable`, `apertures.Circular` | a circle on pixels, and the light of a point source in it against place | `reduce_to_apertures` of coronagraphoto |
 | `warm_surface.WarmSurface` | what a warm mirror or window emits | you |

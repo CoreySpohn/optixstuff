@@ -316,6 +316,25 @@ class AbstractOptics(eqx.Module):
             "Take an optic that propagates the field"
         )
 
+    def with_errors(
+        self, path_nm: ArrayLike, log_amplitude: ArrayLike
+    ) -> "AbstractOptics":
+        """Return the same optic with errors of the field on its entrance pupil.
+
+        An optic without :meth:`pupil_response` leaves this out too, and then refuses.
+        No approximation is made: the errors pass mask and stops as those of a
+        telescope do. They move light on the pupil and add none.
+
+        Args:
+            path_nm: Optical path to add at each sample of the pupil, ``(ny, nx)``, on
+                the places of :meth:`pupil_axes_m`.
+            log_amplitude: Logarithm of the factor on the amplitude there.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot take errors on its pupil. Take an optic "
+            "that propagates the field"
+        )
+
     def without_mask(self) -> "AbstractOptics":
         """Return the same optic with its focal mask taken out, stops left in.
 
