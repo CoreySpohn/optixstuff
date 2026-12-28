@@ -298,7 +298,11 @@ class PowerLawWavefrontError(AbstractWavefrontError):
         amplitude_rms: ArrayLike,
         settle_s: ArrayLike | None = None,
     ) -> "PowerLawWavefrontError":
-        """State the rms of the errors, as :meth:`WavefrontError.from_rms` does.
+        """State the rms of the errors instead of their power at one frequency.
+
+        Below the lowest frequency the power stays as it is there, and that part is in
+        the rms. A table of :meth:`WavefrontError.from_rms` has nothing there. So of
+        the same numbers this one puts less beyond the lowest frequency.
 
         Args:
             path_rms_nm: Optical path, rms over a large sheet. An error of a mirror's
