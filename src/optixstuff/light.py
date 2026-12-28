@@ -108,10 +108,18 @@ def _ending_in(shape, name, values) -> Array:
 class FocalField(eqx.Module):
     """Complex amplitudes at one wavelength just before a spectrograph.
 
-    Each row of the leading axis is one wave across the whole focal plane.
-    Relay it through all illuminated apertures together. Different rows
+    Each copy along the leading axis is one wave across the whole focal plane.
+    Relay it through all illuminated apertures together. Different copies
     (points on a resolved star, polarizations or pointing draws) have no
     mutual phase. Add their powers with the signed quadrature weights.
+
+    **Sign.** An optical path difference ``opd`` in nm in the pupil multiplies the
+    wave there by ``exp(+2 pi i opd / nm)``. The field is the transform of the pupil
+    with ``exp(-2 pi i u x)``, so ``exp(+2 pi i u x)`` leads back to the pupil.
+
+    **A negative sum.** With signed weights the weighted sum of squares can be
+    negative, and is then unknown: :meth:`intensity` marks such a sample with
+    ``PIXEL_UNKNOWN``, and so does a camera behind which it happens.
 
     Attributes:
         data: Complex amplitudes of shape (copies, y, x), in inverse arcsec
@@ -119,7 +127,8 @@ class FocalField(eqx.Module):
         weights: One real weight per copy. A flux multiplies these weights.
         status: Status words on (y, x), shared by the copies.
         grid: Samples in arcsec from the optical axis.
-        cutoff: Upper frequency of the intensity in cycles per arcsec.
+        cutoff: Upper frequency of the intensity in cycles per arcsec: the width
+            of the pupil over the wavelength. The amplitudes reach half of it.
     """
 
     data: Array
@@ -156,10 +165,11 @@ class FocalField(eqx.Module):
         self.cutoff = float(cutoff)
 
     def intensity(self) -> "Image":
-        """Return the density seen by a camera insensitive to entrance phase."""
+        """Return the weighted sum of the squares of the copies, per square arcsec."""
         power = self.data.real**2 + self.data.imag**2
         density = jnp.einsum("c,cyx->yx", self.weights, power)
-        return Image(density, self.status, self.grid, (), "density", self.cutoff)
+        words = self.status | jnp.where(density < 0, PIXEL_UNKNOWN, 0)
+        return Image(density, words, self.grid, (), "density", self.cutoff)
 
 
 class Image(eqx.Module):

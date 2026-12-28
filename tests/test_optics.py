@@ -97,7 +97,10 @@ def test_the_toy_has_its_closed_form():
 
 
 def test_a_tip_of_the_toy_is_a_change_of_pointing():
-    """Fails if a mode has the wrong sign or unit, or acts behind the mask."""
+    """Fails if a mode has the wrong sign or unit, or acts behind the mask.
+
+    Or if the phase of the field has the wrong sign, which no image shows.
+    """
     nm = 7.0
     moved = OFFSET + np.array([4 * nm * 1e-9 / 6.0 * rad2arcsec, 0.0])
     tip = Wavefront(TOY.MODES, [nm, 0.0, 0.0])
@@ -106,6 +109,12 @@ def test_a_tip_of_the_toy_is_a_change_of_pointing():
     np.testing.assert_allclose(
         image.data, expected.data, rtol=0, atol=1e-12 * expected.data.max()
     )
+    # The mask darkens the stop for a source on the axis. A defocus of d nm adds
+    # -8 sqrt(3) pi i c^2 d / nm at every point of it, with the copies c diameters
+    # apart, and the field at the center of the image is the integral over the stop.
+    focus = Wavefront(("defocus",), [1.0])
+    center = TOY.focal_field(np.zeros(2), None, 530.0, GRID, focus).data[0, 8, 8]
+    assert center.imag < 0 and abs(center.real) < 0.1 * abs(center.imag)
 
 
 def test_the_sky_of_the_toy_is_the_integral_of_its_sources():

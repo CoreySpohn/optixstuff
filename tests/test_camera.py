@@ -48,39 +48,39 @@ def test_the_toy_keeps_the_contract():
 class Halved(ToySpectrograph):
     """Loses half of the light and does not say so."""
 
-    def disperse(self, light, nm, grid):
-        image = super().disperse(light, nm, grid)
+    def disperse_density(self, light, nm, grid):
+        image = super().disperse_density(light, nm, grid)
         return replace(image, data=image.data / 2)
 
 
 class Backwards(ToySpectrograph):
     """Disperses the wrong way, which no sum of the light shows."""
 
-    def disperse(self, light, nm, grid):
+    def disperse_density(self, light, nm, grid):
         turned = eqx.tree_at(lambda c: c.dispersion_arcsec, self, -0.5)
-        return ToySpectrograph.disperse(turned, light, nm, grid)
+        return ToySpectrograph.disperse_density(turned, light, nm, grid)
 
 
 class Enlarged(ToySpectrograph):
     """Spreads the lenslets by another factor about the place of the source."""
 
-    def disperse(self, light, nm, grid):
+    def disperse_density(self, light, nm, grid):
         wide = replace(self, magnification=1.8)
         moved = replace(
             grid,
             center_x=grid.center_x - 0.1 * SOURCE[0] / grid.step,
             center_y=grid.center_y - 0.1 * SOURCE[1] / grid.step,
         )
-        image = ToySpectrograph.disperse(wide, light, nm, moved)
+        image = ToySpectrograph.disperse_density(wide, light, nm, moved)
         return replace(image, grid=grid)
 
 
 class Unmarked(ToySpectrograph):
     """Forgets the marks of the light."""
 
-    def disperse(self, light, nm, grid):
+    def disperse_density(self, light, nm, grid):
         light = replace(light, status=jnp.zeros_like(light.status))
-        return super().disperse(light, nm, grid)
+        return super().disperse_density(light, nm, grid)
 
 
 class Careless(ToySpectrograph):
@@ -93,8 +93,8 @@ class Careless(ToySpectrograph):
 class Stuck(ToySpectrograph):
     """Has no derivative in the wavelength."""
 
-    def disperse(self, light, nm, grid):
-        return super().disperse(light, jax.lax.stop_gradient(nm), grid)
+    def disperse_density(self, light, nm, grid):
+        return super().disperse_density(light, jax.lax.stop_gradient(nm), grid)
 
 
 class Blind(ToySpectrograph):
@@ -125,12 +125,24 @@ def test_a_wrong_camera_does_not_pass(kind, words):
 
 
 def test_brightness_cannot_stand_in_for_a_wave():
-    """A measured density leaves the phase undetermined even for one source."""
+    """A measured density leaves the phase undetermined even for one source.
+
+    A camera of independent spots has one entrance for brightness, and a second
+    ``disperse`` that the sum over sources would not see is refused.
+    """
     cells = TOY.cells()
     density = jnp.ones(cells.shape)
     image = Image(density, 0, cells, (), "density", 1.0)
     with pytest.raises(TypeError, match="complex"):
         TOY.disperse(image, BAND.center_nm, GRID)
+    with pytest.raises(TypeError, match="write disperse_density"):
+
+        class Twice(ToySpectrograph):
+            """Writes disperse a second time."""
+
+            def disperse(self, field, nm, grid):
+                return super().disperse(field, nm, grid)
+
     with pytest.raises(TypeError, match="complex"):
         FocalField(density[None], [1.0], 0, cells, 1.0)
     with pytest.raises(ValueError, match="one weight"):

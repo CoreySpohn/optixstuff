@@ -86,6 +86,9 @@ class AbstractCamera(eqx.Module):
     def disperse(self, field: FocalField, nm: ArrayLike, grid: PixelGrid) -> Image:
         """Return the detector density due to one source at one wavelength.
 
+        This defines a frame node by node. A camera may later offer the sum over a
+        band from fields at fewer wavelengths, tested against this.
+
         Args:
             field: Complex copies on ``cells()``. Each copy illuminates the
                 whole entrance. Add the amplitudes from its different paths
@@ -96,8 +99,10 @@ class AbstractCamera(eqx.Module):
             grid: Detector samples in arcsec.
 
         Returns:
-            A density per square arcsec on ``grid`` with a cutoff. The caller
-            sums over sources and wavelengths and the detector gathers pixels.
+            A density per square arcsec on ``grid`` with a cutoff. A sample where
+            the weighted sum of squares is negative carries ``PIXEL_UNKNOWN``. The
+            caller sums over sources and wavelengths and the detector gathers
+            pixels.
         """
 
     def rule(self, band: Band, *models: SpectralBreaks, order: int = 4) -> BandRule:
@@ -149,48 +154,24 @@ class AbstractCamera(eqx.Module):
             )
         return np.diff(stops) / allowed
 
-
-class IndependentSpots(AbstractCamera):
-    """Lenslets with a fixed spot shape, insensitive to phase within each lenslet.
-
-    In this approximation the first operation is a square at every entrance
-    sample. A sum over independent sources can therefore share one spread.
-    """
-
-    def disperse(self, field: FocalField, nm: ArrayLike, grid: PixelGrid) -> Image:
-        """Square independent waves and spread the collected light once."""
-        if not isinstance(field, FocalField):
-            raise TypeError("disperse needs a FocalField of complex amplitudes")
-        return self._spots(field.intensity(), nm, grid)
-
-    def sum_fields(self, draw, nm: ArrayLike, grid: PixelGrid):
-        """Spread a sum of independent waves, keeping the caller's bookkeeping.
-
-        ``draw(power)`` applies power to each FocalField and returns their
-        weighted sum and any auxiliary result. For diffuse sources it can
-        evaluate that same sum directly with the optic's lattice integrals.
-        """
-        light, extra = draw(FocalField.intensity)
-        return self._spots(light, nm, grid), extra
-
-    @abstractmethod
-    def _spots(self, light: Image, nm: ArrayLike, grid: PixelGrid) -> Image:
-        """Spread a density after the incoherent sum."""
-
-    def _accept(self, light: Image, nm, grid: PixelGrid, band: Band, cycles: float):
+    def _accept(self, light, nm, grid: PixelGrid, band: Band, cycles: float):
         """Return the finite light and the wavelength, or refuse what does not fit.
 
-        Go on with the wavelength that this returns: a check whose result is not used
-        is compiled away.
+        ``light`` is a ``FocalField`` or a density on ``cells()``. ``cycles`` is the
+        highest frequency, in cycles per sample, that this camera reads in it. The
+        cutoff of a field is that of its intensity, and its amplitudes reach half of
+        it. Go on with the wavelength that this returns: a check whose result is not
+        used is compiled away.
         """
         cells = self.cells()
-        if light.measure != "density" or light.cutoff is None:
-            raise ValueError("expected a density with a declared cutoff")
+        field = isinstance(light, FocalField)
+        if not field and (light.measure != "density" or light.cutoff is None):
+            raise ValueError("expected a field, or a density with a declared cutoff")
         if light.grid != cells:
             raise ValueError("light must be sampled on camera.cells()")
         if grid.unit != "arcsec":
             raise ValueError("the samples on the detector need a grid in arcsec")
-        found = light.cutoff * cells.step
+        found = light.cutoff * cells.step / (2 if field else 1)
         if found > cycles and not same(found, cycles):
             raise ValueError(
                 f"the light has {found:.3g} cycles per sample and this camera reads up "
@@ -200,6 +181,49 @@ class IndependentSpots(AbstractCamera):
         inside = (nm >= band.low_nm) & (nm <= band.high_nm)
         nm = eqx.error_if(nm, ~inside, "a wavelength lies outside the camera's band")
         return jnp.where(jnp.isfinite(light.data), light.data, 0.0), nm
+
+
+class IndependentSpots(AbstractCamera):
+    """A camera that reads the brightness on its entrance and not the phase.
+
+    Each entrance, such as a lenslet, sends a spot of one shape whatever the wave in it
+    looks like. The first step is then the square at every entrance sample, and the sum
+    over sources may be taken before the camera. An implementation writes
+    ``disperse_density``. ``disperse`` follows from it and cannot be overridden, so
+    that the two agree. A camera in which the phase matters derives from
+    ``AbstractCamera``.
+    """
+
+    def __init_subclass__(cls, **kwargs):
+        """Refuse a second ``disperse``: a sum over sources would not see it."""
+        super().__init_subclass__(**kwargs)
+        if "disperse" in vars(cls):
+            raise TypeError(
+                f"{cls.__name__} overrides disperse: write disperse_density, or derive "
+                "from AbstractCamera if the phase matters"
+            )
+
+    def disperse(self, field: FocalField, nm: ArrayLike, grid: PixelGrid) -> Image:
+        """Return the spots of the brightness of a field."""
+        if not isinstance(field, FocalField):
+            raise TypeError("disperse needs a FocalField of complex amplitudes")
+        return self.disperse_density(field.intensity(), nm, grid)
+
+    @abstractmethod
+    def disperse_density(self, light: Image, nm: ArrayLike, grid: PixelGrid) -> Image:
+        """Return the detector density due to a density on the entrance.
+
+        Args:
+            light: Light per square arcsec on ``cells()`` at one wavelength, with a
+                cutoff, summed over any number of sources. The axes left of (y, x)
+                are kept.
+            nm: Wavelength in nm, a possibly traced scalar.
+            grid: Detector samples in arcsec.
+
+        Returns:
+            A density per square arcsec on ``grid`` with a cutoff. Each status bit
+            reaches every sample that the marked light reaches.
+        """
 
 
 def _stops(rule) -> np.ndarray:

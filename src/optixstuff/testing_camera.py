@@ -146,7 +146,11 @@ def check_camera(
 
 
 def _check_sums(camera, light, grid, tries) -> None:
-    """Independent intensities add with signed weights, also in a wavelength map."""
+    """Independent intensities add with signed weights, also in a wavelength map.
+
+    Where the sum is negative by more than the light beyond the reach of a mark, the
+    sample carries ``PIXEL_UNKNOWN``.
+    """
     nm = tries[1]
     one = _disperse(camera, light, nm, grid)
     flipped = replace(light, data=1j * light.data[:, ::-1])
@@ -157,8 +161,14 @@ def _check_sums(camera, light, grid, tries) -> None:
         weights=jnp.array([1.0, -2.0]),
     )
     both = _disperse(camera, pair, nm, grid)
-    expected = replace(one, data=one.data - 2 * other.data)
-    _require_same(both, expected, _RTOL, "disperse is not linear in the weights")
+    expected = np.asarray(one.data - 2 * other.data)
+    peak = np.max(np.abs(expected))
+    message = "disperse is not linear in the weights"
+    _require_close(both.data, expected, _RTOL * peak, message)
+    negative = expected < -1e-4 * peak
+    marked = np.asarray(both.status)[negative] & PIXEL_UNKNOWN
+    message = "a negative sum of squares has no mark PIXEL_UNKNOWN"
+    _require(np.any(negative) and np.all(marked != 0), message)
     _require_same(
         camera.disperse(light, nm, grid), one, _RTOL, "disperse changes when compiled"
     )

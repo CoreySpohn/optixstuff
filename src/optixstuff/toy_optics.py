@@ -285,34 +285,6 @@ class ToyCoronagraph(AbstractOptics):
             1 / self.lod_arcsec(self.band.low_nm),
         )
 
-    def fields(
-        self, offset_arcsec, diameter_arcsec, nodes_nm, grid, wavefront=None, pose=None
-    ) -> Array:
-        """Return the field of one source of unit light, shape ``(Q, C, y, x)``.
-
-        The copies are the points on a star. What :meth:`columns` marks is an error.
-        """
-        if wavefront is not None and wavefront.spread_nm is not None:
-            raise ValueError("a field belongs to one wavefront, without a spread")
-        nodes, wavefront = self._accept(nodes_nm, grid, wavefront)
-        shift, status = self._place(grid, pose)
-        radius, points, chances = self._disk(diameter_arcsec)
-        offset = as_float64(offset_arcsec)
-        placed = jnp.all(jnp.abs(offset) + radius <= self.reach_arcsec)
-        beyond = ~placed | jnp.any(status)
-        nodes = eqx.error_if(nodes, beyond, "the source or a sample lies too far out")
-        coefficients_nm, _, _ = self._drift(wavefront)
-
-        def at_node(nm):
-            def one(point):
-                place = offset + point
-                focal, scale = self._focal(place, coefficients_nm, nm, grid, shift)
-                return jnp.sqrt(scale) * focal
-
-            return np.sqrt(chances)[:, None, None] * jax.vmap(one)(points)
-
-        return jax.lax.map(at_node, nodes)
-
     def columns(
         self, offset_arcsec, diameter_arcsec, nodes_nm, grid, wavefront=None, pose=None
     ) -> Image:
@@ -454,7 +426,7 @@ class ToySpectrograph(IndependentSpots):
         x, y = jnp.broadcast_arrays(x + moves[:, None], y)
         require_on_detector(x, y, 5 * self._width(self.band.high_nm), grid)
 
-    def _spots(self, light, nm, grid) -> Image:
+    def disperse_density(self, light, nm, grid) -> Image:
         """Return the spots of one wavelength."""
         data, nm = self._accept(light, nm, grid, self.band, 0.5)
         data = data * light.grid.pixel_area

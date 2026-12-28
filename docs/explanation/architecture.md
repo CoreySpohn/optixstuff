@@ -181,9 +181,7 @@ along the gaps are named `"gap"` and the outer ones `"rim"`:
 from optixstuff.grids import PixelGrid
 from optixstuff.pupil import SegmentedPupil
 
-segmented = SegmentedPupil(
-    n_rings=2, segment_point_to_point_m=1.5, segment_gap_m=0.01
-)
+segmented = SegmentedPupil(n_rings=2, segment_point_to_point_m=1.5, segment_gap_m=0.01)
 wider = segmented.outline.shares(
     PixelGrid.pupil(64),
     None,

@@ -216,17 +216,32 @@ class AbstractOptics(eqx.Module):
     ) -> Array:
         """Return the complex field of one source of unit light, shape (Q, C, y, x).
 
-        An optic may leave this out, and then refuses. The C copies do not interfere,
-        such as points on a star or polarizations: the sum of their squares is what
-        :meth:`columns` gives for the same arguments. It is linear in the wavefront for
-        small steps, and ``optixstuff.star_field.StarField`` holds that line. A field
-        has no status words, so an optic refuses what it would mark, and a spread.
+        These are the copies of :meth:`focal_field` at each node, each times the root
+        of its weight. They do not interfere, such as points on a star or
+        polarizations: the sum of their squares is what :meth:`columns` gives for the
+        same arguments. It is linear in the wavefront for small steps, and
+        ``optixstuff.star_field.StarField`` holds that line. A field has no status
+        words, so a sample that :meth:`focal_field` marks is an error, and a spread,
+        whose weights may be negative, is refused.
         """
-        raise NotImplementedError(
-            f"{type(self).__name__} gives images and not the field behind them, which "
-            "a wavefront control needs. Take a StarField from a table, or an optic "
-            "that propagates the field"
-        )
+        if wavefront is not None and wavefront.spread_nm is not None:
+            raise ValueError("a field belongs to one wavefront, without a spread")
+        diameter = None if diameter_arcsec is None else as_float64(diameter_arcsec)
+        offset, nodes = as_float64(offset_arcsec), as_float64(nodes_nm)
+        return _fields(self, offset, diameter, nodes, grid, wavefront, pose)
+
+    def _fields(self, offset, diameter, nodes, grid, wavefront, pose) -> Array:
+        def at_node(nm):
+            field = self.focal_field(offset, diameter, nm, grid, wavefront, pose)
+            data = eqx.error_if(
+                field.data,
+                jnp.any(field.status != 0),
+                "the source lies too far out, or a sample of the grid too far from the "
+                "source or from the axis",
+            )
+            return jnp.sqrt(field.weights)[:, None, None] * data
+
+        return jax.lax.map(at_node, nodes)
 
     def point_wavefront(self, wavefront: Wavefront | None) -> Wavefront | None:
         """Return the part of a wavefront that the image of a point depends on.
@@ -668,3 +683,4 @@ class AbstractOptics(eqx.Module):
 # A loop with a function made inside of the call is a new program at each call by hand.
 # Inside of another program nothing changes.
 _sum_points = eqx.filter_jit(AbstractOptics._sum_points, inline=jax.Inline.JAX_EARLY)
+_fields = eqx.filter_jit(AbstractOptics._fields)

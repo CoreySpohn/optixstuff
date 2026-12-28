@@ -136,7 +136,10 @@ def check_optics(
 
     It does not see light at a wavelength outside ``rule``, a missing ``PIXEL_UNKNOWN``
     where the data of the optic end, whether ``support`` is a good estimate, or, without
-    ``tilt``, a wrong sign or scale of the wavefront. Test those with the optic.
+    ``tilt``, a wrong sign or scale of the wavefront. Nor does it see a ``focal_field``
+    whose phase has the wrong sign: the conjugate field is that of the same optic with
+    each path difference turned, ``-opd(-u)``, and gives the same images. Test those
+    with the optic.
 
     Args:
         optics: The optic.
@@ -191,6 +194,8 @@ def check_optics(
     _check_wavefront(case, tilt, average_rtol)
     if diameter_arcsec is not None:
         _check_star(case, diameter_arcsec, average_rtol)
+    if type(optics).focal_field is not AbstractOptics.focal_field:
+        _check_field(case, diameter_arcsec)
     _check_light(case, sky_rtol)
     _check_slopes(case, slope_rtol)
 
@@ -431,6 +436,27 @@ def _check_star(case, diameter, average_rtol) -> None:
     weights = [1 / 4] + [1 / 8] * 6
     name = "a star is not the average of points over its disk"
     _check_average(case, star, images, weights, images[0], average_rtol, name)
+
+
+def _check_field(case, diameter) -> None:
+    """At each node the weighted squares of the field are the image, with its marks.
+
+    So for the source, and for a star if there is one, with the wavefront and its
+    spread.
+    """
+    sources = [(case.offset, None)]
+    if diameter is not None:
+        sources.append((jnp.zeros(2), diameter))
+    for offset, size in sources:
+        image = case.image(offset, size)
+        values, marks = case.per_node(image), np.asarray(image.status)
+        marks = np.broadcast_to(marks, values.shape)
+        for q, nm in enumerate(case.nodes):
+            args = offset, size, nm, case.grid, case.wavefront, case.pose
+            field = _image(case.optics, "focal_field", *args).intensity()
+            message = f"the square of the field at node {q} is not the image"
+            _require(np.array_equal(field.status, marks[q]), f"{message}: marks")
+            _require_close(field.data, values[q], case.rtol * np.max(values), message)
 
 
 def _check_average(case, average, images, weights, middle, average_rtol, name) -> None:
