@@ -83,3 +83,9 @@ def test_an_error_that_settles_changes_less_between_two_images():
     assert WavefrontError(1.0, 0.0, tau_s, settle_s=90.0).settle_s == 90.0
     with pytest.raises(ValueError, match="settle_s"):
         WavefrontError(1.0, 0.0, tau_s, settle_s=0.0)
+
+
+@pytest.mark.parametrize("lag, memory", [(0.0, 1.0), (1.0, np.inf)])
+def test_dark_pixel_cannot_change_even_when_nothing_is_forgotten(lag, memory):
+    """Nonnegative components of zero total light are both zero."""
+    assert changing_light(0.0, 0.0, lag, memory) == 0

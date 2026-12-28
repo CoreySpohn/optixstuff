@@ -378,7 +378,7 @@ def changing_light(
     )
     both = light + jnp.sqrt(jnp.maximum(left, 0.0))
     dark = both == 0  # where no light is, none changes
-    return change**2 / 2 / jnp.where(dark, 1.0, both) / lost
+    return change**2 / 2 / jnp.where(dark, 1.0, both) / jnp.where(dark, 1.0, lost)
 
 
 def fit_contrast(
