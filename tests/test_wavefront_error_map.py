@@ -101,7 +101,9 @@ def test_drawn_maps_have_the_sizes_of_their_ripples():
     maps = [np.stack(unknown.draw(jax.random.key(i)).on(AXES)) for i in range(200)]
     # 200 maps of some hundred independent values each.
     np.testing.assert_allclose(np.mean(np.square(maps), axis=(0, 2, 3)), whole, 0.02)
-    # A cell far out holds the power at its own frequency, and of the opposite one.
+    # A cell far out holds the power at its own frequency, and of the opposite one. To 3
+    # percent and no better: a ripple has the errors of its whole cell, over which the
+    # power bends, and not those of its middle alone.
     at = 6 * unknown.cycles_per_m
     (one,) = np.flatnonzero(np.all(np.isclose(at, (4.5, 0.5)), axis=1))
     law = power_law()
