@@ -143,14 +143,14 @@ def _grid_case(entry):
             0,
         ),
         "coverage_mask": (
-            lambda valid: coverage(
-                source,
-                target,
+            lambda w, valid: coverage(
+                source.to_arcsec(w),
+                target.to_arcsec(500.0),
                 reconstruction="linear",
                 measure=image.measure,
                 valid=valid,
             ),
-            (jnp.ones(source.shape, dtype=bool),),
+            (wave, jnp.ones(source.shape, dtype=bool).at[0, 0].set(False)),
             0,
         ),
         "image_integral": (lambda im: im.integrated().data, (image,), 2),
