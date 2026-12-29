@@ -188,7 +188,7 @@ class AbstractCamera(eqx.Module):
             )
         return np.diff(stops) / allowed
 
-    def _accept(self, light, nm, grid: PixelGrid, band: Band, cycles: float):
+    def accept(self, light, nm, grid: PixelGrid, band: Band, cycles: float):
         """Return the finite light and the wavelength, or refuse what does not fit.
 
         ``light`` is a ``FocalField`` or a density on ``cells()``. ``cycles`` is the
