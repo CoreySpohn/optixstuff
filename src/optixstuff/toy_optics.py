@@ -6,6 +6,7 @@ a real instrument.
 """
 
 import itertools
+from functools import partial
 from typing import ClassVar
 
 import equinox as eqx
@@ -217,21 +218,33 @@ class ToyCoronagraph(AbstractOptics):
         The field of a source at (x, y) is a sum over the chords of the stop of a
         factor of y times a factor of x, so it is formed for all points at once.
         """
-        per_arcsec, u, v, copies, scale = self._stop(coefficients_nm, nm, shift)
+        # All three modes and the mask are even in v. Move the vertical
+        # pose into the last transform so opposite chords give one cosine.
+        per_arcsec, u, v, copies, scale = self._stop(
+            coefficients_nm, nm, (shift[0], 0.0)
+        )
+        count = (self.order + 1) // 2
+        u, v = u[:count], v[:count]
+        pairs = np.where(2 * np.arange(count) + 1 == self.order, 1.0, 2.0)
         turn = 1j * two_pi * per_arcsec
         at_x, at_y = axes
         x, y = grid.regular_axes()
         of_x = sum(
-            f * jnp.exp(turn * at_x[:, None, None] * (u + moved)) for moved, f in copies
+            f[:count] * jnp.exp(turn * at_x[:, None, None] * (u + moved))
+            for moved, f in copies
         )
-        of_x = jnp.einsum("ikt,xkt->ikx", of_x, jnp.exp(-turn * x[:, None, None] * u))
+        of_x = jnp.einsum("ikt,xkt->ixk", of_x, jnp.exp(-turn * x[:, None, None] * u))
+        parts = jnp.stack((of_x.real, of_x.imag))
 
+        # Keep the field for just one row, including during differentiation.
+        @partial(jax.checkpoint, prevent_cse=False)
         def add_row(total, row):
             place, values = row
-            of_y = jnp.exp(turn * (place - y[:, None]) * v)
-            focal = jnp.einsum("yk,ikx->iyx", of_y, of_x)
-            power = focal.real**2 + focal.imag**2
-            return total + jnp.einsum("i,iyx->yx", values, power), None
+            phase = two_pi * per_arcsec * (place + shift[1] - y[:, None]) * v
+            of_y = pairs * jnp.cos(phase)
+            real, imag = jnp.einsum("pixk,yk->pixy", parts, of_y)
+            power = real**2 + imag**2
+            return total + jnp.einsum("i,ixy->yx", values, power), None
 
         dark = jnp.zeros(grid.shape)
         return scale * jax.lax.scan(add_row, dark, (at_y, light))[0]

@@ -164,20 +164,21 @@ def test_the_toy_adds_a_wavefront_to_its_own():
 
 
 def test_light_on_another_lattice_is_summed_at_its_points():
-    """Fails if ``apply`` puts the light on the lattice of the optic instead."""
+    """Fails if apply changes the lattice or counts the middle chord twice."""
+    toy = replace(TOY, order=35, wavefront_nm=OWN_NM)
     points = PixelGrid.regular((1, 2), 0.3 * LOD, "arcsec", center=(-9.0, 4.0))
     other = Lattice(points, 1 / LOD, points=None)
     x, y = (np.asarray(axis)[0] for axis in points.coordinates())
     light = np.array([[[2.0, 0.5]], [[1.0, 3.0]]])
-    image = TOY.apply(light, RULE.nodes_nm, GRID, None, POSE, other)
+    image = toy.apply(light, RULE.nodes_nm, GRID, None, POSE, other)
     parts = [
-        TOY.columns([x[i], y[i]], None, RULE.nodes_nm, GRID, None, POSE).data
+        toy.columns([x[i], y[i]], None, RULE.nodes_nm, GRID, None, POSE).data
         for i in (0, 1)
     ]
     expected = np.einsum("qyi,iqab->ab", light, np.stack(parts))
     np.testing.assert_allclose(image.data, expected, rtol=1e-12)
     with pytest.raises(ValueError, match="one value per node and point"):
-        TOY.apply(light, RULE.nodes_nm, GRID)
+        toy.apply(light, RULE.nodes_nm, GRID)
 
 
 def few_points(optic, grid):
