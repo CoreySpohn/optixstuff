@@ -18,7 +18,6 @@ Every camera keeps to these conventions:
 """
 
 from abc import abstractmethod
-from itertools import count
 from math import ceil
 
 import equinox as eqx
@@ -114,13 +113,25 @@ class AbstractCamera(eqx.Module):
             order: Nodes in each of its pieces.
 
         Returns:
-            The rule with the fewest pieces of equal ratio that ``check_rule`` accepts.
+            A checked rule of equal-ratio pieces plus the models' breaks.
+            Breaks can change which gaps are widest, so the resulting
+            number of pieces need not be minimal.
         """
-        for pieces in count(1):
+        low, pieces, best = 0, 1, None
+        while True:
             edges = np.geomspace(band.low_nm, band.high_nm, pieces + 1)[1:-1]
             rule = BandRule.from_band(band, *models, order=order, breaks_nm=edges)
-            if self._excess(rule).max() <= 1:
-                return rule
+            excess = self._excess(rule).max()
+            if excess <= 1:
+                high, best = pieces, rule
+            else:
+                low = pieces
+            if best is None:
+                pieces = max(low + 1, ceil(low * excess))
+            elif high == low + 1:
+                return best
+            else:
+                pieces = (low + high) // 2
 
     def check_rule(
         self, rule: BandRule, *, values: Array | None = None
