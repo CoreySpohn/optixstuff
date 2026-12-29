@@ -4,9 +4,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.testing import ulps
+from jax.test_util import check_grads
 
 from optixstuff.wavefront_error import PowerLawWavefrontError, WavefrontError
-from optixstuff.wavefront_error_map import WavefrontErrorMap
+from optixstuff.wavefront_error_map import WavefrontErrorMap, ripple_maps
 
 AXES = tuple(6.0 * ((np.arange(n) + 0.5) / n - 0.5) for n in (20, 24))  # meters
 
@@ -110,6 +112,20 @@ def test_drawn_maps_have_the_sizes_of_their_ripples():
     here = WavefrontErrorMap.zeros(law, 6.0, 8).deviations[0, one] ** 2
     wanted = 2 * law.at(np.hypot(4.5, 0.5) / 6.0)[0] / 36
     np.testing.assert_allclose(here, wanted, rtol=0.03)
+
+
+def test_a_quarter_turn_reveals_the_sine():
+    """Fails if a negative frequency reverses the cosine or drops a component."""
+    axes = (np.arange(3) / 4, np.arange(2))
+    c, s = jnp.array([[2.0], [-2.0]]), jnp.array([[3.0], [-3.0]])
+    expected = np.array([2.0, 3.0, -2.0])
+    both = np.stack([expected, -expected])[:, None, :].repeat(2, axis=1)
+    for sign in (1, -1):
+        maps = ripple_maps(axes, [[sign, 0]], c, sign * s)
+        np.testing.assert_allclose(maps, both, rtol=0, atol=ulps(4, expected.max()))
+    check_grads(lambda a, b: ripple_maps(axes, [[1, 0]], a, b), (c, s), order=1)
+    with pytest.raises(ValueError, match="shape"):
+        ripple_maps(axes, [[1, 0]], c, s.T)
 
 
 def test_a_map_is_the_sum_of_its_waves():

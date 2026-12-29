@@ -31,16 +31,63 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.numerics import safe_sqrt
+from hwoutils.precision import like
 from jaxtyping import Array
 from scipy.special import j1
 
 from optixstuff.wavefront_error import AbstractWavefrontError
 
-__all__ = ["WavefrontErrorMap"]
+__all__ = ["WavefrontErrorMap", "ripple_maps"]
 
 _CLOSE = 4
 """Waves over the pupil up to which ripples lie half a wave apart."""
 _ASKED = 8  # tol: algorithm, frequencies along each side of a cell that are asked
+
+
+def ripple_maps(axes_m, cycles_per_m, cosine, sine) -> Array:
+    """Sum real ripples on a rectangular pupil grid.
+
+    Args:
+        axes_m: Column and row coordinates in meters, vectors of lengths nx and ny.
+        cycles_per_m: Signed (x, y) frequencies, shape (F, 2). Supply a fixed
+            NumPy array to share factors along each axis of a frequency grid.
+        cosine: Real coefficients of shape (..., F), in the desired map units.
+        sine: Coefficients of the positive sine, same shape and units as cosine.
+
+    Returns:
+        Maps of shape (..., ny, nx). Each phase is 2 pi times the dot product
+        of frequency and position. Repeated frequencies add.
+    """
+    cosine, sine = as_float_leaf(cosine), as_float_leaf(sine)
+    if cosine.ndim == 0 or cosine.shape != sine.shape:
+        raise ValueError("cosine and sine must have matching shape (..., F)")
+    if np.shape(cycles_per_m) != (cosine.shape[-1], 2):
+        raise ValueError("cycles_per_m must have shape (F, 2)")
+    x, y = axes_m
+    if any(jnp.ndim(a) != 1 or jnp.iscomplexobj(a) for a in (x, y)):
+        raise ValueError("axes_m must contain two real vectors")
+    if jnp.iscomplexobj(cycles_per_m):
+        raise ValueError("cycles_per_m must be real")
+    waves = cosine - 1j * sine
+
+    def turns(axis, frequency):
+        return jnp.exp(
+            2j * jnp.pi * like(frequency, waves)[:, None] * like(axis, waves)
+        )
+
+    if is_concrete(cycles_per_m):
+        frequencies = np.asarray(cycles_per_m)
+        if not np.isfinite(frequencies).all():
+            raise ValueError("cycles_per_m must be finite")
+        (fx, ix), (fy, iy) = (np.unique(f, return_inverse=True) for f in frequencies.T)
+        # Avoid a quadratic table when the frequencies have no common grid.
+        if len(fx) * len(fy) <= len(frequencies) * (len(x) + len(y)):
+            table = jnp.zeros((*waves.shape[:-1], len(fy), len(fx)), waves.dtype)
+            table = table.at[..., iy, ix].add(waves)
+            return (turns(y, fy).T @ table @ turns(x, fx)).real
+
+    fx, fy = like(cycles_per_m, waves).T
+    return (turns(y, fy).T @ (waves[..., None] * turns(x, fx))).real
 
 
 class WavefrontErrorMap(eqx.Module):
@@ -191,19 +238,8 @@ class WavefrontErrorMap(eqx.Module):
         Returns:
             The optical path in nm and the logarithm of the amplitude, ``(ny, nx)``.
         """
-        x, y = self.cycles_per_m.T
-        # The ripples lie on a table of few frequencies along x and few along y.
-        (few_x, at_x), (few_y, at_y) = (
-            np.unique(f, return_inverse=True) for f in (x, y)
-        )
-        turn_x, turn_y = (
-            jnp.exp(2j * jnp.pi * f[:, None] * jnp.asarray(at))
-            for f, at in zip((few_x, few_y), axes_m, strict=True)
-        )
         sizes = self.ripples * self.deviations[:, None]
-        waves = sizes[:, 0] - 1j * sizes[:, 1]  # cosine and sine of one frequency
-        table = jnp.zeros((len(sizes), len(few_y), len(few_x)), waves.dtype)
-        maps = (turn_y.T @ table.at[:, at_y, at_x].set(waves) @ turn_x).real
+        maps = ripple_maps(axes_m, self.cycles_per_m, sizes[:, 0], sizes[:, 1])
         return maps[0], maps[1] if len(maps) == 2 else jnp.zeros_like(maps[0])
 
 

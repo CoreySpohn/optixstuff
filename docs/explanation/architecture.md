@@ -227,6 +227,21 @@ plt.show()
 print(f"circumscribed {segmented.circumscribed_diameter_m:.2f} m, inscribed {segmented.inscribed_diameter_m:.2f} m")
 ```
 
+### Ripples at known frequencies
+
+For a path given in nanometers, supply the cosine and sine coefficients in
+nanometers. A quarter cycle from the origin along x, the sine alone remains.
+Stack several sets along a leading axis to draw them on the same grid.
+
+```{code-cell} ipython3
+import numpy as np
+from optixstuff.wavefront_error_map import ripple_maps
+
+axes_m = (np.array([0.0, 0.25, 0.5]), np.array([0.0]))
+path_nm = ripple_maps(axes_m, [[1, 0]], [2.0], [3.0])
+print(path_nm.round(3))  # [[ 2.  3. -2.]]
+```
+
 ## Starlight that answers a wavefront
 
 A `FocalResponse` stores the star's nominal amplitude density behind a path,
