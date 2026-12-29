@@ -146,9 +146,9 @@ def test_pack_requires_template_origin():
         )
 
 
-def test_pack_rejects_legacy_template_origin():
+def test_pack_rejects_another_template_origin():
     """Origin-relative templates are refused at construction."""
-    with pytest.raises(ValueError, match=r"legacy origin-relative.*regenerate"):
+    with pytest.raises(ValueError, match="must be centered on 'centroid'"):
         PsfletPack(
             templates=np.ones((1, 1, 3, 3)),
             offsets=[-1.0, 0.0, 1.0],
@@ -175,7 +175,7 @@ def pack_data():
     ("version", "message"),
     [
         (None, "unsupported PSFlet pack format None; this reader supports format 2"),
-        (1, "template convention changed.*regenerate"),
+        (1, "unsupported PSFlet pack format 1; this reader supports format 2"),
         (99, "format"),
     ],
 )
@@ -206,12 +206,12 @@ def test_loader_requires_template_origin(tmp_path, pack_data):
         load_psflet_pack(path)
 
 
-def test_loader_rejects_legacy_template_origin(tmp_path, pack_data):
+def test_loader_rejects_another_template_origin(tmp_path, pack_data):
     """A format-2 tag alone does not make an origin-relative template valid."""
     path = tmp_path / "pack.npz"
     pack_data["template_origin"] = np.asarray("origin")
     np.savez(path, **pack_data)
-    with pytest.raises(ValueError, match=r"legacy origin-relative.*regenerate"):
+    with pytest.raises(ValueError, match="must be centered on 'centroid'"):
         load_psflet_pack(path)
 
 

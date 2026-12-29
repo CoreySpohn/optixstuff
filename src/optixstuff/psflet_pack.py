@@ -121,8 +121,8 @@ class PsfletPack(eqx.Module):
         """Validate shapes and grid conventions at construction (eager only)."""
         if self.template_origin != TEMPLATE_ORIGIN:
             raise ValueError(
-                f"unsupported PSFlet template origin {self.template_origin!r}. "
-                "For legacy origin-relative templates, regenerate the pack"
+                f"unsupported PSFlet template origin {self.template_origin!r}: "
+                f"templates must be centered on {TEMPLATE_ORIGIN!r}"
             )
         if (
             self.templates.ndim != 4
@@ -181,11 +181,6 @@ def load_psflet_pack(path):
                 raise ValueError("PSFlet pack format_version must be a scalar integer")
             version = int(version_tag)
         if version != PACK_FORMAT_VERSION:
-            if version == 1:
-                raise ValueError(
-                    "unsupported PSFlet pack format 1: the template convention "
-                    "changed, regenerate the pack"
-                )
             raise ValueError(
                 f"unsupported PSFlet pack format {version!r}; this reader "
                 f"supports format {PACK_FORMAT_VERSION}"
