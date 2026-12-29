@@ -25,7 +25,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import as_float64
+from hwoutils.leaves import as_float64, is_concrete, refuse_if
 from hwoutils.numerics import same
 from jaxtyping import Array, ArrayLike
 
@@ -122,17 +122,32 @@ class AbstractCamera(eqx.Module):
             if self._excess(rule).max() <= 1:
                 return rule
 
-    def check_rule(self, rule: BandRule) -> None:
+    def check_rule(
+        self, rule: BandRule, *, values: Array | None = None
+    ) -> Array | None:
         """Refuse a rule whose nodes are too far apart for this camera.
 
         Args:
             rule: Wavelength rule of an instrument.
+            values: Optional array to carry the check when the camera is traced.
+                Use the returned array in the calculation.
+
+        Returns:
+            The checked values or None for a host check.
 
         Raises:
             ValueError: If a gap is wider than ``largest_gap_nm``. The message says
                 where.
         """
         excess = self._excess(rule)
+        if not is_concrete(excess):
+            if values is None:
+                raise ValueError("pass values to check_rule when fitting a camera")
+            return refuse_if(
+                ~((excess >= 0) & (excess <= 1)),
+                values,
+                "spectral gaps would produce beads. Use camera.rule(band)",
+            )
         if excess.max() > 1:
             at, stops = int(np.argmax(excess)), _stops(rule)
             raise ValueError(
@@ -142,11 +157,19 @@ class AbstractCamera(eqx.Module):
                 "camera.rule(band)"
             )
 
-    def _excess(self, rule) -> np.ndarray:
+        return values
+
+    def _excess(self, rule) -> np.ndarray | Array:
         """Return each gap of a rule, the edges included, over the largest allowed."""
         stops = _stops(rule)
         with jax.ensure_compile_time_eval():
-            allowed = np.asarray(self.largest_gap_nm((stops[1:] + stops[:-1]) / 2))
+            allowed = self.largest_gap_nm((stops[1:] + stops[:-1]) / 2)
+        if not is_concrete(allowed):
+            allowed = refuse_if(
+                ~jnp.isfinite(allowed) | (allowed <= 0), allowed, "invalid spectral gap"
+            )
+            return np.diff(stops) / allowed
+        allowed = np.asarray(allowed)
         if not np.all(np.isfinite(allowed) & (allowed > 0)):
             raise ValueError(
                 "this camera allows no positive and finite gap between nodes: its "

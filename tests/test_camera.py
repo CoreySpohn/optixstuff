@@ -152,6 +152,16 @@ def test_brightness_cannot_stand_in_for_a_wave():
 def test_a_rule_with_gaps_is_refused_with_its_place():
     """Fails if a gap in the middle of a rule passes, or if an edge is not looked at."""
     good = TOY.rule(BAND)
+
+    @eqx.filter_jit
+    def checked(camera):
+        return camera.check_rule(good, values=jnp.ones(1))
+
+    np.testing.assert_array_equal(checked(TOY), [1.0])
+    faster = eqx.tree_at(lambda c: c.dispersion_arcsec, TOY, jnp.asarray(2.0))
+    with pytest.raises(eqx.EquinoxRuntimeError, match="beads"):
+        checked(faster).block_until_ready()
+
     nodes, weights = good.nodes_nm, good.weights_nm.copy()
     wide = int(np.argmax(np.diff(nodes)))
     keep = np.delete(np.arange(nodes.size), wide + 1)

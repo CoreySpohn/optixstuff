@@ -46,6 +46,7 @@ __all__ = [
     "as_knots",
     "digest_knots",
     "gauss_legendre_cells",
+    "lagrange_basis",
     "merge_tolerance_nm",
     "same_wavelength",
     "spectral_breaks",
@@ -1241,8 +1242,12 @@ class SpectralTable(Protocol):
     spectral_degree: int
 
 
-def _lagrange(nodes, points):
-    """Lagrange basis of the nodes at the points, shape (nodes, points)."""
+def lagrange_basis(nodes: np.ndarray, points: np.ndarray) -> np.ndarray:
+    """Return the Lagrange basis on distinct host nodes, shape (nodes, points).
+
+    Both vectors use the same interpolation coordinate. Each column
+    gives the weights of the tabulated values at one requested point.
+    """
     basis = np.ones((nodes.size, points.size))
     for i, node in enumerate(nodes):
         for other in np.delete(nodes, i):
@@ -1653,7 +1658,7 @@ def _build_arrays(quadrature, grid, degree, interpolant):
             x, wx = gauss_legendre_cells(edges, math.ceil((n + degree) / 2))
         else:
             x, wx = _points_in_cells(edges, n, degree)
-        moments.append(_lagrange(piece_nodes, x) * wx / piece_weights[:, None])
+        moments.append(lagrange_basis(piece_nodes, x) * wx / piece_weights[:, None])
         points.append(x)
     m_max = max(x.size for x in points)
     blocks = np.zeros((len(pieces), q_max, m_max))
