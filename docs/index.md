@@ -1,8 +1,9 @@
 # optixstuff
 
-`optixstuff` holds the contracts and records that the libraries of the HWO direct-imaging
-suite pass to each other, as JAX modules: what an optic is, what a pixel grid and a band are,
-where a detector sits, and which frames are taken.
+`optixstuff` holds the contracts and records that the libraries of the direct-imaging suite
+of the Habitable Worlds Observatory (HWO) pass to each other, as JAX modules of
+[Equinox](https://github.com/patrick-kidger/equinox): what an optic is, what a pixel grid and
+a band are, where a detector sits, and which frames are taken.
 
 An optic is one linear map from light on the sky to the focal plane
 ({class}`~optixstuff.optics.AbstractOptics`). [yippy](https://yippy.readthedocs.io/en/latest/)
@@ -26,10 +27,17 @@ camera of [coronagraphoto](https://coronagraphoto.readthedocs.io/en/latest/) tak
 pip install optixstuff
 ```
 
+optixstuff needs 64-bit JAX. Call `jax.config.update("jax_enable_x64", True)` before you
+build anything: `BandRule`, `DeliveredStar`, `WavefrontHistory`, `StarField` and
+`Spectrum.from_channels` refuse to be built without it.
+
+`pip install "optixstuff[docs]"` also installs what these pages import.
+
 ## What optixstuff does not do
 
-- The telescope, the instruments and what was commanded belong to coronagraphoto, which also
-  makes images, frames and exposure times.
+- The telescope, the instruments and the `Exposure` belong to coronagraphoto, which also
+  makes images, frames and exposure times. What was commanded, `Pointing` and `FramePlan`,
+  is defined here.
 - Detectors belong to [chargedup](https://chargedup.readthedocs.io/en/latest/).
 - Wavefront propagation belongs to physicaloptix, to
   [dLux](https://github.com/LouisDesdoigts/dLux) and to [HCIPy](https://github.com/ehpor/hcipy).

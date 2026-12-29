@@ -117,7 +117,9 @@ the rule needs 18 nodes.
 The sky is drawn with north up and east to the left. A detector is drawn with columns to the
 right and rows up, and the roll is the position angle of detector +y, measured north through
 east. Let's put a planet 0.10 arcseconds east and 0.05 arcseconds north of its star and look
-at it at two rolls.
+at it at two rolls. The last argument of `detector_offsets_arcsec` is the parity, the
+handedness of the detector axes, -1 or +1. At parity -1, the view from inside the sky sphere,
+east points toward lower columns at zero roll.
 
 ```{code-cell} ipython3
 from optixstuff import Pointing
@@ -157,7 +159,8 @@ star alike and ignores the roll.
 A table of intensity at cell centers is a set of point samples, and a pixel measures the
 integral of the intensity over its footprint. Let's see the difference on a compact PSF drawn
 on a fine grid and read onto pixels four times larger, once by the footprint integral and once by
-taking the center sample times the pixel area.
+taking the source sample next to each pixel center times the pixel area. For target pixel k that
+sample has source index 4k + 1, half a source pixel from the center at 4k + 1.5.
 
 ```{code-cell} ipython3
 n_fine = 40
@@ -258,8 +261,12 @@ A piece that holds no cycles keeps exactly `order` nodes; otherwise it gets
 `max(order, 2 * ceil((order + 3 * cycles) / 2))` nodes. The default of zero
 suits a response read at one band-center separation for every node, such as
 a performance curve. An image out to the corner of a 128 by 128 detector at
-0.25 lambda/D reads separations up to 22.6 lambda/D. An observatory of
-coronagraphoto gives the rule of an instrument the nodes that its pixels need.
+0.25 lambda/D reads separations up to 22.6 lambda/D. `BandRule.from_band` with
+`field_lod` follows the same law. An observatory of coronagraphoto gives an open
+`BandRule` the nodes that its pixels need with `BandRule.reaching`, which follows
+another law: it adds nodes to a piece only until `BandRule.held_lod` holds the
+rings to 3.5 percent, so 11 nodes in place of 18 at this corner in a band from 540 to
+660 nm.
 For a smooth response, a caller who wants the rings of a source at separation
 `q` resolved everywhere passes the half-diagonal plus `q`; on a tabulated
 product the extra nodes do not remove the floor set by how the pixels read the
@@ -370,19 +377,22 @@ and a table end that close to a band edge is at the edge.
 A table
 whose own adjacent knots are that close is refused by `Knots`, which caps a
 table's resolving power at about 2e6 to 4e6.
-A table whose knots are all piece edges takes the `"identity"` kind, which
-holds no arrays, because a Gauss rule on each piece is already exact there; a
-source that is not one table (a product of two tables) takes the `"fine"`
-kind and is evaluated at `Reduction.fine_nm`. A rule belongs to the full
+A table whose knots inside the bands are all piece edges, on pieces with at least
+as many nodes as its degree, takes the `"identity"` kind, which holds no arrays,
+because a Gauss rule on each piece is already exact there. Otherwise a table
+without `spectral_interpolant()`, such as a product of two tables, takes the
+`"fine"` kind and is evaluated at `Reduction.fine_nm`. A rule belongs to the full
 quadrature: a route that works band by band computes the node values once and
 carries the rows of each band. The knot grids that the rules were built from are
 static, so no fit can free them.
 
-A band or a piece narrower than the wavelength tolerance is refused, because
-two edges that close are one wavelength to every comparison above and a rule
-on them would hold coincident nodes. The refusal does not depend on the
-precision: `Quadrature.build` also refuses a piece whose nodes at the
-requested order collide at float32 resolution. The
+Two edges closer than the wavelength tolerance are one wavelength to every
+comparison above, so no break makes a piece that narrow. `Quadrature.build`
+refuses a band of zero width, and a piece whose nodes at the requested order
+collide at float32 resolution, in either precision. It accepts a band narrower
+than the tolerance whose nodes stay distinct at float32. `Reduction.build`, and
+so `Resolution.build`, refuses every piece narrower than the tolerance, because a
+rule on it would hold coincident nodes. The float32
 refusal is not monotonic in width, because float32 spacing at 450 nm is about a
 quarter of the tolerance: a piece starting at 450 nm and a few tolerances wide
 may or may not be refused. Scanned in steps of 0.01 tolerances above one
@@ -410,6 +420,13 @@ of detector +y, measured north through east. The displacement is a pair
 converted to arcseconds in the transform. For an on-axis target, use
 `offset_mas=None`.
 
+A roll that turns during the exposure is
+`Pointing(roll_deg, offset_mas, roll_stop_deg)`. It turns at a constant rate
+from `roll_deg` at the start to `roll_stop_deg` at the stop.
+`detector_offsets_arcsec` refuses such a pointing. Take `pointing.at(fraction)`
+first, where `fraction` is the time since the start over the time from the start
+to the stop.
+
 At zero roll and parity -1, east points toward lower columns and north
 toward higher rows. A positive x pointing offset moves all sources toward
 higher columns independently of roll. `PixelGrid.unit_to_pixel` converts the
@@ -418,7 +435,7 @@ the optical axis at `(center_x, center_y)`.
 
 ### The identity of a rule
 
-`Quadrature.digest` is the 64-hex SHA-256 identity of the bands, nodes, weights and piece layout, and every exact comparison uses it. A hand-built rule and a built rule with equal numbers differ, and so do two layouts with equal numbers. `layout_digest` stays a static layout index that can be read under trace, so equal layouts with different digests are the normal state after a node edit.
+`Quadrature.digest` is the 64-hex SHA-256 identity of the bands, nodes, weights and piece layout, and every exact comparison uses it. It is read on the host only: a rule whose leaves are traced, as under `jit`, raises a `TypeError`. A hand-built rule and a built rule with equal numbers differ, and so do two layouts with equal numbers. `layout_digest` stays a static layout index that can be read under trace, so equal layouts with different digests are the normal state after a node edit.
 
 ### Measures and conservative integration
 

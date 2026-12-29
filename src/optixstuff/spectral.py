@@ -927,8 +927,8 @@ class Quadrature(eqx.Module):
         pieces. Breaks within :func:`merge_tolerance_nm` of each other are one
         break (the model's knot is kept over the one in ``breaks_nm``, and the
         smallest of several model knots), and a break within it of a band edge
-        is dropped and the edge kept, so no piece is narrower than the
-        tolerance. The tolerance is fixed at float32 resolution in both
+        is dropped and the edge kept, so no break makes a piece narrower than
+        the tolerance. The tolerance is fixed at float32 resolution in both
         precisions, so the layout does not depend on the x64 flag. Declare a
         break for any factor that is evaluated at the nodes and has a kink or a
         feature narrower than about the band width over ``order``; such a
@@ -1319,7 +1319,8 @@ class Reduction(eqx.Module):
     - ``"table"``: ``apply`` takes the table values, (T, ...), and applies one
       block per piece to the columns that piece reads.
     - ``"fine"``: ``apply`` takes the source evaluated at ``fine_nm``,
-      (P, M, ...), for a source that is not one table.
+      (P, M, ...), for a source without ``spectral_interpolant()``, such as
+      a product of two tables.
 
     Every kind returns (W, Q, ...) on the quadrature's nodes. A padded node
     copies the first real node of its band, so a ratio of two node rows stays

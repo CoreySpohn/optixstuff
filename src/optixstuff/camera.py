@@ -85,8 +85,7 @@ class AbstractCamera(eqx.Module):
     def disperse(self, field: FocalField, nm: ArrayLike, grid: PixelGrid) -> Image:
         """Return the detector density due to one source at one wavelength.
 
-        This defines a frame node by node. A camera may later offer the sum over a
-        band from fields at fewer wavelengths, tested against this.
+        This defines a frame node by node.
 
         Args:
             field: Complex copies on ``cells()``. Each copy illuminates the

@@ -36,8 +36,9 @@ neutral = ep.style.neutral
 
 ## A band is two edges
 
-A {class}`optixstuff.spectral.Band` is a low and a high edge in nanometres. The
-band of this page runs from 525 to 575 nm.
+A {class}`optixstuff.spectral.Band` is a low and a high edge in nanometres. A band, or a
+table such as a `Transmission`, whose wavelengths end below 30 nm is refused, because such
+wavelengths are taken to be in micrometres. The band of this page runs from 525 to 575 nm.
 
 ```{code-cell} ipython3
 band = Band(525.0, 575.0)
@@ -59,8 +60,16 @@ for channel in channels:
 
 ## Choose the number of nodes
 
-`Quadrature.build(bands, order=...)` puts `order` Gauss-Legendre nodes in each piece. A smooth
-integrand needs few, and a count that is too low shows as an error. Let's integrate a function
+A `Quadrature` holds the nodes and weights of one or more bands, one row for each, and
+integrates values at those nodes over each band. Its nodes and weights are JAX leaves. A
+{class}`optixstuff.light.BandRule` is the rule of one band, at whose nodes an optic draws its
+images. Its numbers are fixed host values, and `BandRule.from_band` places them as
+`Quadrature.build` does.
+
+`Quadrature.build(bands, order=...)` puts `order` Gauss-Legendre nodes in each piece. A piece
+is the part of a band between two breaks: wavelengths in `breaks_nm`, or where a model passed
+to the build bends (below). A band without breaks is one piece. A smooth
+integrand needs few nodes, and a count that is too low shows as an error. Let's integrate a function
 with a known answer, a Gaussian line with a standard deviation of 10 nm centered on the band, and
 draw the error against the order.
 

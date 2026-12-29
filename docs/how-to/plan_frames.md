@@ -10,7 +10,9 @@ mystnb:
 # Plan the frames
 
 A detector does not integrate continuously. It collects for a frame, reads out, and starts
-again, and every frame pays clock-induced charge and read noise. A time from
+again, and every frame pays clock-induced charge and read noise. Clock-induced charge is
+the electrons that moving the charge out of the pixels adds to each frame, however short
+the frame is. A time from
 `coronagraphoto.aperture_counts` is a continuous number of seconds, and a real observation is
 a whole number of frames. This page rounds a time to frames and accounts for the read time.
 
@@ -35,8 +37,10 @@ print(plan)
 print(f"{float(plan.n_frames):.0f} frames x {float(plan.frame_time_s):.0f} s = {float(plan.live_time_s):.0f} s")
 ```
 
-A time of zero takes no frames. A time that is not finite, such as that of a planet which no
-visit can show, gives a count of NaN.
+A time of zero takes no frames. A time that is negative or not finite, such as that of a
+planet which no visit can show, gives a count of NaN. The frame time must be finite and
+positive. A `FramePlan` refuses a count that is negative or not a whole number, and accepts
+NaN.
 
 ## Pay for the read time
 

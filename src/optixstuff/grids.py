@@ -454,7 +454,7 @@ class PixelGrid:
         Returns:
             Whether shape, unit, frame and orientation agree exactly, basis
             columns to 1e-9 relative and centers to 1e-9 times the larger
-            coordinate magnitude or one pixel, whichever is greater.
+            coordinate magnitude or 1e-9 pixel, whichever is greater.
         """
         return (
             self.shape == other.shape
