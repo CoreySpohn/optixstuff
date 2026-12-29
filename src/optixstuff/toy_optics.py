@@ -428,7 +428,7 @@ class ToySpectrograph(IndependentSpots):
 
     def disperse_density(self, light, nm, grid) -> Image:
         """Return the spots of one wavelength."""
-        data, nm = self._accept(light, nm, grid, self.band, 0.5)
+        data, nm = self.accept(light, nm, grid, self.band, 0.5)
         data = data * light.grid.pixel_area
         x, y = (self.magnification * at for at in light.grid.regular_axes())
         x = x + self.dispersion_arcsec * jnp.log(nm / self.band.center_nm)

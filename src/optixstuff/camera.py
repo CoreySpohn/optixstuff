@@ -216,8 +216,6 @@ class AbstractCamera(eqx.Module):
         nm = eqx.error_if(nm, ~inside, "a wavelength lies outside the camera's band")
         return jnp.where(jnp.isfinite(light.data), light.data, 0.0), nm
 
-    _accept = accept
-
 
 class IndependentSpots(AbstractCamera):
     """A camera that reads the brightness on its entrance and not the phase.
