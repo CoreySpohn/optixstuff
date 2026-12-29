@@ -188,7 +188,7 @@ class AbstractCamera(eqx.Module):
             )
         return np.diff(stops) / allowed
 
-    def _accept(self, light, nm, grid: PixelGrid, band: Band, cycles: float):
+    def accept(self, light, nm, grid: PixelGrid, band: Band, cycles: float):
         """Return the finite light and the wavelength, or refuse what does not fit.
 
         ``light`` is a ``FocalField`` or a density on ``cells()``. ``cycles`` is the
@@ -215,6 +215,8 @@ class AbstractCamera(eqx.Module):
         inside = (nm >= band.low_nm) & (nm <= band.high_nm)
         nm = eqx.error_if(nm, ~inside, "a wavelength lies outside the camera's band")
         return jnp.where(jnp.isfinite(light.data), light.data, 0.0), nm
+
+    _accept = accept
 
 
 class IndependentSpots(AbstractCamera):
