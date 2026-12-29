@@ -7,6 +7,10 @@ and direction, for the optical path and for the amplitude. Each counts in units 
 own standard deviation, so before any data all of them are independent standard normals.
 That is what a fit frees::
 
+    from hwoutils.precision import enable_x64
+    from optixstuff.wavefront_error import PowerLawWavefrontError
+
+    enable_x64()
     errors = PowerLawWavefrontError.from_rms(
         1.0, 2.0, (0.1, 5.0), jnp.inf, amplitude_rms=0.01
     )
