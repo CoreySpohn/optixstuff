@@ -45,6 +45,7 @@ neutral = ep.style.neutral
 | `grids.PixelGrid`, `grids.Image`, `light.Image` | where samples are, in which unit, and which of them are unknown | everybody |
 | `light.BandRule`, `light.Passband`, `spectral.Band`, `spectral.Transmission` | a band, its wavelength nodes, and what an instrument makes of light between them | the instrument of coronagraphoto |
 | `light.Wavefront`, `history.WavefrontHistory` | what an exposure adds to the wavefront of an optic, by mode or against time | tiptilt, physicaloptix, you |
+| `attitude.AttitudeResponse` | how the modes of an optic answer to the roll of the telescope, each by an amount that nobody knows | you, from a thermal budget or a guess of its size |
 | `wavefront_error.WavefrontError`, `wavefront_error.PowerLawWavefrontError` | how large the errors of such a mirror are at each scale, and how long they last | you, from a budget or a measured curve |
 | `wavefront_error_map.WavefrontErrorMap` | the errors of this one mirror | a fit of photomancy, or a draw |
 | `light.Pose`, `Pointing`, `FramePlan` | where the detector sits, where the telescope points, and which frames are taken | you |
