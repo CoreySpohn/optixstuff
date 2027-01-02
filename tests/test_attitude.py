@@ -77,3 +77,42 @@ def test_a_wavefront_that_does_not_say_the_answer_is_refused():
     answer = AttitudeResponse(("focus",), 1.0)
     with pytest.raises(ValueError, match="does not say how much"):
         answer.modes(Wavefront(("focus",), [1.0]), Pointing(0.0), 1.0)
+
+
+def test_a_pitch_and_an_own_change_are_read_at_their_attitude():
+    """Fails if a term is read at another attitude, or a width goes to another term.
+
+    Worked out by hand for three attitudes, the last a return to the first roll at
+    another pitch. Then the telescope turns from the first to the second with a lag, and
+    each term goes the same share of its way.
+    """
+    answer = AttitudeResponse(
+        ("focus",), 1.0, (1,), pitch_powers=(1, 2), own_deg=(-20.0, 350.0),
+        pitch_center_deg=5.0, unit_deg=10.0, lag_s=100.0,
+    )  # fmt: skip
+    ends = "roll", "pitch", "pitch^2", "own@-20", "own@350"
+    assert answer.states == tuple(f"focus:{end}" for end in ends)
+    at = [
+        Pointing(roll, pitch_deg=pitch)
+        for roll, pitch in ((340.0, 5.0), (-10.2, -25.0), (-19.8, 15.0))
+    ]
+    wanted = np.array(
+        [[-2, 0, 0, 1, 0], [-1.02, -3, 9, 0, 1], [-1.98, 1, 1, 1, 0]], float
+    )
+    found = np.stack([answer.settled(one) for one in at])
+    np.testing.assert_allclose(found, wanted, atol=1e-12)
+    later = answer.after(at[1], 50.0, wanted[0])
+    share = 1 - np.exp(-0.5)
+    np.testing.assert_allclose(later, wanted[0] + share * (wanted[1] - wanted[0]))
+
+    for pointing, match in (
+        (Pointing(-20.0), "give its Pointing a pitch_deg"),
+        (Pointing(0.0, pitch_deg=0.0), "name this roll in own_deg"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            answer.settled(pointing)
+    turning = Pointing(-20.0, None, -10.0, pitch_deg=0.0)
+    with pytest.raises(ValueError, match="what lies between is not known"):
+        answer.after(turning, 1.0, wanted[0])
+    with pytest.raises(ValueError, match="are one roll"):
+        AttitudeResponse(("focus",), 1.0, (), own_deg=(-180.0, 180.0))

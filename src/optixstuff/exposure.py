@@ -211,6 +211,10 @@ class Pointing(eqx.Module):
             (2,), or a structural None for on-axis pointing.
         roll_stop_deg: Roll at the stop, or a structural None for a roll that holds
             still. It is not wrapped: from 350 to 370 the telescope turns by 20.
+        pitch_deg: Pitch against the Sun, or a structural None where nobody states it:
+            90 degrees less the angle between the line of sight and the Sun, so it
+            grows toward the Sun. Target and date fix it, and no image turns with it.
+            Only what the Sun heats asks for it, such as an ``AttitudeResponse``.
     """
 
     roll_deg: jax.Array = eqx.field(converter=as_float_leaf)
@@ -221,6 +225,9 @@ class Pointing(eqx.Module):
     roll_stop_deg: jax.Array | None = eqx.field(
         default=None,
         converter=optional(as_float_leaf),
+    )
+    pitch_deg: jax.Array | None = eqx.field(
+        default=None, converter=optional(as_float_leaf), kw_only=True
     )
 
     def __check_init__(self):
@@ -240,7 +247,7 @@ class Pointing(eqx.Module):
         if self.roll_stop_deg is None:
             return self
         roll = self.roll_deg + fraction * (self.roll_stop_deg - self.roll_deg)
-        return Pointing(roll, self.offset_mas)
+        return Pointing(roll, self.offset_mas, pitch_deg=self.pitch_deg)
 
     @property
     def offset_xy_arcsec(self) -> jax.Array | None:
